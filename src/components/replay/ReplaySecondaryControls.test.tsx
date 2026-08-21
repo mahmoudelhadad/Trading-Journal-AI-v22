@@ -21,9 +21,6 @@ import { formatReplayGoToTime } from '@calculations/displayTime.js';
 
 const T0 = Date.parse('2016-03-01T14:30:00Z');
 
-/** Stands in for the released `ReplayTimeReadout`, which arrives as a slot. */
-const READOUT = <div data-testid="readout-slot">readout</div>;
-
 const roots: Array<{ root: Root; container: HTMLElement }> = [];
 
 function setViewport(width: number) {
@@ -66,7 +63,6 @@ async function crossBreakpointWithoutResize(width: number) {
 
 async function render(overrides: Partial<ReplaySecondaryControlsProps> = {}) {
   const props: ReplaySecondaryControlsProps = {
-    timeReadout: READOUT,
     nowUtcMs: T0,
     onGoTo: vi.fn(),
     undoEnabled: false,
@@ -258,13 +254,13 @@ describe('ReplaySecondaryControls — composition', () => {
     expect(row).not.toBeNull();
     expect(container.querySelectorAll('[data-replay-secondary-controls]')).toHaveLength(1);
     expect(row.getAttribute('aria-label')).toBe('Replay secondary controls');
-    // UX-2A-i moved these four here; UX-2A-ii-a added the readout. UX-2A-ii-b2
-    // removed Dock/Float, so this list is now the row's complete membership.
+    // UX-2A-i moved these four here. UX-2A-ii-b2 removed Dock/Float and UX-3
+    // took the time readout away to the chart, so these four ARE the row's
+    // complete and final membership — the same four, asserted the same way.
     for (const label of ['Go To', 'Undo', 'Redo', 'Focus']) {
       expect(row.contains(button(container, label)!), label).toBe(true);
     }
     expect(row.contains(goToInput(container))).toBe(true);
-    expect(row.contains(container.querySelector('[data-testid="readout-slot"]')!)).toBe(true);
   });
 
   it('duplicates none of them', async () => {
@@ -274,7 +270,6 @@ describe('ReplaySecondaryControls — composition', () => {
         item.textContent?.trim() === label || item.getAttribute('aria-label') === label);
       expect(matches, label).toHaveLength(1);
     }
-    expect(container.querySelectorAll('[data-testid="readout-slot"]')).toHaveLength(1);
     expect(container.querySelectorAll('#replay-go-to')).toHaveLength(1);
   });
 
@@ -288,27 +283,36 @@ describe('ReplaySecondaryControls — composition', () => {
 });
 
 /**
- * Replay UX Refresh UX-2A-ii-a — the INTERIM home of the released time readout.
+ * Replay UX Refresh UX-3 — THE TIME READOUT HAS LEFT THIS ROW.
  *
- * The readout arrives as a SLOT, so these prove only that this row renders it
- * once and adds nothing of its own. The formatter, the text and the timezone
- * belong to the released component and are not this component's to change; UX-3
- * owns the final compact bottom-right treatment that replaces this placement.
+ * This describe replaces the UX-2A-ii-a slot suite wholesale. Those tests
+ * asserted a prop and a wrapper that no longer exist, so preserving them was
+ * never an option; what preserves the CONTRACT is asserting the absence
+ * positively — and asserting that the row did not quietly grow a replacement
+ * clock of its own to fill the gap.
+ *
+ * The row still takes `nowUtcMs`, and that is not a leftover: Go To seeds and
+ * re-syncs its field from the cursor directly. It never read the readout, which
+ * is exactly why moving the readout could not disturb it.
  */
-describe('ReplaySecondaryControls — time readout', () => {
-  it('renders the released readout slot exactly once, verbatim', async () => {
+describe('ReplaySecondaryControls — no time readout', () => {
+  it('owns no readout and no slot for one', async () => {
     const { container } = await render();
-    const slots = container.querySelectorAll('[data-testid="readout-slot"]');
-    expect(slots).toHaveLength(1);
-    expect(slots[0].textContent).toBe('readout');
+    expect(container.querySelector('[data-replay-time-readout]')).toBeNull();
+    expect(container.querySelector('[data-replay-time-readout-slot]')).toBeNull();
   });
 
-  it('renders whatever the owner passes, formatting nothing itself', async () => {
-    const { container } = await render({
-      timeReadout: <div data-testid="readout-slot">2016-03-01 09:30:00 AM</div>,
-    });
-    expect(container.querySelector('[data-testid="readout-slot"]')!.textContent)
-      .toBe('2016-03-01 09:30:00 AM');
+  /*
+   * The absence has to survive a cursor it could have formatted. The row is
+   * given a real instant and must still render no second clock — only Go To's
+   * own field, which is a different formatter and an editable input.
+   */
+  it('formats no status clock of its own from the cursor it receives', async () => {
+    const { container } = await render({ nowUtcMs: Date.parse('2016-03-01T14:40:00Z') });
+    expect(container.querySelector('time')).toBeNull();
+    expect(container.textContent).not.toContain('EST');
+    expect(container.textContent).not.toContain('EDT');
+    expect(container.textContent).not.toContain('·');
   });
 });
 

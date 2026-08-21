@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
-  formatReplayChartTime, formatReplayGoToTime, formatReplayTime, parseReplayGoToTime,
+  formatReplayChartTime, formatReplayGoToTime, formatReplayStatusTime, formatReplayTime,
+  parseReplayGoToTime,
 } from './displayTime.js';
 
 describe('New York display formatting over UTC identity', () => {
@@ -29,6 +30,65 @@ describe('New York display formatting over UTC identity', () => {
   });
   it('formats chart labels in New York without shifting the coordinate', () => {
     expect(formatReplayChartTime(Date.parse('2024-01-15T15:00:00Z') / 1000)).toMatch(/10:00/);
+  });
+});
+
+/**
+ * Replay UX Refresh UX-3 — the compact Replay STATUS clock.
+ *
+ * The released `formatReplayTime` suite above is untouched on purpose: its
+ * offset + ISO contract is what proves the DIAGNOSTIC pairing still works, and
+ * this formatter is a sibling of it rather than a replacement. What these tests
+ * add is the claim that the SHORTER string gave up verbosity without giving up
+ * the property that made the long one trustworthy — a repeated wall-clock hour
+ * is still two distinguishable instants on screen.
+ */
+describe('Replay compact status time', () => {
+  it('renders a winter instant with the standard-time abbreviation', () => {
+    expect(formatReplayStatusTime(Date.parse('2016-03-01T14:40:00Z')))
+      .toBe('Mar 01, 2016 · 09:40 EST');
+  });
+
+  it('renders a summer instant with the daylight-time abbreviation', () => {
+    expect(formatReplayStatusTime(Date.parse('2026-08-14T22:36:00.000Z')))
+      .toBe('Aug 14, 2026 · 18:36 EDT');
+  });
+
+  /*
+   * THE REASON THE FORMAT CARRIES EST/EDT RATHER THAN A GENERIC "ET".
+   *
+   * These two instants are an hour apart and both display as 01:30 in New York.
+   * A generic zone label would render them identically, which is exactly the
+   * ambiguity the long ISO tail used to resolve. The abbreviation resolves it
+   * instead — and it comes from the IANA rules, not from comparing dates here.
+   */
+  it('keeps the DST fall-back hour distinct through the abbreviation alone', () => {
+    const first = formatReplayStatusTime(Date.parse('2024-11-03T05:30:00Z'));
+    const second = formatReplayStatusTime(Date.parse('2024-11-03T06:30:00Z'));
+    expect(first).toBe('Nov 03, 2024 · 01:30 EDT');
+    expect(second).toBe('Nov 03, 2024 · 01:30 EST');
+    expect(first).not.toBe(second);
+  });
+
+  it('carries no seconds', () => {
+    // A 45-second instant must render exactly as its containing minute.
+    expect(formatReplayStatusTime(Date.parse('2016-03-01T14:40:45Z')))
+      .toBe('Mar 01, 2016 · 09:40 EST');
+  });
+
+  it('carries no ISO / UTC diagnostic tail', () => {
+    const text = formatReplayStatusTime(Date.parse('2016-03-01T14:40:00Z'));
+    expect(text).not.toContain('T14:40');
+    expect(text).not.toContain('Z');
+    expect(text).not.toContain('GMT');
+    expect(text).not.toMatch(/d{4}-d{2}-d{2}/);
+  });
+
+  it('stays a compact single line, unlike the diagnostic formatter', () => {
+    const utcMs = Date.parse('2016-03-01T14:40:00Z');
+    expect(formatReplayStatusTime(utcMs).length).toBeLessThan(30);
+    expect(formatReplayStatusTime(utcMs).length)
+      .toBeLessThan(formatReplayTime(utcMs).length);
   });
 });
 

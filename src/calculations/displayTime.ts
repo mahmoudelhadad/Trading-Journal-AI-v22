@@ -24,6 +24,26 @@ const wallTimeParts = new Intl.DateTimeFormat('en-US', {
   hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
 });
 
+/**
+ * Replay UX Refresh UX-3 — the compact Replay STATUS clock.
+ *
+ * A sibling of `dateTime`, deliberately not a replacement for it: the two answer
+ * different questions. `dateTime` is the diagnostic pairing that proves which
+ * INSTANT a display time belongs to; this one is the quiet chart-corner label a
+ * user reads while stepping, so it drops seconds and the numeric offset.
+ *
+ * `timeZoneName: 'short'` is what makes the compact form survive the DST
+ * fall-back hour: the repeated 01:30 renders once as EDT and once as EST, so the
+ * shorter string is still unambiguous without carrying a UTC tail. The
+ * abbreviation comes from the IANA rules for `DISPLAY_TIME_ZONE`, never from a
+ * date comparison here.
+ */
+const statusTime = new Intl.DateTimeFormat('en-US', {
+  timeZone: DISPLAY_TIME_ZONE,
+  month: 'short', day: '2-digit', year: 'numeric',
+  hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZoneName: 'short',
+});
+
 interface WallTime {
   year: number;
   month: number;
@@ -73,6 +93,19 @@ function isValidWallTime(wall: WallTime): boolean {
 
 export function formatReplayTime(utcMs: number): string {
   return `${dateTime.format(new Date(utcMs))} · ${new Date(utcMs).toISOString()}`;
+}
+
+/**
+ * UX-3 — `Mar 01, 2016 · 09:40 EST`.
+ *
+ * Assembled from parts rather than `format()` because the locale's own pattern
+ * separates the date and the clock with a comma; the product format uses the
+ * same middot the released readout used, and building it from parts is what
+ * keeps that punctuation exact instead of dependent on ICU's literals.
+ */
+export function formatReplayStatusTime(utcMs: number): string {
+  const parts = partsByType(statusTime, new Date(utcMs));
+  return `${parts.month} ${parts.day}, ${parts.year} · ${parts.hour}:${parts.minute} ${parts.timeZoneName}`;
 }
 
 export function formatReplayChartTime(utcSeconds: number): string {

@@ -15,8 +15,10 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FOCUS_LAYER_Z_INDEX, ReplayPage, type ReplayPageProps } from './Replay.js';
-import { selectBarTargetCursor } from '@calculations/replayWorkspace.js';
-import { formatReplayGoToTime, formatReplayTime } from '@calculations/displayTime.js';
+import {
+  REPLAY_TIME_SCALE_RESERVE_PX, REPLAY_TOOLBAR_BOTTOM_CLEARANCE_PX, selectBarTargetCursor,
+} from '@calculations/replayWorkspace.js';
+import { formatReplayGoToTime, formatReplayStatusTime } from '@calculations/displayTime.js';
 import type { HistoricalBar } from '@apptypes/marketData.js';
 import type { ReplaySnapshot } from '@apptypes/replay.js';
 import type { ReplaySessionsState } from '@hooks/useReplaySessions.js';
@@ -27,7 +29,24 @@ const chartMocks = vi.hoisted(() => {
     removePriceLine: vi.fn(), coordinateToPrice: vi.fn(() => 20000.5),
   };
   const coordinateToTime = vi.fn(() => 1_456_790_400);
-  const timeScale = vi.fn(() => ({ width: () => 800, height: () => 30, coordinateToTime }));
+  /*
+   * UX-3 fix — the two PUBLIC APIs the chart now uses for plot geometry. The
+   * time-scale object is stable across calls because production subscribes and
+   * unsubscribes through two separate reads.
+   *
+   * The numbers are internally consistent on purpose: an 800 px plot inside a
+   * 900 px element leaves a 100 px right scale, so the inset the page is
+   * expected to hand the readout is a value this mock actually justifies.
+   */
+  const subscribeSizeChange = vi.fn();
+  const unsubscribeSizeChange = vi.fn();
+  const timeScaleApi = {
+    width: () => 800, height: () => 30, coordinateToTime,
+    subscribeSizeChange, unsubscribeSizeChange,
+  };
+  const timeScale = vi.fn(() => timeScaleApi);
+  const priceScaleWidth = vi.fn(() => 100);
+  const priceScale = vi.fn((_id: string) => ({ width: priceScaleWidth }));
   let element: HTMLDivElement | null = null;
   const chartElement = vi.fn(() => {
     if (element === null) {
@@ -40,7 +59,7 @@ const chartMocks = vi.hoisted(() => {
   });
   const subscribeClick = vi.fn();
   const chart = {
-    addSeries: vi.fn(() => series), applyOptions: vi.fn(), remove: vi.fn(), timeScale,
+    addSeries: vi.fn(() => series), applyOptions: vi.fn(), remove: vi.fn(), timeScale, priceScale,
     subscribeCrosshairMove: vi.fn(), unsubscribeCrosshairMove: vi.fn(),
     subscribeClick, unsubscribeClick: vi.fn(), chartElement,
   };
@@ -48,7 +67,8 @@ const chartMocks = vi.hoisted(() => {
   const createSeriesMarkers = vi.fn(() => ({ setMarkers: vi.fn(), detach: vi.fn(), markers: vi.fn(() => []) }));
   return {
     chart, createChart, createSeriesMarkers, series, subscribeClick, chartElement,
-    reset() { element = null; },
+    priceScale, priceScaleWidth, subscribeSizeChange,
+    reset() { element = null; priceScaleWidth.mockReturnValue(100); },
   };
 });
 
@@ -133,8 +153,15 @@ async function render(overrides: Partial<ReplayPageProps> = {}) {
 beforeEach(() => {
   Object.defineProperty(window, 'innerWidth', { value: 1400, configurable: true });
   Object.defineProperty(window, 'innerHeight', { value: 900, configurable: true });
+  /*
+   * A real ResizeObserver delivers one initial observation on observe(), and the
+   * chart's size reconcile — now also its price-scale publication — rides that
+   * first delivery. The stub reproduces it so the page exercises the real path
+   * instead of a state the browser never presents.
+   */
   globalThis.ResizeObserver = class {
-    observe(): void { /* jsdom performs no layout */ }
+    constructor(private readonly callback: () => void) {}
+    observe(): void { this.callback(); }
     unobserve(): void { /* unused */ }
     disconnect(): void { /* unused */ }
   } as unknown as typeof ResizeObserver;
@@ -165,8 +192,18 @@ const secondary = (c: HTMLElement) => c.querySelector<HTMLElement>('[data-replay
 const toggleState = (c: HTMLElement, name: string) =>
   c.querySelector<HTMLElement>(`[data-replay-toggle="${name}"]`)!.getAttribute('data-replay-active');
 const goToInputs = (c: HTMLElement) => c.querySelectorAll('#replay-go-to');
+/**
+ * UX-3 — the readout's STABLE identity.
+ *
+ * This used to filter every `div` by its inline `fontFamily: monospace`, which
+ * made a font choice load-bearing: the moment the readout was restyled the
+ * selector would have matched nothing and every "exactly one readout" assertion
+ * in this file would have passed VACUOUSLY. The data attribute is the
+ * component's own declared contract and cannot decay that way.
+ */
 const readouts = (c: HTMLElement) =>
-  Array.from(c.querySelectorAll<HTMLElement>('div')).filter((item) => item.style.fontFamily === 'monospace');
+  Array.from(c.querySelectorAll<HTMLElement>('[data-replay-time-readout]'));
+const chartRegion = (c: HTMLElement) => c.querySelector<HTMLElement>('[data-replay-chart-region]')!;
 
 async function click(element: Element) {
   await act(async () => { element.dispatchEvent(new window.MouseEvent('click', { bubbles: true })); });
@@ -294,13 +331,13 @@ describe('ReplayPage — toolbar composition', () => {
     expect(readouts(container)).toHaveLength(1);
     expect(container.querySelectorAll('[data-replay-toolbar]')).toHaveLength(1);
     /*
-     * UX-2A-ii-a — the readout is now the SECONDARY row's, on purpose. Its ~50
-     * character line cannot sit inside the compact primary strip, so this phase
-     * relocated it there INTACT: the same released component, the same
-     * formatter, the same text. UX-3 still owns the final bottom-right chart
-     * treatment; this is an interim home, not that design.
+     * UX-3 — the readout reached its FINAL home. UX-2A-ii-a had parked it in the
+     * secondary row because its ~53 character line fitted nowhere better; now it
+     * is a compact label belonging to the chart it describes, and both former
+     * homes must be able to prove they do not hold it.
      */
-    expect(secondary(container).contains(readouts(container)[0])).toBe(true);
+    expect(chartRegion(container).contains(readouts(container)[0])).toBe(true);
+    expect(secondary(container).contains(readouts(container)[0])).toBe(false);
     expect(toolbar(container).contains(readouts(container)[0])).toBe(false);
     // Released controls keep their released behaviour and are not duplicated.
     expect(Array.from(container.querySelectorAll('button'))
@@ -308,13 +345,110 @@ describe('ReplayPage — toolbar composition', () => {
   });
 
   /**
-   * Replay UX Refresh UX-2A-ii-a — the readout MOVED and nothing else about it
-   * changed. Comparing the rendered text against the released formatter directly
-   * is what proves the relocation reformatted nothing and shifted no timezone.
+   * Replay UX Refresh UX-3 — the readout now renders the COMPACT status format,
+   * driven by the live replay cursor. Comparing against the formatter directly
+   * is what proves the page introduced no second conversion of its own, and the
+   * literal alongside it is what stops the assertion from being a tautology if
+   * the formatter itself ever regressed.
    */
-  it('keeps the released readout output byte-for-byte after the move', async () => {
+  it('renders the compact status format from the current replay cursor', async () => {
     const { container } = await render();
-    expect(readouts(container)[0].textContent).toBe(formatReplayTime(T0 + 10 * MINUTE));
+    const text = readouts(container)[0].textContent;
+    expect(text).toBe(formatReplayStatusTime(T0 + 10 * MINUTE));
+    // The cursor is 00:10 UTC, which is the PREVIOUS evening in New York —
+    // the conversion is real, not a relabelled UTC clock.
+    expect(text).toBe('Feb 29, 2016 · 19:10 EST');
+  });
+
+  /**
+   * THE VERBOSITY THAT UX-3 EXISTS TO REMOVE. The long diagnostic pairing — the
+   * numeric GMT offset and the UTC ISO tail — must no longer reach the screen.
+   * The exact instant is not lost, only made invisible: it moves to the semantic
+   * `dateTime` attribute, which is asserted here so "removed" cannot quietly
+   * become "discarded".
+   */
+  it('shows no ISO or offset diagnostic text anywhere on the page', async () => {
+    const { container } = await render();
+    const readout = readouts(container)[0];
+    expect(readout.textContent).not.toContain('GMT');
+    expect(readout.textContent).not.toContain('Z');
+    expect(readout.tagName).toBe('TIME');
+    expect(readout.getAttribute('datetime'))
+      .toBe(new Date(T0 + 10 * MINUTE).toISOString());
+  });
+
+  /**
+   * The PLACEMENT contract, asserted as a composition of the accepted geometry
+   * authorities rather than as the literal 36. This label and the floating
+   * transport clear the same native time scale by the same reserve; a literal
+   * here would let the two drift apart with nothing failing.
+   *
+   * jsdom composites nothing, so this proves the DECLARED placement only —
+   * never that the label visually clears the axis or the transport.
+   */
+  it('places the readout bottom-right of the chart region', async () => {
+    const { container } = await render();
+    const readout = readouts(container)[0];
+    expect(readout.style.position).toBe('absolute');
+    expect(readout.style.bottom)
+      .toBe(`${REPLAY_TIME_SCALE_RESERVE_PX + REPLAY_TOOLBAR_BOTTOM_CLEARANCE_PX}px`);
+    expect(readout.style.zIndex).toBe('2');
+    // The wrapper it anchors to is the positioning context, and stays one.
+    expect(chartRegion(container).style.position).toBe('relative');
+  });
+
+  /**
+   * UX-3 fix — THE WIRE, end to end.
+   *
+   * Edge acceptance found the label's tail sitting in the right price scale,
+   * because 8 px from the chart WRAPPER is 8 px from the outside of the axis.
+   * The chart now publishes the scale's own measured width and the page hands it
+   * on, so the label ends inside the plot.
+   *
+   * This asserts the whole path in one place, which is the only level that can:
+   * the chart reads the width, the page holds it, the readout spends it. The
+   * mock's 100 px scale is the difference between its 900 px element and its
+   * 800 px plot, so the expected 108 is arithmetic, not a magic number.
+   */
+  it('reserves the published right price-scale width beside the gap', async () => {
+    const { container } = await render();
+    expect(chartMocks.priceScale).toHaveBeenCalledWith('right');
+    expect(readouts(container)[0].style.right).toBe('108px');   // 8 gap + 100 scale
+  });
+
+  /*
+   * The width is not a one-time measurement. When the axis re-measures its
+   * labels the chart republishes, and the readout must follow — without any
+   * resize, and with no second readout appearing.
+   */
+  it('follows the scale when the chart republishes a new width', async () => {
+    const { container } = await render();
+    expect(readouts(container)[0].style.right).toBe('108px');
+
+    const handler = chartMocks.subscribeSizeChange.mock.calls[0][0] as (w: number, h: number) => void;
+    chartMocks.priceScaleWidth.mockReturnValue(64);
+    await act(async () => { handler(736, 30); });
+
+    expect(readouts(container)).toHaveLength(1);
+    expect(readouts(container)[0].style.right).toBe('72px');    // 8 gap + 64 scale
+    expect(chartRegion(container).contains(readouts(container)[0])).toBe(true);
+  });
+
+  /* A hidden scale reports 0, and the placement collapses to the plain gap. */
+  it('falls back to the plain gap when the scale is hidden', async () => {
+    chartMocks.priceScaleWidth.mockReturnValue(0);
+    const { container } = await render();
+    expect(readouts(container)[0].style.right).toBe('8px');
+  });
+
+  /*
+   * The overlay sits over the plot, so it must be invisible to the pointer.
+   * Asserted at PAGE level too, because this is where the readout and the
+   * UX-2B chart mouse contract actually meet.
+   */
+  it('leaves the chart mouse contract untouched beneath the readout', async () => {
+    const { container } = await render();
+    expect(readouts(container)[0].style.pointerEvents).toBe('none');
   });
 
   /**
@@ -1240,6 +1374,61 @@ describe('ReplayPage — history clearing', () => {
     await act(async () => { resolveStep(true); });
     // A pre-state from the previous navigation context never seeds the new one.
     expect(button(view.container, 'Undo')?.disabled).toBe(true);
+  });
+});
+
+/**
+ * Replay UX Refresh UX-3 — EXACTLY ONE READOUT, ALWAYS.
+ *
+ * The single-instance claim is the one a duplicated-overlay bug would break
+ * silently, so it is asserted across every axis that could plausibly produce a
+ * second copy: the Focus transition, and the responsive breakpoint.
+ *
+ * Both hold for the same STRUCTURAL reason, and that reason is what these tests
+ * really pin down. The readout lives inside the chart-region wrapper; Focus is a
+ * style swap on an ancestor that never unmounts that wrapper, and the readout
+ * observes no breakpoint at all. There is no portal, no Focus-specific copy and
+ * no responsive branch — so there is nothing that COULD fork into two.
+ */
+describe('ReplayPage — one time readout', () => {
+  const only = (c: HTMLElement) => {
+    const found = readouts(c);
+    expect(found).toHaveLength(1);
+    expect(chartRegion(c).contains(found[0])).toBe(true);
+    return found[0];
+  };
+
+  it('keeps one, in the chart region, across the whole Focus round trip', async () => {
+    const { container } = await render();
+    only(container);
+
+    await click(button(container, 'Focus')!);
+    expect(container.querySelector('[data-replay-focus-layer]')).not.toBeNull();
+    only(container);
+
+    await click(button(container, 'Exit Focus')!);
+    expect(container.querySelector('[data-replay-focus-layer]')).toBeNull();
+    only(container);
+  });
+
+  /*
+   * The readout does NOT return to the secondary row on narrow viewports, and
+   * gains no second copy there. The transport docks out of the chart's floating
+   * band below the breakpoint; the readout simply does not react.
+   */
+  it('keeps one, in the chart region, on both sides of the breakpoint', async () => {
+    const { container } = await render();
+    expect(toolbar(container).getAttribute('data-replay-toolbar-mode')).toBe('floating');
+    only(container);
+
+    Object.defineProperty(window, 'innerWidth', { value: 500, configurable: true });
+    await act(async () => { window.dispatchEvent(new window.Event('resize')); });
+    expect(toolbar(container).getAttribute('data-replay-toolbar-mode')).toBe('docked');
+    const narrow = only(container);
+    expect(secondary(container).contains(narrow)).toBe(false);
+    // Still plot-anchored below the breakpoint: the reserve is the chart's, not
+    // the viewport's, so it does not change with width class.
+    expect(narrow.style.right).toBe('108px');
   });
 });
 

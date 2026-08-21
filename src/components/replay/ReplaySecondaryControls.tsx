@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { formatReplayGoToTime } from '@calculations/displayTime.js';
 import { Button } from '@components/ui/Button.js';
 import { Input } from '@components/ui/Input.js';
@@ -34,14 +34,17 @@ import { COLORS as C } from '@constants/lists.js';
  * Moving these four controls into their own row necessarily changes where they
  * sit; that relocation is the one intentional visual change of that phase.
  *
- * ── UX-2A-ii-a — ONE MORE ARRIVAL ──────────────────────────────
- * The compact primary strip could not keep this one:
+ * ── UX-3 — THE TIME READOUT HAS LEFT ───────────────────────────
+ * UX-2A-ii-a parked the released time readout here as a slot, for one reason:
+ * its ~53 character line could not sit inside a ~36 px transport strip, and
+ * being visible somewhere beat being visible nowhere. That was always an interim
+ * home, and UX-3 gives the readout its final one — a compact label in the
+ * bottom-right corner of the chart region, owned by `pages/Replay.tsx`.
  *
- *   TIME READOUT — TEMPORARY, and only here to keep it VISIBLE. The released
- *   `ReplayTimeReadout` arrives as a slot and is rendered unchanged, so its
- *   formatter, its text and its timezone are untouched by this move; its ~50
- *   character line simply cannot sit inside a ~36 px transport strip. UX-3 owns
- *   the final compact bottom-right chart treatment and will take it from here.
+ * So the slot is gone, along with the prop and the wrapper that carried it. What
+ * remains is what this row was always for: four navigation and workspace
+ * actions, and no passenger. `nowUtcMs` stays, because Go To reads the cursor
+ * directly and never read the readout.
  *
  * ── UX-2A-ii-b2 — DOCK / FLOAT IS GONE ─────────────────────────
  * This row briefly hosted the Dock/Float action, on the reasoning that a
@@ -54,12 +57,6 @@ import { COLORS as C } from '@constants/lists.js';
  * nothing here has any reason to care how wide the viewport is.
  */
 export interface ReplaySecondaryControlsProps {
-  /**
-   * The released `ReplayTimeReadout`, rendered verbatim exactly once. A SLOT
-   * rather than a local render, so this component never learns how replay time
-   * is formatted and the interim relocation cannot become a second formatter.
-   */
-  timeReadout: ReactNode;
   /**
    * The canonical replay cursor. PRESENTATION ONLY: it seeds and re-syncs the
    * Go To text while the field is not being edited. Nothing here derives a bar,
@@ -89,7 +86,7 @@ const ROW: CSSProperties = {
 };
 
 export function ReplaySecondaryControls({
-  timeReadout, nowUtcMs, onGoTo, undoEnabled, redoEnabled, onUndo, onRedo,
+  nowUtcMs, onGoTo, undoEnabled, redoEnabled, onUndo, onRedo,
   focusMode, onToggleFocusMode,
 }: ReplaySecondaryControlsProps) {
   /*
@@ -114,11 +111,6 @@ export function ReplaySecondaryControls({
   };
 
   return <div aria-label="Replay secondary controls" data-replay-secondary-controls="" style={ROW}>
-    {/* UX-2A-ii-a — the released readout, rendered verbatim in its interim home.
-        It leads the row because it is the one thing here that is READ rather
-        than pressed. UX-3 replaces this placement, not this output. */}
-    <span data-replay-time-readout-slot="" style={{ alignSelf: 'center' }}>{timeReadout}</span>
-
     <div onFocusCapture={() => { editingGoTo.current = true; }} onBlurCapture={() => { editingGoTo.current = false; }}
       style={{ display: 'grid', gridTemplateColumns: '250px auto', columnGap: 8, rowGap: 2, alignItems: 'end' }}>
       <label htmlFor="replay-go-to" style={{ gridColumn: '1 / -1', color: C.dim, fontSize: 10 }}>Go To (New York)</label>

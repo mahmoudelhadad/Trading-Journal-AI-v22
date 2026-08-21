@@ -47,7 +47,26 @@ const chartMocks = vi.hoisted(() => {
   const coordinateToTime = vi.fn((x: number) => 1_456_790_400 + x);
   const timeScaleWidth = vi.fn(() => 800);
   const timeScaleHeight = vi.fn(() => 30);
-  const timeScale = vi.fn(() => ({ width: timeScaleWidth, height: timeScaleHeight, coordinateToTime }));
+  /*
+   * UX-3 fix — only the PUBLIC APIs production now calls are added: the right
+   * price scale's own `width()`, and the time scale's size-change subscription.
+   * Nothing private is stubbed — no panes(), no getHTMLElement(), no DOM shape.
+   *
+   * The time-scale object is now STABLE across calls, because production
+   * subscribes on mount and unsubscribes on unmount through two separate
+   * `timeScale()` reads; a fresh object per call would make that pair
+   * unassertable for reasons that have nothing to do with the code under test.
+   */
+  const subscribeSizeChange = vi.fn();
+  const unsubscribeSizeChange = vi.fn();
+  const timeScaleApi = {
+    width: timeScaleWidth, height: timeScaleHeight, coordinateToTime,
+    subscribeSizeChange, unsubscribeSizeChange,
+  };
+  const timeScale = vi.fn(() => timeScaleApi);
+  const priceScaleWidth = vi.fn(() => 60);
+  const rightPriceScale = { width: priceScaleWidth };
+  const priceScale = vi.fn((_id: string) => rightPriceScale);
   // One stable element per mounted chart, so the component's captured reference
   // and the test's dispatch target are the same node.
   let element: HTMLDivElement | null = null;
@@ -56,7 +75,7 @@ const chartMocks = vi.hoisted(() => {
     return element;
   });
   const chart = {
-    addSeries, applyOptions, remove, timeScale,
+    addSeries, applyOptions, remove, timeScale, priceScale,
     subscribeCrosshairMove, unsubscribeCrosshairMove, subscribeClick, unsubscribeClick, chartElement,
   };
   const createChart = vi.fn(() => chart);
@@ -69,7 +88,8 @@ const chartMocks = vi.hoisted(() => {
     addSeries, applyOptions, remove, subscribeCrosshairMove, subscribeClick, unsubscribeClick,
     timeScale, timeScaleWidth, timeScaleHeight, coordinateToTime, chartElement, chart, createChart,
     createSeriesMarkers, markersPlugin, setMarkers, detach,
-    reset() { createdLines.length = 0; element = null; },
+    priceScale, priceScaleWidth, subscribeSizeChange, unsubscribeSizeChange,
+    reset() { createdLines.length = 0; element = null; priceScaleWidth.mockReturnValue(60); },
   };
 });
 
@@ -178,6 +198,90 @@ describe('ReplayChart — released construction lifecycle (B2d Phase 0)', () => 
     const view = await render({ bars: [] });
     const host = view.container.querySelector('[aria-label]');
     expect(host?.getAttribute('aria-label')).toBe('Historical replay candlestick chart');
+  });
+});
+
+/**
+ * Replay UX Refresh UX-3 fix — PUBLISHING THE RIGHT PRICE-SCALE WIDTH.
+ *
+ * This component owns the chart, so it is the only place that can answer where
+ * the plot actually ends. What these tests pin down is that the answer comes
+ * from the LIBRARY — `priceScale('right').width()` — and crosses the boundary
+ * as one number, on the existing lifecycle, with no new observer.
+ *
+ * They deliberately do not assert a realistic pixel width. The real value is
+ * text-derived and moves with the instrument; asserting one would be asserting
+ * the library's font metrics, which is not this repository's contract.
+ */
+describe('ReplayChart — right price-scale width publication (UX-3)', () => {
+  /** The mock observer does not self-fire on observe the way a real one does. */
+  const resize = () => act(() => { resizeCallbacks[0](); });
+
+  it('publishes the current width through the existing reconcile path', async () => {
+    const onRightScaleWidthChange = vi.fn();
+    await render({ onRightScaleWidthChange });
+    resize();
+    expect(chartMocks.priceScale).toHaveBeenCalledWith('right');
+    expect(onRightScaleWidthChange).toHaveBeenCalledWith(60);
+  });
+
+  /*
+   * A hidden scale reports 0, and 0 is a real answer. Inventing a fallback here
+   * would put the readout 8 px away from an axis that is not there.
+   */
+  it('publishes a hidden scale truthfully as zero', async () => {
+    chartMocks.priceScaleWidth.mockReturnValue(0);
+    const onRightScaleWidthChange = vi.fn();
+    await render({ onRightScaleWidthChange });
+    resize();
+    expect(onRightScaleWidthChange).toHaveBeenCalledWith(0);
+  });
+
+  /*
+   * THE CHANGE PATH THAT A RESIZE CANNOT COVER. The axis re-measures its own
+   * labels as prices move, which changes the plot width without the container
+   * changing at all — so the library's own notification is the source.
+   */
+  it('republishes when the chart reports a time-scale size change', async () => {
+    const onRightScaleWidthChange = vi.fn();
+    await render({ onRightScaleWidthChange });
+    resize();
+    expect(onRightScaleWidthChange).toHaveBeenLastCalledWith(60);
+
+    expect(chartMocks.subscribeSizeChange).toHaveBeenCalledTimes(1);
+    const handler = chartMocks.subscribeSizeChange.mock.calls[0][0] as (w: number, h: number) => void;
+    chartMocks.priceScaleWidth.mockReturnValue(74);
+    act(() => { handler(700, 30); });
+    expect(onRightScaleWidthChange).toHaveBeenLastCalledWith(74);
+  });
+
+  /* Parent state must not churn on a width that did not move. */
+  it('does not republish an unchanged width', async () => {
+    const onRightScaleWidthChange = vi.fn();
+    await render({ onRightScaleWidthChange });
+    resize();
+    expect(onRightScaleWidthChange).toHaveBeenCalledTimes(1);
+    resize();
+    resize();
+    const handler = chartMocks.subscribeSizeChange.mock.calls[0][0] as (w: number, h: number) => void;
+    act(() => { handler(700, 30); });
+    expect(onRightScaleWidthChange).toHaveBeenCalledTimes(1);
+  });
+
+  it('unsubscribes the size-change listener on unmount', async () => {
+    const view = await render({ onRightScaleWidthChange: vi.fn() });
+    const handler = chartMocks.subscribeSizeChange.mock.calls[0][0];
+    expect(chartMocks.unsubscribeSizeChange).not.toHaveBeenCalled();
+    await view.unmount();
+    expect(chartMocks.unsubscribeSizeChange).toHaveBeenCalledTimes(1);
+    expect(chartMocks.unsubscribeSizeChange.mock.calls[0][0]).toBe(handler);
+  });
+
+  /* The prop is optional, and its absence must not disturb the chart at all. */
+  it('reconciles normally when no consumer is present', async () => {
+    await render();
+    expect(() => resize()).not.toThrow();
+    expect(chartMocks.applyOptions).toHaveBeenCalled();
   });
 });
 

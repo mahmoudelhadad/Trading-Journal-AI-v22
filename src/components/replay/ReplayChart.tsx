@@ -153,6 +153,20 @@ export interface ReplayChartProps {
    * presentation only: it never participates in price or time conversion.
    */
   fillHeight?: boolean;
+  /**
+   * Replay UX Refresh UX-3 fix — the RIGHT PRICE-SCALE WIDTH, in CSS px.
+   *
+   * PRESENTATION GEOMETRY OUT, nothing else. This component owns the chart
+   * instance, so it is the only place that can ask the library where the plot
+   * actually ends; anything outside it would have to guess, measure text or walk
+   * private DOM. What crosses this boundary is one number — never the price
+   * scale API, never the chart, never an element.
+   *
+   * A hidden right scale reports 0 truthfully, and 0 is a real answer rather
+   * than a missing one. Nothing here consumes the value; it exists so the chart
+   * status overlay can sit inside the plot instead of over the axis labels.
+   */
+  onRightScaleWidthChange?: (widthPx: number) => void;
 }
 
 const NORMAL_CHART_HEIGHT = 520;
@@ -178,6 +192,7 @@ function reconcilePriceLine(
 
 export function ReplayChart({
   bars, overlay, onContextRequest, selectBarActive = false, onSelectBar, fillHeight = false,
+  onRightScaleWidthChange,
 }: ReplayChartProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const seriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
@@ -205,6 +220,11 @@ export function ReplayChart({
   const selectBarRef = useRef(onSelectBar);
   useEffect(() => { selectBarRef.current = onSelectBar; }, [onSelectBar]);
   const fillHeightRef = useRef(fillHeight);
+  // Held in a ref for the same reason every other consumer here is: the mount
+  // effect owns the chart for its whole lifetime and must never re-run, so a
+  // changed callback identity can never recreate the chart.
+  const rightScaleWidthRef = useRef(onRightScaleWidthChange);
+  useEffect(() => { rightScaleWidthRef.current = onRightScaleWidthChange; }, [onRightScaleWidthChange]);
   const applySizeRef = useRef<(() => void) | null>(null);
   useEffect(() => {
     fillHeightRef.current = fillHeight;
@@ -230,15 +250,50 @@ export function ReplayChart({
     markersRef.current = createSeriesMarkers(series, [], { zOrder: 'aboveSeries' });
     // Width is reconciled exactly as released. Height joins it ONLY in fill mode,
     // where the chart follows its container instead of the fixed 520 px.
+    /*
+     * UX-3 fix — the PUBLIC plot-right authority.
+     *
+     * `priceScale('right').width()` is the library's own answer and the only one
+     * that stays correct as the axis re-measures its labels: the width is
+     * derived from the rendered tick text, so it moves with the instrument, the
+     * price magnitude and the font. Deriving it from DOM cells, canvas rects or
+     * a measured string would be re-deriving something the chart already knows,
+     * and a fixed reserve would simply be wrong for the next contract.
+     *
+     * `lastPublished` starts null rather than 0 so the FIRST answer is always
+     * published, including a truthful 0 from a hidden scale. After that only
+     * real changes cross the boundary, which keeps a resize storm from churning
+     * parent state.
+     */
+    let lastPublished: number | null = null;
+    const publishRightScaleWidth = () => {
+      const raw = chart.priceScale('right').width();
+      const width = Number.isFinite(raw) && raw > 0 ? raw : 0;
+      if (width === lastPublished) return;
+      lastPublished = width;
+      rightScaleWidthRef.current?.(width);
+    };
     const applySize = () => {
       const measuredHeight = container.clientHeight;
       chart.applyOptions(fillHeightRef.current && measuredHeight > 0
         ? { width: container.clientWidth, height: measuredHeight }
         : { width: container.clientWidth });
+      // AFTER the size is applied, so the width read is the one the chart just
+      // laid out rather than the previous frame's.
+      publishRightScaleWidth();
     };
     applySizeRef.current = applySize;
     const observer = new ResizeObserver(applySize);
     observer.observe(container);
+    /*
+     * The second publication source, and the one that catches what a resize
+     * cannot: the axis re-measuring its own labels. A wider price label steals
+     * width from the plot, which IS a time-scale size change, so the library's
+     * public notification covers it with no new observer, no polling and no
+     * MutationObserver.
+     */
+    const onTimeScaleSizeChange = () => { publishRightScaleWidth(); };
+    chart.timeScale().subscribeSizeChange(onTimeScaleSizeChange);
 
     const chartElement = chart.chartElement();
     /*
@@ -330,6 +385,7 @@ export function ReplayChart({
     chart.subscribeClick(onChartClick);
 
     return () => {
+      chart.timeScale().unsubscribeSizeChange(onTimeScaleSizeChange);
       chart.unsubscribeClick(onChartClick);
       chartElement.removeEventListener('contextmenu', onContextMenu);
       chartElement.removeEventListener('pointermove', onPointerMove);

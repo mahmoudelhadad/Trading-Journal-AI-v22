@@ -274,6 +274,16 @@ export function ReplayPage({ snapshot, actions, sessions }: ReplayPageProps) {
    * would already be stale by the time placement happened.
    */
   const chartRegionRef = useRef<HTMLDivElement>(null);
+  /*
+   * UX-3 fix — LIVE CHART GEOMETRY, and the shortest possible life for it.
+   *
+   * The chart publishes its right price-scale width; the page holds it only to
+   * hand it to the status readout. It is deliberately NOT in the workspace hook,
+   * not persisted, not in settings and not in navigation history: it is not a
+   * user decision or a session fact, it is what the axis happens to measure
+   * right now, and it must be free to change whenever the labels do.
+   */
+  const [rightScaleWidthPx, setRightScaleWidthPx] = useState(0);
   const closeSelectBar = workspace.closeSelectBar;
   const closeFocusMode = workspace.closeFocusMode;
   const barsEmpty = snapshot.bars.length === 0;
@@ -319,12 +329,27 @@ export function ReplayPage({ snapshot, actions, sessions }: ReplayPageProps) {
         <div ref={chartRegionRef} data-replay-chart-region=""
           style={{ position: 'relative', height: focusMode ? '100%' : undefined }}>
           <ReplayChart bars={snapshot.bars} overlay={overlay} onContextRequest={workspace.openContextRequest}
-            selectBarActive={workspace.selectBarActive} onSelectBar={selectRenderedBar} fillHeight={focusMode} />
+            selectBarActive={workspace.selectBarActive} onSelectBar={selectRenderedBar} fillHeight={focusMode}
+            onRightScaleWidthChange={setRightScaleWidthPx} />
           <ReplayQuickTrade sessions={sessions}
             orderQuantityText={workspace.orderQuantityText}
             onOrderQuantityTextChange={workspace.setOrderQuantityText}
             initialStopText={workspace.initialStopText}
             lastRevealedClose={advisoryClose} />
+          {/* UX-3 — the FINAL home of the Replay time.
+
+              It belongs to this wrapper and not to the page, the viewport or the
+              secondary row: the wrapper is already the relative positioning
+              context that bounds exactly the chart and its overlays, so the
+              label anchors to the thing it describes and needs no new box to do
+              it. That is also what makes Focus free — the wrapper survives a
+              Focus toggle unchanged, so this ONE instance is the one visible in
+              both modes, with no portal and no second copy.
+
+              It renders after the chart deliberately: it paints over the plot,
+              and it is pointer-transparent so UX-2B's scissors cursor, the
+              chart click and the context menu never feel it. */}
+          <ReplayTimeReadout nowUtcMs={snapshot.nowUtcMs} rightScaleWidthPx={rightScaleWidthPx} />
         </div></Card>}
       tradingPanel={<Card><ReplayTradingPanel sessions={sessions}
         orderQuantityText={workspace.orderQuantityText}
@@ -360,10 +385,10 @@ export function ReplayPage({ snapshot, actions, sessions }: ReplayPageProps) {
         so exactly this instance is the one reachable in Focus. No focus-specific
         mode, no second toolbar state, no duplicated control tree.
 
-        The readout is passed as a slot, so the SAME released component with the
-        SAME formatter renders it — this phase relocated it, nothing more. */}
+        UX-3 — the time readout left this row for the chart's bottom-right
+        corner. `nowUtcMs` stays: Go To seeds and re-syncs its field from the
+        cursor directly, and never read the readout to do it. */}
     <ReplaySecondaryControls
-      timeReadout={<ReplayTimeReadout nowUtcMs={snapshot.nowUtcMs} />}
       nowUtcMs={snapshot.nowUtcMs} onGoTo={navActions.goTo}
       undoEnabled={workspace.canUndoNavigation && !applyingHistory}
       redoEnabled={workspace.canRedoNavigation && !applyingHistory}

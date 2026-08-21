@@ -283,13 +283,18 @@ describe('ReplayToolbar — the compact primary strip', () => {
    * HERE is what stops the strip from silently reacquiring a control, and it is
    * the half that `ReplaySecondaryControls.test.tsx` cannot prove on its own.
    */
+  /*
+   * UX-3 re-expressed this guard against the readout's STABLE identity. It used
+   * to hunt for an inline `fontFamily: monospace` descendant, which tied an
+   * ownership boundary to a font: restyling the readout would have emptied the
+   * search and left the assertion passing for the wrong reason. The data
+   * attribute cannot go stale that way.
+   */
   it('owns no time readout', async () => {
     const { container } = await render();
+    expect(toolbar(container).querySelector('[data-replay-time-readout]')).toBeNull();
+    // The interim slot the readout used to arrive through is gone too.
     expect(toolbar(container).querySelector('[data-replay-time-readout-slot]')).toBeNull();
-    // The released readout's own signature face never appears in the strip.
-    const monospace = Array.from(toolbar(container).querySelectorAll<HTMLElement>('*'))
-      .filter((item) => item.style.fontFamily === 'monospace');
-    expect(monospace).toHaveLength(0);
   });
 
   it('owns no Dock or Float action', async () => {

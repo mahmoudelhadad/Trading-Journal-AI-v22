@@ -472,6 +472,166 @@ describe('ReplayChart — B2d Phase 6A Select Bar', () => {
   });
 });
 
+/**
+ * UX-2B — the armed Select Bar scissors PLOT cursor.
+ *
+ * These prove the cursor is applied to the element actually under the pointer,
+ * only while armed, only inside the SAME plot region the released right-click
+ * accepts, and that every host is restored to the exact inline value it had.
+ * `lightweight-charts` is mocked, so this proves TARGETING, GATING, GEOMETRY
+ * DELEGATION and RESTORATION ONLY — it proves nothing about how the scissors
+ * paints, which belongs to browser acceptance.
+ *
+ * jsdom ships no PointerEvent constructor, so these follow the file's existing
+ * `rightClick` convention and dispatch a MouseEvent under the pointer type. The
+ * production listener reads only `target`, `clientX` and `clientY`, all of which
+ * a MouseEvent carries truthfully.
+ */
+describe('ReplayChart — UX-2B Select Bar scissors plot cursor', () => {
+  /** A real child inside the chart element, so `event.target` is not the host. */
+  const plotTarget = (existingCursor = '') => {
+    const element = stubChartElementRect();
+    const canvas = document.createElement('canvas');
+    if (existingCursor !== '') canvas.style.cursor = existingCursor;
+    element.appendChild(canvas);
+    return canvas;
+  };
+
+  const pointerMove = (target: HTMLElement, clientX: number, clientY: number) => {
+    const event = new MouseEvent('pointermove', { clientX, clientY, bubbles: true, cancelable: true });
+    act(() => { target.dispatchEvent(event); });
+    return event;
+  };
+
+  const pointerLeave = () => {
+    const element = stubChartElementRect();
+    act(() => { element.dispatchEvent(new MouseEvent('pointerleave', { bubbles: false })); });
+  };
+
+  /** Semantics, never the percent-encoded byte string. */
+  const isScissors = (cursor: string) =>
+    cursor.startsWith('url("data:image/svg+xml,') && cursor.endsWith(') 12 12, crosshair');
+
+  // RECT is left 50 / top 20 / height 520; the mock plot is x <= 800, y <= 490.
+  const IN_PLOT: [number, number] = [400, 300];        // local 350, 280
+  const OVER_PRICE_SCALE: [number, number] = [900, 300];   // local x 850 > 800
+  const OVER_TIME_SCALE: [number, number] = [400, 540];    // local y 520 > 490
+
+  it('applies no scissors cursor while Select Bar is inactive', async () => {
+    await render({ selectBarActive: false });
+    const canvas = plotTarget();
+    pointerMove(canvas, ...IN_PLOT);
+    expect(canvas.style.cursor).toBe('');
+  });
+
+  it('gives the actual pointer target the scissors while armed inside the plot', async () => {
+    await render({ selectBarActive: true });
+    const canvas = plotTarget();
+    pointerMove(canvas, ...IN_PLOT);
+    expect(isScissors(canvas.style.cursor)).toBe(true);
+  });
+
+  it('applies no scissors over the price scale or the time scale while armed', async () => {
+    await render({ selectBarActive: true });
+    const overPrice = plotTarget();
+    pointerMove(overPrice, ...OVER_PRICE_SCALE);
+    expect(overPrice.style.cursor).toBe('');
+
+    const overTime = plotTarget();
+    pointerMove(overTime, ...OVER_TIME_SCALE);
+    expect(overTime.style.cursor).toBe('');
+  });
+
+  it('restores the previous target and re-arms the next across plot -> scale -> plot', async () => {
+    await render({ selectBarActive: true });
+    const first = plotTarget();
+    pointerMove(first, ...IN_PLOT);
+    expect(isScissors(first.style.cursor)).toBe(true);
+
+    // Leaving the plot releases the host even though the target is unchanged.
+    pointerMove(first, ...OVER_PRICE_SCALE);
+    expect(first.style.cursor).toBe('');
+
+    const second = plotTarget();
+    pointerMove(second, ...IN_PLOT);
+    expect(first.style.cursor).toBe('');               // not re-scissored
+    expect(isScissors(second.style.cursor)).toBe(true);
+  });
+
+  it('restores a host to the exact inline cursor it already carried', async () => {
+    await render({ selectBarActive: true });
+    const canvas = plotTarget('ew-resize');            // as Lightweight Charts might set
+    pointerMove(canvas, ...IN_PLOT);
+    expect(isScissors(canvas.style.cursor)).toBe(true);
+
+    pointerMove(canvas, ...OVER_TIME_SCALE);
+    expect(canvas.style.cursor).toBe('ew-resize');
+  });
+
+  it('never captures the scissors as a host\'s own previous cursor', async () => {
+    await render({ selectBarActive: true });
+    const canvas = plotTarget();
+    pointerMove(canvas, ...IN_PLOT);
+    pointerMove(canvas, 500, 350);                     // still in plot, same target
+    pointerMove(canvas, ...OVER_TIME_SCALE);
+    expect(canvas.style.cursor).toBe('');              // restored, not left as scissors
+  });
+
+  it('restores the cursor on disarm without any further pointer event', async () => {
+    const view = await render({ selectBarActive: true });
+    const canvas = plotTarget();
+    pointerMove(canvas, ...IN_PLOT);
+    expect(isScissors(canvas.style.cursor)).toBe(true);
+
+    await view.rerender({ selectBarActive: false });   // no pointer movement at all
+    expect(canvas.style.cursor).toBe('');
+  });
+
+  it('restores the cursor when the pointer leaves the chart', async () => {
+    await render({ selectBarActive: true });
+    const canvas = plotTarget('default');
+    pointerMove(canvas, ...IN_PLOT);
+    expect(isScissors(canvas.style.cursor)).toBe(true);
+
+    pointerLeave();
+    expect(canvas.style.cursor).toBe('default');
+  });
+
+  it('restores the active host and stops listening on unmount', async () => {
+    const view = await render({ selectBarActive: true });
+    const canvas = plotTarget();
+    pointerMove(canvas, ...IN_PLOT);
+    expect(isScissors(canvas.style.cursor)).toBe(true);
+
+    await view.unmount();
+    expect(canvas.style.cursor).toBe('');
+    // The listener is gone, so a later move can never resurrect the cursor.
+    pointerMove(canvas, ...IN_PLOT);
+    expect(canvas.style.cursor).toBe('');
+  });
+
+  it('never preventDefaults, recreates the chart, or re-subscribes across toggles', async () => {
+    const view = await render({ selectBarActive: true });
+    const canvas = plotTarget();
+    const event = pointerMove(canvas, ...IN_PLOT);
+    expect(event.defaultPrevented).toBe(false);
+
+    await view.rerender({ selectBarActive: false });
+    await view.rerender({ selectBarActive: true });
+    pointerMove(canvas, ...IN_PLOT);
+    expect(chartMocks.createChart).toHaveBeenCalledTimes(1);
+    expect(chartMocks.subscribeClick).toHaveBeenCalledTimes(1);
+    expect(chartMocks.addSeries).toHaveBeenCalledTimes(1);
+  });
+
+  it('leaves bar selection entirely to the chart click', async () => {
+    const onSelectBar = vi.fn();
+    await render({ selectBarActive: true, onSelectBar });
+    pointerMove(plotTarget(), ...IN_PLOT);
+    expect(onSelectBar).not.toHaveBeenCalled();
+  });
+});
+
 describe('ReplayChart — B2d Phase 6A focus height', () => {
   const chartHost = (container: HTMLElement) => container.querySelector<HTMLElement>('[aria-label]')!;
   const measure = (container: HTMLElement, width: number, height: number) => {

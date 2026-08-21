@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, type MutableRefObject } from 'react';
 import {
   CandlestickSeries, ColorType, createChart, createSeriesMarkers, LineStyle,
   type IChartApi, type IPriceLine, type ISeriesApi, type ISeriesMarkersPluginApi, type LineWidth,
@@ -66,6 +66,60 @@ const STOP_STYLE: PriceLineStyle = {
   title: 'STOP', color: PALETTE.short, lineWidth: 1,
   lineStyle: LineStyle.Dashed, lineVisible: true, axisLabelVisible: true,
 };
+
+/*
+ * UX-2B — the armed Select Bar plot cursor.
+ *
+ * The same scissors the toolbar button wears, re-expressed at cursor size. The
+ * toolbar icon is JSX drawn in `currentColor` at 14 px; a CSS cursor cannot
+ * inherit a colour and is too small to read at 14 px, so this is a deliberate
+ * second expression of one shape rather than a shared abstraction — the two
+ * consumers agree on the drawing and on nothing else.
+ *
+ * Geometry is the accepted `REPLAY_ICONS.selectBar` path scaled 16 -> 24. The
+ * blades cross at (12, 11.6), which is the hotspot: the point that "cuts" is the
+ * point the user is aiming with. The stroke is the released chart foreground
+ * spelled literally, because the plot behind it is always PALETTE.background.
+ */
+const SCISSORS_SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"'
+  + ' fill="none" stroke="#C8D6E8" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">'
+  + '<circle cx="6.45" cy="18.15" r="2.85"/><circle cx="17.55" cy="18.15" r="2.85"/>'
+  + '<path d="M15.9 16.2 5.1 3.45"/><path d="M8.1 16.2 18.9 3.45"/></svg>';
+
+/** Encoded at module scope, once. `crosshair` is the mandatory CSS fallback. */
+const SCISSORS_CURSOR = `url("data:image/svg+xml,${encodeURIComponent(SCISSORS_SVG)}") 12 12, crosshair`;
+
+/**
+ * The element currently wearing the scissors, plus the inline cursor it wore
+ * BEFORE we touched it. Restoring to `''` would be a guess; restoring to the
+ * captured value is the only way to leave a host exactly as it was found.
+ */
+interface CursorHost {
+  element: HTMLElement;
+  previousCursor: string;
+}
+
+/** Puts the current host back the way it was found. Safe to call repeatedly. */
+function restoreCursorHost(ref: MutableRefObject<CursorHost | null>): void {
+  const host = ref.current;
+  if (host === null) return;
+  host.element.style.cursor = host.previousCursor;
+  ref.current = null;
+}
+
+/**
+ * Moves the scissors onto `element`, releasing whatever host held it before.
+ *
+ * The identity guard matters: without it, a second pointer event over the same
+ * element would capture the scissors as that element's "previous" cursor and
+ * make the value permanent.
+ */
+function applyCursorHost(ref: MutableRefObject<CursorHost | null>, element: HTMLElement): void {
+  if (ref.current?.element === element) return;
+  restoreCursorHost(ref);
+  ref.current = { element, previousCursor: element.style.cursor };
+  element.style.cursor = SCISSORS_CURSOR;
+}
 
 /** Coordinates of one right-click, resolved by the chart's own scales. */
 export interface ReplayChartContextRequest {
@@ -137,7 +191,17 @@ export function ReplayChart({
   const contextRef = useRef(onContextRequest);
   useEffect(() => { contextRef.current = onContextRequest; }, [onContextRequest]);
   const selectActiveRef = useRef(selectBarActive);
-  useEffect(() => { selectActiveRef.current = selectBarActive; }, [selectBarActive]);
+  // UX-2B — the scissors host. A ref, not state: the cursor is written from a
+  // pointermove handler, and a render per mouse move would be absurd.
+  const cursorHostRef = useRef<CursorHost | null>(null);
+  useEffect(() => {
+    selectActiveRef.current = selectBarActive;
+    // Disarming publishes no pointer event, and the chart-mount effect does not
+    // re-run on a mode toggle, so an imperatively written cursor would otherwise
+    // survive on its host until the mouse next moved. This is what makes the
+    // scissors vanish the instant a valid selection auto-disarms the mode.
+    if (!selectBarActive) restoreCursorHost(cursorHostRef);
+  }, [selectBarActive]);
   const selectBarRef = useRef(onSelectBar);
   useEffect(() => { selectBarRef.current = onSelectBar; }, [onSelectBar]);
   const fillHeightRef = useRef(fillHeight);
@@ -177,28 +241,38 @@ export function ReplayChart({
     observer.observe(container);
 
     const chartElement = chart.chartElement();
+    /*
+     * UX-2B — THE plot-boundary authority, extracted verbatim from the released
+     * right-click test so the menu and the scissors cursor can never disagree
+     * about where the plot ends. Extraction only: the arithmetic is unchanged.
+     *
+     * DOM geometry converts viewport CSS coordinates to chart-local CSS
+     * coordinates and nothing else. `timeScale().width()` is the plot width (the
+     * price scale is outside it) and `timeScale().height()` is the time-axis
+     * strip, so the plot area ends that far above the element's bottom edge.
+     */
+    const withinPlot = (clientX: number, clientY: number): boolean => {
+      const rect = chartElement.getBoundingClientRect();
+      const timeScale = chart.timeScale();
+      const localX = clientX - rect.left;
+      const localY = clientY - rect.top;
+      return localX >= 0 && localX <= timeScale.width()
+        && localY >= 0 && localY <= rect.height - timeScale.height();
+    };
+
     const onContextMenu = (event: MouseEvent) => {
       const consumer = contextRef.current;
       if (consumer === undefined) return;            // browser default left intact
       event.preventDefault();
       const rect = chartElement.getBoundingClientRect();
-      // DOM geometry converts viewport CSS coordinates to chart-local CSS
-      // coordinates and nothing else. Price and time come from the chart's own
-      // scales; no ratio, no visible-range interpolation, no devicePixelRatio.
       const localX = event.clientX - rect.left;
       const localY = event.clientY - rect.top;
-      const timeScale = chart.timeScale();
-      // `timeScale().width()` is the plot width (the price scale is outside it)
-      // and `timeScale().height()` is the time-axis strip, so the plot area ends
-      // that far above the element's bottom edge.
-      const withinPlot = localX >= 0 && localX <= timeScale.width()
-        && localY >= 0 && localY <= rect.height - timeScale.height();
-      if (!withinPlot) {
+      if (!withinPlot(event.clientX, event.clientY)) {
         consumer({ clientX: event.clientX, clientY: event.clientY, price: null, barStartUtcMs: null });
         return;
       }
       const price = series.coordinateToPrice(localY);
-      const time = timeScale.coordinateToTime(localX);
+      const time = chart.timeScale().coordinateToTime(localX);
       consumer({
         clientX: event.clientX, clientY: event.clientY,
         price: price === null ? null : price,
@@ -208,6 +282,36 @@ export function ReplayChart({
       });
     };
     chartElement.addEventListener('contextmenu', onContextMenu);
+
+    /*
+     * UX-2B — the armed scissors cursor. PRESENTATION ONLY: it observes the
+     * pointer and writes one style. It never preventDefaults, never stops
+     * propagation, never captures the pointer, and never selects a bar — the
+     * chart's own click remains the sole selection authority.
+     *
+     * The style goes on the ACTUAL EVENT TARGET rather than on a container.
+     * Lightweight Charts sets `cursor` directly on its own canvases, so a cursor
+     * inherited from an ancestor would lose to whatever the canvas specifies;
+     * the element under the pointer is the one element guaranteed to win. This
+     * also keeps us off the library's private DOM shape entirely — no rows, no
+     * cells, no child indexes, no internal class names, and notably not
+     * `panes()[0].getHTMLElement()`, which is the pane ROW and would leak the
+     * scissors onto the price scale it contains.
+     */
+    const onPointerMove = (event: PointerEvent) => {
+      const target = event.target;
+      // A non-HTMLElement target cannot carry an inline style; treat it exactly
+      // like leaving the plot rather than hunting for a stylable ancestor.
+      if (!selectActiveRef.current || !(target instanceof HTMLElement)
+        || !withinPlot(event.clientX, event.clientY)) {
+        restoreCursorHost(cursorHostRef);
+        return;
+      }
+      applyCursorHost(cursorHostRef, target);
+    };
+    const onPointerLeave = () => { restoreCursorHost(cursorHostRef); };
+    chartElement.addEventListener('pointermove', onPointerMove);
+    chartElement.addEventListener('pointerleave', onPointerLeave);
 
     /*
      * Select Bar. Subscribed exactly ONCE for the chart's lifetime and gated by
@@ -228,6 +332,10 @@ export function ReplayChart({
     return () => {
       chart.unsubscribeClick(onChartClick);
       chartElement.removeEventListener('contextmenu', onContextMenu);
+      chartElement.removeEventListener('pointermove', onPointerMove);
+      chartElement.removeEventListener('pointerleave', onPointerLeave);
+      // The host may outlive this chart, so it is put back before teardown.
+      restoreCursorHost(cursorHostRef);
       applySizeRef.current = null;
       // Primitives are released before the chart itself, and each ref is cleared
       // so a later reconcile can never remove an already-removed line.

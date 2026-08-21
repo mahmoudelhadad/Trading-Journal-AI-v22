@@ -11,7 +11,7 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it } from 'vitest';
 import { useReplayWorkspace, type ReplayWorkspaceState } from './useReplayWorkspace.js';
-import { NAV_HISTORY_DEPTH, REPLAY_FLOATING_SAFE_TOP_PX } from '@calculations/replayWorkspace.js';
+import { NAV_HISTORY_DEPTH } from '@calculations/replayWorkspace.js';
 import type { ReplayTimeframe } from '@apptypes/replay.js';
 
 const roots: Array<{ root: Root; container: HTMLElement }> = [];
@@ -56,20 +56,32 @@ describe('useReplayWorkspace — defaults', () => {
     expect(hook.latest().contextRequest).toBeNull();
   });
 
-  it('starts unfocused, docked, with Select Bar off', async () => {
+  it('starts unfocused and UNPLACED, with Select Bar off', async () => {
     const hook = await mountHook();
     expect(hook.latest().selectBarActive).toBe(false);
     expect(hook.latest().focusMode).toBe(false);
-    expect(hook.latest().toolbarMode).toBe('docked');
-    // B2d Phase 9B — the released X is preserved; Y is the shared safe-top
-    // authority, never a second literal, so it cannot drift from the drag clamp.
-    expect(hook.latest().toolbarPosition).toEqual({ x: 24, y: REPLAY_FLOATING_SAFE_TOP_PX });
+    /*
+     * UX-2A-ii-b2 — `null`, not a guessed coordinate. The hook cannot know where
+     * the chart region is, so inventing a starting position here would have been
+     * a placement decision made by the one layer that measures nothing. Null
+     * means "no desktop presentation has placed this yet", which is exactly the
+     * condition the toolbar's derivation waits for.
+     */
+    expect(hook.latest().toolbarPosition).toBeNull();
   });
 
-  it('starts the floating toolbar clear of the Header band', async () => {
+  /**
+   * UX-2A-ii-b2 — the mode is GONE from the state model, not merely defaulted.
+   * A stored mode alongside an automatic breakpoint would be a second copy of
+   * one fact, and this asserts no such copy was left behind under any name.
+   */
+  it('stores no toolbar mode of any kind', async () => {
     const hook = await mountHook();
-    // The Header owns the top 54px; the initial float must begin below it.
-    expect(hook.latest().toolbarPosition.y).toBeGreaterThan(54);
+    const keys = Object.keys(hook.latest());
+    expect(keys).not.toContain('toolbarMode');
+    expect(keys).not.toContain('setToolbarMode');
+    expect(keys.filter((key) => /mode/i.test(key)).sort())
+      .toEqual(['closeFocusMode', 'focusMode', 'toggleFocusMode']);
   });
 });
 
@@ -96,16 +108,28 @@ describe('useReplayWorkspace — Phase-6A state', () => {
     expect(hook.latest().focusMode).toBe(false);
   });
 
-  it('changes toolbar mode and floating position', async () => {
+  /**
+   * UX-2A-ii-b2 — POSITION IS PERSISTENT USER INTENT.
+   *
+   * Once anything places the strip, that placement is kept for the rest of the
+   * session. Nothing in this hook can return it to `null`, which is what makes
+   * "narrow → desktop restores where the user left it" true by construction
+   * rather than by a listener that has to remember to preserve it.
+   */
+  it('keeps a floating position once placed, and never returns to unplaced', async () => {
     const hook = await mountHook();
-    await hook.run((state) => state.setToolbarMode('floating'));
-    expect(hook.latest().toolbarMode).toBe('floating');
     await hook.run((state) => state.setToolbarPosition({ x: 320, y: 180 }));
     expect(hook.latest().toolbarPosition).toEqual({ x: 320, y: 180 });
-    await hook.run((state) => state.setToolbarMode('docked'));
-    expect(hook.latest().toolbarMode).toBe('docked');
-    // Position survives a dock/float round trip; nothing resets it.
+
+    // Every other workstation transition, including the ones a narrow viewport
+    // and a Focus toggle drive, leaves it exactly where it was.
+    await hook.run((state) => state.toggleFocusMode());
+    await hook.run((state) => state.toggleSelectBar());
+    await hook.run((state) => state.closeFocusMode());
     expect(hook.latest().toolbarPosition).toEqual({ x: 320, y: 180 });
+
+    await hook.run((state) => state.setToolbarPosition({ x: 12, y: 400 }));
+    expect(hook.latest().toolbarPosition).toEqual({ x: 12, y: 400 });
   });
 
   it('opens and closes a context request without touching anything else', async () => {
@@ -128,7 +152,6 @@ describe('useReplayWorkspace — independence of the workspace surfaces', () => 
 
     await hook.run((state) => state.toggleFocusMode());
     await hook.run((state) => state.toggleSelectBar());
-    await hook.run((state) => state.setToolbarMode('floating'));
     await hook.run((state) => state.setToolbarPosition({ x: 90, y: 90 }));
 
     expect(hook.latest().orderQuantityText).toBe('4');
@@ -342,7 +365,6 @@ describe('useReplayWorkspace — navigation history', () => {
       { clientX: 1, clientY: 2, price: 100, barStartUtcMs: 3 }));
     await hook.run((state) => state.toggleFocusMode());
     await hook.run((state) => state.toggleSelectBar());
-    await hook.run((state) => state.setToolbarMode('floating'));
     await hook.run((state) => state.setToolbarPosition({ x: 70, y: 80 }));
 
     await hook.run((state) => state.recordNavState(nav(1)));
@@ -355,7 +377,6 @@ describe('useReplayWorkspace — navigation history', () => {
     expect(hook.latest().contextRequest).toEqual({ clientX: 1, clientY: 2, price: 100, barStartUtcMs: 3 });
     expect(hook.latest().focusMode).toBe(true);
     expect(hook.latest().selectBarActive).toBe(true);
-    expect(hook.latest().toolbarMode).toBe('floating');
     expect(hook.latest().toolbarPosition).toEqual({ x: 70, y: 80 });
   });
 

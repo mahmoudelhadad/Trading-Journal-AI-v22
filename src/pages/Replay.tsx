@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Card } from '@components/ui/Card.js';
-import { HistoricalImportPanel, ReplayChart, ReplayControls, ReplayTimeReadout, ReplayTradingPanel } from '@components/replay/index.js';
+import { HistoricalImportPanel, ReplayChart, ReplayTimeReadout, ReplayTradingPanel } from '@components/replay/index.js';
 import { ReplayWorkspace } from '@components/replay/ReplayWorkspace.js';
 import { ReplayQuickTrade } from '@components/replay/ReplayQuickTrade.js';
 import { ReplayContextMenu } from '@components/replay/ReplayContextMenu.js';
 import { ReplayToolbar } from '@components/replay/ReplayToolbar.js';
+import { ReplaySecondaryControls } from '@components/replay/ReplaySecondaryControls.js';
 import { deriveReplayOverlay, resolveOverlayEligibility } from '@calculations/replayOverlay.js';
 import {
   isStepBackEnabled, lastRevealedClose, roundPriceToTick, selectBarTargetCursor,
@@ -259,6 +260,20 @@ export function ReplayPage({ snapshot, actions, sessions }: ReplayPageProps) {
    * away from and is undoable; the history stack is never touched directly here.
    */
   const focusMode = workspace.focusMode;
+  /*
+   * UX-2A-ii-b2 — the SPATIAL ANCHOR for the floating transport strip.
+   *
+   * It is the existing relative-position chart wrapper, not a new element: the
+   * strip is centred on the chart it drives, and that wrapper already bounds
+   * exactly the region containing the chart and its Quick Trade overlay. Adding
+   * a wrapper purely to hold a ref would have added a box to the layout for the
+   * benefit of a measurement.
+   *
+   * The page hands the toolbar a REF, never a rect: only the toolbar knows the
+   * moment at which measuring is meaningful, and a rect captured during render
+   * would already be stale by the time placement happened.
+   */
+  const chartRegionRef = useRef<HTMLDivElement>(null);
   const closeSelectBar = workspace.closeSelectBar;
   const closeFocusMode = workspace.closeFocusMode;
   const barsEmpty = snapshot.bars.length === 0;
@@ -301,7 +316,8 @@ export function ReplayPage({ snapshot, actions, sessions }: ReplayPageProps) {
         focus-fill chart height. */}
     <ReplayWorkspace focusMode={focusMode}
       chart={<Card padding={0} style={focusMode ? { height: '100%', marginBottom: 0 } : undefined}>
-        <div style={{ position: 'relative', height: focusMode ? '100%' : undefined }}>
+        <div ref={chartRegionRef} data-replay-chart-region=""
+          style={{ position: 'relative', height: focusMode ? '100%' : undefined }}>
           <ReplayChart bars={snapshot.bars} overlay={overlay} onContextRequest={workspace.openContextRequest}
             selectBarActive={workspace.selectBarActive} onSelectBar={selectRenderedBar} fillHeight={focusMode} />
           <ReplayQuickTrade sessions={sessions}
@@ -315,22 +331,44 @@ export function ReplayPage({ snapshot, actions, sessions }: ReplayPageProps) {
         onOrderQuantityTextChange={workspace.setOrderQuantityText}
         initialStopText={workspace.initialStopText}
         onInitialStopTextChange={workspace.setInitialStopText} /></Card>} />
-    {/* The released controls and readout live here now — exactly one instance of
-        each, unchanged, with their released handlers. */}
+    {/* The released transport lives here now — exactly one instance of each
+        control, with its released handler.
+
+        UX-2A-i — the toolbar became the PRIMARY surface only: Go To, Undo, Redo
+        and Focus moved to the fixed secondary row below it.
+
+        UX-2A-ii-a — the toolbar is now the compact primary STRIP and renders the
+        transport itself, so `snapshot` and the five released action handlers are
+        passed straight to it in place of the old `controls` slot. THE HANDLER
+        ASYMMETRY IS UNCHANGED and load-bearing: Play is the history-aware
+        wrapper, Pause is the RAW released action. The time readout moved down to
+        the secondary row in the same phase.
+
+        UX-2A-ii-b2 — no mode is passed, because there is no longer a mode to
+        pass: the toolbar derives floating-vs-docked from the viewport itself.
+        What the page still owns is the POSITION, which is real user intent, and
+        the chart region the first placement is centred on. */}
     <ReplayToolbar
-      timeReadout={<ReplayTimeReadout nowUtcMs={snapshot.nowUtcMs} />}
-      controls={<ReplayControls snapshot={snapshot} onPlay={navActions.play} onPause={actions.pause}
-        onStep={navActions.stepForward} onSpeed={actions.setSpeed} onTimeframe={navActions.setTimeframe}
-        onGoTo={navActions.goTo} />}
+      snapshot={snapshot} onPlay={navActions.play} onPause={actions.pause}
+      onStep={navActions.stepForward} onSpeed={actions.setSpeed} onTimeframe={navActions.setTimeframe}
       stepBackEnabled={isStepBackEnabled(snapshot, sessions.safetyBlocked)}
       onStepBackward={() => { void navActions.stepBackward(); }}
+      selectBarActive={workspace.selectBarActive} onToggleSelectBar={workspace.toggleSelectBar}
+      chartAnchorRef={chartRegionRef}
+      position={workspace.toolbarPosition} onPositionChange={workspace.setToolbarPosition} />
+    {/* ONE instance, rendered inside the same element tree the Focus layer wraps,
+        so exactly this instance is the one reachable in Focus. No focus-specific
+        mode, no second toolbar state, no duplicated control tree.
+
+        The readout is passed as a slot, so the SAME released component with the
+        SAME formatter renders it — this phase relocated it, nothing more. */}
+    <ReplaySecondaryControls
+      timeReadout={<ReplayTimeReadout nowUtcMs={snapshot.nowUtcMs} />}
+      nowUtcMs={snapshot.nowUtcMs} onGoTo={navActions.goTo}
       undoEnabled={workspace.canUndoNavigation && !applyingHistory}
       redoEnabled={workspace.canRedoNavigation && !applyingHistory}
       onUndo={undoNavigation} onRedo={redoNavigation}
-      selectBarActive={workspace.selectBarActive} onToggleSelectBar={workspace.toggleSelectBar}
-      focusMode={focusMode} onToggleFocusMode={workspace.toggleFocusMode}
-      mode={workspace.toolbarMode} onModeChange={workspace.setToolbarMode}
-      position={workspace.toolbarPosition} onPositionChange={workspace.setToolbarPosition} />
+      focusMode={focusMode} onToggleFocusMode={workspace.toggleFocusMode} />
     {contextRequest !== null && <ReplayContextMenu request={contextRequest} sessions={sessions}
       orderQuantityText={workspace.orderQuantityText} initialStopText={workspace.initialStopText}
       priceText={contextPriceText} onUseAsInitialStop={useClickedPriceAsStop}

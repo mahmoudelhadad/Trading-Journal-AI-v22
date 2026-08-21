@@ -1,9 +1,16 @@
 import { useCallback, useRef, useState } from 'react';
 import {
-  EMPTY_NAV_HISTORY, REPLAY_FLOATING_SAFE_TOP_PX,
+  EMPTY_NAV_HISTORY,
   canRedoNav, canUndoNav, pushNavState, redoNav, undoNav,
-  type NavHistory, type NavTransition, type WorkspaceNavState,
+  type NavHistory, type NavTransition, type ReplayToolbarPosition, type WorkspaceNavState,
 } from '@calculations/replayWorkspace.js';
+
+/**
+ * UX-2A-ii-b2 — the position type now lives with the pure geometry that derives
+ * and clamps it, and is re-exported here so the released import path keeps
+ * working. There is one declaration, not two.
+ */
+export type { ReplayToolbarPosition };
 
 /**
  * hooks/useReplayWorkspace.ts
@@ -32,8 +39,15 @@ import {
  * differ on screen, and that is not a defect.
  *
  * Scope beyond that shared text: context-menu state, Select Bar, Focus Mode,
- * toolbar dock mode and floating position, and the navigation Undo/Redo stack —
- * the complete transient workspace UI state for the Replay page.
+ * the floating toolbar position, and the navigation Undo/Redo stack — the
+ * complete transient workspace UI state for the Replay page.
+ *
+ * ── UX-2A-ii-b2 — NO TOOLBAR MODE ──────────────────────────────
+ * `toolbarMode` was removed rather than defaulted. Docked-vs-floating is no
+ * longer a decision anyone makes: it is a pure function of viewport width, which
+ * the toolbar observes directly. Storing it here would have meant keeping a
+ * second copy of a value the breakpoint already answers, and two copies of one
+ * fact is exactly how a stale mode gets rendered.
  */
 /**
  * One resolved right-click, as produced by the chart's own scales.
@@ -69,9 +83,17 @@ export interface ReplayWorkspaceState {
   focusMode: boolean;
   toggleFocusMode: () => void;
   closeFocusMode: () => void;
-  toolbarMode: ReplayToolbarMode;
-  setToolbarMode: (mode: ReplayToolbarMode) => void;
-  toolbarPosition: ReplayToolbarPosition;
+  /**
+   * Where the user has put the floating strip, or `null` for "nowhere yet".
+   *
+   * NULL IS A REAL STATE, not a missing value: it means no desktop presentation
+   * has ever placed this strip, so the toolbar should DERIVE its bottom-centre
+   * default. Once anything stores a position — a derivation or a drag — it is
+   * kept for the rest of the session, including across a trip down to a narrow
+   * viewport and back, so returning to desktop restores where the user left the
+   * strip instead of re-centring it underneath them.
+   */
+  toolbarPosition: ReplayToolbarPosition | null;
   setToolbarPosition: (position: ReplayToolbarPosition) => void;
   /**
    * B2d Phase 6B — NAVIGATION history only. The entry type carries a cursor and
@@ -127,17 +149,6 @@ export interface ResolvedNavTransition {
   historyVersion: number;
 }
 
-export type ReplayToolbarMode = 'docked' | 'floating';
-
-export interface ReplayToolbarPosition { x: number; y: number }
-
-/**
- * Only used once Float is first chosen; the toolbar clamps it on measure. The Y
- * is the shared safe-top authority, so a first Float can never land the drag
- * handle under the Header. The released X is unchanged.
- */
-const INITIAL_FLOATING_POSITION: ReplayToolbarPosition = { x: 24, y: REPLAY_FLOATING_SAFE_TOP_PX };
-
 export function useReplayWorkspace(): ReplayWorkspaceState {
   // Released panel defaults: quantity '1', stop blank (blank means "no stop").
   const [orderQuantityText, setOrderQuantityText] = useState('1');
@@ -149,11 +160,12 @@ export function useReplayWorkspace(): ReplayWorkspaceState {
   }, []);
   const closeContextRequest = useCallback(() => { setContextRequest(null); }, []);
   // B2d Phase 6A — workstation UI state. Transient like everything else here:
-  // a reload legitimately returns to docked, unfocused, Select Bar off.
+  // a reload legitimately returns to unplaced, unfocused, Select Bar off.
   const [selectBarActive, setSelectBarActive] = useState(false);
   const [focusMode, setFocusMode] = useState(false);
-  const [toolbarMode, setToolbarMode] = useState<ReplayToolbarMode>('docked');
-  const [toolbarPosition, setToolbarPosition] = useState<ReplayToolbarPosition>(INITIAL_FLOATING_POSITION);
+  // Starts UNPLACED. The first desktop presentation derives a bottom-centre
+  // position from the measured chart region; nothing is guessed here.
+  const [toolbarPosition, setToolbarPosition] = useState<ReplayToolbarPosition | null>(null);
   const toggleSelectBar = useCallback(() => { setSelectBarActive((active) => !active); }, []);
   const closeSelectBar = useCallback(() => { setSelectBarActive(false); }, []);
   const toggleFocusMode = useCallback(() => { setFocusMode((focused) => !focused); }, []);
@@ -209,7 +221,7 @@ export function useReplayWorkspace(): ReplayWorkspaceState {
     contextRequest, openContextRequest, closeContextRequest,
     selectBarActive, toggleSelectBar, closeSelectBar,
     focusMode, toggleFocusMode, closeFocusMode,
-    toolbarMode, setToolbarMode, toolbarPosition, setToolbarPosition,
+    toolbarPosition, setToolbarPosition,
     navHistory,
     canUndoNavigation: canUndoNav(navHistory),
     canRedoNavigation: canRedoNav(navHistory),

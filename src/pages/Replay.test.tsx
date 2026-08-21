@@ -16,7 +16,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FOCUS_LAYER_Z_INDEX, ReplayPage, type ReplayPageProps } from './Replay.js';
 import { selectBarTargetCursor } from '@calculations/replayWorkspace.js';
-import { formatReplayGoToTime } from '@calculations/displayTime.js';
+import { formatReplayGoToTime, formatReplayTime } from '@calculations/displayTime.js';
 import type { HistoricalBar } from '@apptypes/marketData.js';
 import type { ReplaySnapshot } from '@apptypes/replay.js';
 import type { ReplaySessionsState } from '@hooks/useReplaySessions.js';
@@ -161,6 +161,7 @@ const button = (c: HTMLElement, text: string) =>
   Array.from(c.querySelectorAll('button')).find((item) =>
     item.textContent?.trim() === text || item.getAttribute('aria-label') === text);
 const toolbar = (c: HTMLElement) => c.querySelector<HTMLElement>('[data-replay-toolbar]')!;
+const secondary = (c: HTMLElement) => c.querySelector<HTMLElement>('[data-replay-secondary-controls]')!;
 const toggleState = (c: HTMLElement, name: string) =>
   c.querySelector<HTMLElement>(`[data-replay-toggle="${name}"]`)!.getAttribute('data-replay-active');
 const goToInputs = (c: HTMLElement) => c.querySelectorAll('#replay-go-to');
@@ -196,28 +197,190 @@ async function rightClickChart() {
   });
 }
 
+/**
+ * Replay UX Refresh UX-2A-ii-b2 — AUTOMATIC RESPONSIVE TRANSPORT, at the level
+ * that composes it.
+ *
+ * `ReplayToolbar.test.tsx` proves the rule in isolation. What only this file can
+ * prove is that the real page wires no mode through, exposes no mode control
+ * anywhere in either region, and hands the toolbar a real chart region to place
+ * itself against.
+ *
+ * These deliberately use the FALLBACK responsive channel. jsdom's `matchMedia`
+ * answers `false` to every query, including a trivially true one, so production
+ * classifies it as non-evaluating and reads `window.innerWidth` — which is
+ * exactly the behaviour under test here, and is why no media-query stub is
+ * installed in this file.
+ */
+describe('ReplayPage — automatic responsive transport', () => {
+  const mode = (c: HTMLElement) => toolbar(c).getAttribute('data-replay-toolbar-mode');
+
+  it('presents the transport floating on a desktop viewport, with its grip', async () => {
+    const { container } = await render();
+    expect(mode(container)).toBe('floating');
+    expect(container.querySelector('[data-replay-toolbar-handle]')).not.toBeNull();
+  });
+
+  it('presents the transport docked on a narrow viewport, with no grip', async () => {
+    Object.defineProperty(window, 'innerWidth', { value: 500, configurable: true });
+    const { container } = await render();
+    expect(mode(container)).toBe('docked');
+    expect(container.querySelector('[data-replay-toolbar-handle]')).toBeNull();
+  });
+
+  it('crosses in both directions with no user action at all', async () => {
+    const { container } = await render();
+    expect(mode(container)).toBe('floating');
+
+    Object.defineProperty(window, 'innerWidth', { value: 500, configurable: true });
+    await act(async () => { window.dispatchEvent(new window.Event('resize')); });
+    expect(mode(container)).toBe('docked');
+    expect(container.querySelector('[data-replay-toolbar-handle]')).toBeNull();
+
+    Object.defineProperty(window, 'innerWidth', { value: 1400, configurable: true });
+    await act(async () => { window.dispatchEvent(new window.Event('resize')); });
+    expect(mode(container)).toBe('floating');
+    expect(container.querySelector('[data-replay-toolbar-handle]')).not.toBeNull();
+  });
+
+  /**
+   * The whole point of the phase, asserted where a user would meet it: there is
+   * no mode control on the page. Not in the strip, not in the secondary row, not
+   * under another name — the complete button inventory is checked.
+   */
+  it('exposes no Float or Dock control anywhere on the page', async () => {
+    const { container } = await render();
+    expect(button(container, 'Float')).toBeUndefined();
+    expect(button(container, 'Dock')).toBeUndefined();
+    const names = Array.from(container.querySelectorAll('button'))
+      .map((item) => item.getAttribute('aria-label') ?? item.textContent?.trim() ?? '');
+    for (const name of names) {
+      expect(/^(float|dock|pin|unpin|detach)$/i.test(name), name).toBe(false);
+    }
+  });
+
+  /**
+   * UX-2A-ii-b2 §16 — the placement anchor is the EXISTING relative chart
+   * wrapper, the one that already bounds the chart and its Quick Trade overlay.
+   * Exactly one, and it really is that element rather than a new box beside it.
+   */
+  it('marks exactly one chart region for the toolbar to place itself against', async () => {
+    const { container } = await render();
+    const regions = container.querySelectorAll<HTMLElement>('[data-replay-chart-region]');
+    expect(regions).toHaveLength(1);
+    expect(regions[0].style.position).toBe('relative');
+    expect(regions[0].querySelector('[data-replay-quick-trade]')).not.toBeNull();
+  });
+
+  /** A viewport crossing is a presentation change; it navigates nothing. */
+  it('navigates nothing and clears no history when the breakpoint is crossed', async () => {
+    const actions = actionsOf();
+    await render({ actions });
+    Object.defineProperty(window, 'innerWidth', { value: 500, configurable: true });
+    await act(async () => { window.dispatchEvent(new window.Event('resize')); });
+    Object.defineProperty(window, 'innerWidth', { value: 1400, configurable: true });
+    await act(async () => { window.dispatchEvent(new window.Event('resize')); });
+    expect(actions.goTo).not.toHaveBeenCalled();
+    expect(actions.stepForward).not.toHaveBeenCalled();
+    expect(actions.play).not.toHaveBeenCalled();
+    expect(actions.setTimeframe).not.toHaveBeenCalled();
+  });
+});
+
 describe('ReplayPage — toolbar composition', () => {
-  it('renders the released controls and readout exactly once, inside the toolbar', async () => {
+  it('renders the released controls and readout exactly once', async () => {
     const { container } = await render();
     expect(goToInputs(container)).toHaveLength(1);
     expect(readouts(container)).toHaveLength(1);
     expect(container.querySelectorAll('[data-replay-toolbar]')).toHaveLength(1);
-    expect(toolbar(container).contains(goToInputs(container)[0])).toBe(true);
-    expect(toolbar(container).contains(readouts(container)[0])).toBe(true);
+    /*
+     * UX-2A-ii-a — the readout is now the SECONDARY row's, on purpose. Its ~50
+     * character line cannot sit inside the compact primary strip, so this phase
+     * relocated it there INTACT: the same released component, the same
+     * formatter, the same text. UX-3 still owns the final bottom-right chart
+     * treatment; this is an interim home, not that design.
+     */
+    expect(secondary(container).contains(readouts(container)[0])).toBe(true);
+    expect(toolbar(container).contains(readouts(container)[0])).toBe(false);
     // Released controls keep their released behaviour and are not duplicated.
     expect(Array.from(container.querySelectorAll('button'))
       .filter((item) => item.getAttribute('aria-label') === 'Play')).toHaveLength(1);
   });
 
   /**
-   * B2d Phase 9A — the six core controls became icon-only chart controls. These
+   * Replay UX Refresh UX-2A-ii-a — the readout MOVED and nothing else about it
+   * changed. Comparing the rendered text against the released formatter directly
+   * is what proves the relocation reformatted nothing and shifted no timezone.
+   */
+  it('keeps the released readout output byte-for-byte after the move', async () => {
+    const { container } = await render();
+    expect(readouts(container)[0].textContent).toBe(formatReplayTime(T0 + 10 * MINUTE));
+  });
+
+  /**
+   * Replay UX Refresh UX-2A-i, extended by UX-2A-ii-a — the PRIMARY / SECONDARY
+   * boundary, asserted at the level that owns the composition. Each control
+   * still exists exactly once on the page; what changed is which region renders
+   * it. UX-2A-ii-a moved two more across: the time readout and Dock/Float —
+   * and UX-2A-ii-b2 then DELETED Dock/Float outright, so the secondary row's
+   * membership is now exactly the four navigation and workspace actions.
+   */
+  it('splits the primary toolbar from one fixed secondary row', async () => {
+    const { container } = await render();
+    expect(container.querySelectorAll('[data-replay-secondary-controls]')).toHaveLength(1);
+    // Secondary owns Go To, Undo, Redo and Focus...
+    for (const label of ['Go To', 'Undo', 'Redo', 'Focus']) {
+      expect(secondary(container).contains(button(container, label)!), label).toBe(true);
+      expect(toolbar(container).contains(button(container, label)!), label).toBe(false);
+    }
+    expect(secondary(container).contains(goToInputs(container)[0])).toBe(true);
+    // ...while the toolbar keeps exactly the six-control primary transport strip.
+    for (const label of ['Step Backward', 'Play', 'Step Forward', 'Select Bar']) {
+      expect(toolbar(container).contains(button(container, label)!), label).toBe(true);
+    }
+    expect(toolbar(container).querySelectorAll('select')).toHaveLength(2);
+    // Neither region is duplicated, so no control has two owners.
+    for (const label of ['Go To', 'Undo', 'Redo', 'Focus',
+      'Play', 'Step Forward', 'Step Backward', 'Select Bar']) {
+      const matches = Array.from(container.querySelectorAll('button')).filter((item) =>
+        item.textContent?.trim() === label || item.getAttribute('aria-label') === label);
+      expect(matches, label).toHaveLength(1);
+    }
+  });
+
+  /**
+   * The strip's exact membership and order, asserted where the real page
+   * composes it — `ReplayToolbar.test.tsx` proves the same contract in
+   * isolation, but only here is the toolbar wired to the real snapshot and the
+   * real handlers, so only here can a page-level regression show up.
+   */
+  it('gives the primary strip exactly six controls in the exact order', async () => {
+    const { container } = await render();
+    const names = Array.from(toolbar(container).querySelectorAll<HTMLElement>('button, select'))
+      .map((item) => item.closest<HTMLElement>('[data-replay-primary-control]')?.dataset.replayPrimaryControl
+        ?? item.getAttribute('aria-label') ?? item.textContent?.trim() ?? '');
+    // UX-2A-ii-b1 FINAL order: the drag handle (not a control) leads at the
+    // far left when floating, then the transport, then the chart-display pair,
+    // with Select Bar's scissors at the far right.
+    expect(names).toEqual([
+      'Step Backward', 'Play', 'Step Forward', 'Timeframe', 'Speed', 'Select Bar',
+    ]);
+  });
+
+  /**
+   * B2d Phase 9A — the core controls became icon-only chart controls. These
    * assert the FACE and the NAME; every behavioural test in this file continues
    * to locate them by name, which is what proves the conversion changed nothing
    * but presentation.
+   *
+   * UX-1 — Play and Pause are now ONE control, so this list holds the four
+   * controls that are always present plus whichever face the transport button
+   * is currently wearing. The transport control's own contract has its own
+   * describe block below.
    */
-  it('renders the six core controls as named icon-only chart controls', async () => {
+  it('renders the core controls as named icon-only chart controls', async () => {
     const { container } = await render();
-    for (const label of ['Play', 'Pause', 'Step Forward', 'Step Backward', 'Undo', 'Redo']) {
+    for (const label of ['Play', 'Step Forward', 'Step Backward', 'Undo', 'Redo']) {
       const control = button(container, label)!;
       expect(control, label).toBeDefined();
       expect(control.tagName, label).toBe('BUTTON');            // never a div-as-button
@@ -228,16 +391,45 @@ describe('ReplayPage — toolbar composition', () => {
     }
   });
 
+  it('gives the playing transport face the same icon-only control contract', async () => {
+    const { container } = await render({ snapshot: snapshotOf({ playState: 'playing' }) });
+    const control = button(container, 'Pause')!;
+    expect(control).toBeDefined();
+    expect(control.tagName).toBe('BUTTON');
+    expect(control.getAttribute('aria-label')).toBe('Pause');
+    expect(control.getAttribute('title')).toBe('Pause');
+    expect(control.querySelector('svg')).not.toBeNull();
+    expect(control.textContent?.trim()).toBe('');
+  });
+
+  /**
+   * UX-2A-ii-b1 — Select Bar LEFT this list. It became an icon-only scissors
+   * control, so it is now asserted alongside the other icon faces below; Go To
+   * and Focus live in the secondary row and keep their released text faces.
+   */
   it('keeps the surrounding controls as their released non-icon faces', async () => {
     const { container } = await render();
-    // Explicitly NOT converted by Phase 9A.
-    for (const label of ['Go To', 'Select Bar', 'Focus']) {
+    for (const label of ['Go To', 'Focus']) {
       const control = button(container, label)!;
       expect(control, label).toBeDefined();
       expect(control.textContent?.trim(), label).toBe(label);
       expect(control.querySelector('svg'), label).toBeNull();
     }
     expect(goToInputs(container)).toHaveLength(1);
+  });
+
+  it('renders Select Bar as an icon-only control that keeps its released name', async () => {
+    const { container } = await render();
+    const control = button(container, 'Select Bar')!;
+    expect(control).toBeDefined();
+    expect(control.getAttribute('aria-label')).toBe('Select Bar');
+    expect(control.getAttribute('title')).toBe('Select Bar');
+    expect(control.querySelector('svg')).not.toBeNull();
+    expect(control.textContent?.trim()).toBe('');
+    // Still exactly one, and still the toolbar's.
+    expect(Array.from(container.querySelectorAll('button'))
+      .filter((item) => item.getAttribute('aria-label') === 'Select Bar')).toHaveLength(1);
+    expect(toolbar(container).contains(control)).toBe(true);
   });
 
   it('renders the navigation Undo and Redo controls, initially unavailable', async () => {
@@ -708,6 +900,114 @@ describe('ReplayPage — cross-timeframe history transaction', () => {
   });
 });
 
+/**
+ * Replay UX Refresh UX-1 — the single Play/Pause transport control.
+ *
+ * An isolated INTERACTION change: the released pair became one button whose
+ * face, accessible name and handler follow the current action. These assert the
+ * merged contract itself. The released HISTORY semantics it must not disturb
+ * are proven by their own existing tests and are deliberately not restated
+ * here — `ReplayPage — playback history` still exercises the pre-play
+ * checkpoint through this same control, and `does not record Pause or a speed
+ * change` still proves Pause creates no navigation frame.
+ */
+describe('ReplayPage — single Play/Pause transport control', () => {
+  it('offers only Play, never a simultaneous Pause, while not playing', async () => {
+    const { container } = await render();
+    expect(button(container, 'Play')).toBeDefined();
+    expect(button(container, 'Pause')).toBeUndefined();
+    expect(Array.from(container.querySelectorAll('button'))
+      .filter((item) => item.getAttribute('aria-label') === 'Play')).toHaveLength(1);
+  });
+
+  it('offers only Pause, never a simultaneous Play, while playing', async () => {
+    const { container } = await render({ snapshot: snapshotOf({ playState: 'playing' }) });
+    expect(button(container, 'Pause')).toBeDefined();
+    expect(button(container, 'Play')).toBeUndefined();
+    expect(Array.from(container.querySelectorAll('button'))
+      .filter((item) => item.getAttribute('aria-label') === 'Pause')).toHaveLength(1);
+  });
+
+  it('invokes the released Play path exactly once while not playing', async () => {
+    const actions = actionsOf();
+    const { container } = await render({ actions });
+    await click(button(container, 'Play')!);
+    expect(actions.play).toHaveBeenCalledTimes(1);
+    expect(actions.pause).not.toHaveBeenCalled();
+  });
+
+  it('invokes the released Pause path exactly once while playing', async () => {
+    const actions = actionsOf();
+    const { container } = await render({ actions, snapshot: snapshotOf({ playState: 'playing' }) });
+    await click(button(container, 'Pause')!);
+    expect(actions.pause).toHaveBeenCalledTimes(1);
+    expect(actions.play).not.toHaveBeenCalled();
+  });
+
+  /**
+   * The SAME element carries both faces. This is what makes the transition an
+   * in-place update rather than a swap of two controls, so keyboard focus and
+   * the control's position survive a play/pause round trip. jsdom proves the
+   * element identity; it proves nothing about the absence of a visual jump.
+   */
+  it('keeps one element across the whole play → pause → play round trip', async () => {
+    const view = await render();
+    const control = button(view.container, 'Play')!;
+
+    await view.rerender({ snapshot: snapshotOf({ playState: 'playing' }) });
+    expect(control.getAttribute('aria-label')).toBe('Pause');
+    expect(control.getAttribute('title')).toBe('Pause');
+    expect(control.isConnected).toBe(true);
+
+    await view.rerender({ snapshot: snapshotOf({ playState: 'paused' }) });
+    expect(control.getAttribute('aria-label')).toBe('Play');
+    expect(control.getAttribute('title')).toBe('Play');
+    expect(control.isConnected).toBe(true);
+  });
+
+  /** Deliberately an action button, not a persistent pressed/unpressed toggle. */
+  it('carries no aria-pressed in either state', async () => {
+    const view = await render();
+    expect(button(view.container, 'Play')!.hasAttribute('aria-pressed')).toBe(false);
+    await view.rerender({ snapshot: snapshotOf({ playState: 'playing' }) });
+    expect(button(view.container, 'Pause')!.hasAttribute('aria-pressed')).toBe(false);
+  });
+
+  /*
+   * Enablement is the exact merge of the two released expressions, so the two
+   * halves that survive are the only ones that can still be reached.
+   */
+  it('disables Play while the runtime is loading, and fires nothing', async () => {
+    const actions = actionsOf();
+    const { container } = await render({ actions, snapshot: snapshotOf({ loading: true }) });
+    const control = button(container, 'Play')!;
+    expect(control.disabled).toBe(true);        // genuinely disabled, not merely styled
+    await click(control);
+    expect(actions.play).not.toHaveBeenCalled();
+  });
+
+  it('keeps Pause enabled while playing, including during a load', async () => {
+    const { container } = await render({ snapshot: snapshotOf({ playState: 'playing', loading: true }) });
+    expect(button(container, 'Pause')!.disabled).toBe(false);
+  });
+
+  it('leaves Step Forward and the surrounding controls untouched', async () => {
+    const view = await render();
+    const unchanged = () => {
+      expect(button(view.container, 'Step Forward')?.disabled).toBe(false);
+      expect(button(view.container, 'Step Backward')).toBeDefined();
+      expect(button(view.container, 'Undo')).toBeDefined();
+      expect(button(view.container, 'Redo')).toBeDefined();
+      expect(button(view.container, 'Select Bar')).toBeDefined();
+      expect(goToInputs(view.container)).toHaveLength(1);
+      expect(readouts(view.container)).toHaveLength(1);
+    };
+    unchanged();
+    await view.rerender({ snapshot: snapshotOf({ playState: 'playing' }) });
+    unchanged();
+  });
+});
+
 describe('ReplayPage — playback history', () => {
   it('records one pre-play checkpoint and no playback frame', async () => {
     const actions = actionsOf();
@@ -886,14 +1186,16 @@ describe('ReplayPage — history clearing', () => {
     expect(button(view.container, 'Undo')?.disabled).toBe(true);
   });
 
-  it('does NOT clear for a display-timeframe change, Focus, dock or form state', async () => {
+  it('does NOT clear for a display-timeframe change, Focus, or form state', async () => {
     const view = await withOneFrame();
     await view.rerender({ snapshot: snapshotOf({ nowUtcMs: T0 + 2 * MINUTE, timeframe: '5m' }) });
     expect(button(view.container, 'Undo')?.disabled).toBe(false);
 
     await click(button(view.container, 'Focus')!);
     await click(button(view.container, 'Exit Focus')!);
-    await click(button(view.container, 'Float')!);
+    // UX-2A-ii-b2 — the Float press that used to stand here is gone with the
+    // control; the equivalent workspace change is now a viewport crossing, and
+    // it is proven not to clear history in the responsive describe below.
     await click(button(view.container, 'Select Bar')!);
     const quantity = view.container.querySelector<HTMLInputElement>('[data-replay-quick-trade] input')!;
     const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!;
@@ -1038,5 +1340,38 @@ describe('ReplayPage — Focus Mode', () => {
     expect(container.querySelectorAll('[data-replay-toolbar]')).toHaveLength(1);
     expect(goToInputs(container)).toHaveLength(1);
     expect(button(container, 'Step Backward')).toBeDefined();
+  });
+
+  /**
+   * Replay UX Refresh UX-2A-i — the secondary controls must stay REACHABLE in
+   * Focus, and must be the SAME single instance. A duplicated tree or a
+   * focus-specific mode would show up here as a second row.
+   */
+  it('keeps exactly one reachable secondary row in Focus', async () => {
+    const { container } = await render();
+    const before = secondary(container);
+    await click(button(container, 'Focus')!);
+    expect(container.querySelectorAll('[data-replay-secondary-controls]')).toHaveLength(1);
+    // The very same element, never unmounted and re-created for Focus.
+    expect(secondary(container)).toBe(before);
+    expect(secondary(container).isConnected).toBe(true);
+    // Every control the Focus decision requires stays reachable.
+    for (const label of ['Go To', 'Undo', 'Redo', 'Exit Focus']) {
+      expect(button(container, label), label).toBeDefined();
+      expect(secondary(container).contains(button(container, label)!), label).toBe(true);
+    }
+    // The focused layer really is the ancestor, so nothing is stranded outside it.
+    const layer = container.querySelector('[data-replay-focus-layer]')!;
+    expect(layer.contains(secondary(container))).toBe(true);
+  });
+
+  it('leaves Focus through the secondary row and restores the normal row', async () => {
+    const { container } = await render();
+    await click(button(container, 'Focus')!);
+    expect(button(container, 'Focus')).toBeUndefined();
+    await click(button(container, 'Exit Focus')!);
+    expect(container.querySelector('[data-replay-focus-layer]')).toBeNull();
+    expect(container.querySelectorAll('[data-replay-secondary-controls]')).toHaveLength(1);
+    expect(button(container, 'Focus')).toBeDefined();
   });
 });

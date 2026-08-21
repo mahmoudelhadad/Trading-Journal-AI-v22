@@ -106,6 +106,115 @@ export function redoNav(history: NavHistory, current: WorkspaceNavState): NavTra
  */
 export const REPLAY_FLOATING_SAFE_TOP_PX = 72;
 
+// ─── Automatic responsive transport (UX-2A-ii-b2) ─────────────
+
+/**
+ * UX-2A-ii-b2 — the ONE floating-eligibility threshold, in CSS px.
+ *
+ * It moved here from `ReplayToolbar` because it stopped being a toolbar detail:
+ * it is now the whole rule. There is no Dock/Float action any more, so at or
+ * above this width the transport IS floating and below it the transport IS
+ * docked — the user never chooses, and nothing can disagree about where the
+ * boundary is, because this is the only place the number exists. The media
+ * query string that observes that boundary in a real browser is BUILT from this
+ * constant rather than written out, so the observed boundary and the compared
+ * boundary cannot drift apart.
+ */
+export const FLOATING_MIN_VIEWPORT_WIDTH = 768;
+
+/**
+ * Vertical space, in CSS px, that the chart's own TIME-SCALE row occupies along
+ * the bottom edge of the chart region. The floating strip is placed above it, so
+ * the initial position never covers the axis a user reads while stepping.
+ *
+ * A measured released value, deliberately NOT a chart-library query: asking
+ * lightweight-charts for its internal pane geometry would couple toolbar
+ * placement to a third-party layout this repository does not own. A plain
+ * reserve is both sufficient and inspectable.
+ */
+export const REPLAY_TIME_SCALE_RESERVE_PX = 28;
+
+/** Breathing room between the strip's bottom edge and the reserved time scale. */
+export const REPLAY_TOOLBAR_BOTTOM_CLEARANCE_PX = 8;
+
+/** Minimum gap between a floating strip and the left/right/bottom viewport edges. */
+export const REPLAY_FLOATING_VIEWPORT_MARGIN_PX = 4;
+
+/** Plain geometry — deliberately NOT a DOMRect, so this module stays DOM-free. */
+export interface ReplayRegionRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+export interface ReplaySize { width: number; height: number }
+
+/** Absolute viewport coordinates of the floating transport strip. */
+export interface ReplayToolbarPosition { x: number; y: number }
+
+/**
+ * `Math.min(Math.max(...))` with the released asymmetry preserved exactly: when
+ * the available span is smaller than the minimum — a viewport narrower than the
+ * strip — the MINIMUM wins, so the strip stays reachable rather than being
+ * pushed off the top or the left.
+ */
+function clampAxis(value: number, max: number, min: number): number {
+  return Math.min(Math.max(value, min), Math.max(min, max));
+}
+
+/**
+ * The ONE floating clamp. The derived initial position and every dragged
+ * position both pass through here, so a first placement and a drag can never
+ * obey different edges.
+ *
+ * The Y floor is `REPLAY_FLOATING_SAFE_TOP_PX`, never the plain margin, so no
+ * placement and no drag can park the strip's grip under the sticky Header.
+ */
+export function clampReplayToolbarPosition(
+  position: ReplayToolbarPosition,
+  strip: ReplaySize,
+  viewport: ReplaySize,
+): ReplayToolbarPosition {
+  const margin = REPLAY_FLOATING_VIEWPORT_MARGIN_PX;
+  return {
+    x: clampAxis(position.x, viewport.width - strip.width - margin, margin),
+    y: clampAxis(position.y, viewport.height - strip.height - margin, REPLAY_FLOATING_SAFE_TOP_PX),
+  };
+}
+
+/**
+ * UX-2A-ii-b2 — where a floating transport strip goes the FIRST time a desktop
+ * viewport presents it, and only then.
+ *
+ * The anchor is the CHART REGION, not the viewport: the strip is a chart tool,
+ * so it belongs centred on the thing it drives rather than on a page whose width
+ * includes panels the transport has nothing to do with.
+ *
+ *   x   centre of the chart region
+ *   y   the chart's bottom edge, minus the reserved time-scale row, minus the
+ *       bottom clearance, minus the strip's own height
+ *
+ * The result is then clamped by the single clamp above, which is what keeps a
+ * short chart, a tall strip or a small viewport from producing a position under
+ * the Header or off an edge. Rounding happens before clamping, so the published
+ * position is a whole pixel and a later drag starts from an exact value.
+ *
+ * This is DERIVATION ONLY. It is never re-run to "re-centre" a strip the user
+ * has already dragged; that decision belongs to the caller, which derives at
+ * most once — while no position is stored at all.
+ */
+export function deriveBottomCentreToolbarPosition(
+  chart: ReplayRegionRect,
+  strip: ReplaySize,
+  viewport: ReplaySize,
+): ReplayToolbarPosition {
+  const x = Math.round(chart.left + (chart.width - strip.width) / 2);
+  const y = Math.round(chart.top + chart.height
+    - REPLAY_TIME_SCALE_RESERVE_PX - REPLAY_TOOLBAR_BOTTOM_CLEARANCE_PX - strip.height);
+  return clampReplayToolbarPosition({ x, y }, strip, viewport);
+}
+
 // ─── Select Bar ───────────────────────────────────────────────
 
 /**

@@ -7,8 +7,24 @@
  * every function under test is a pure value transformation.
  */
 import { describe, expect, it } from 'vitest';
+/*
+ * UX-2A-ii-b2 — the responsive production sources, imported as TEXT.
+ *
+ * `?raw` is Vite's own mechanism and is already available through
+ * `vite/client`, so this adds no dependency and no Node type surface: the files
+ * arrive as strings through the same resolver the app is built with.
+ */
+import ownerSource from './replayWorkspace.ts?raw';
+import toolbarSource from '@components/replay/ReplayToolbar.tsx?raw';
+import secondarySource from '@components/replay/ReplaySecondaryControls.tsx?raw';
+import replayPageSource from '@pages/Replay.tsx?raw';
+import workspaceHookSource from '@hooks/useReplayWorkspace.ts?raw';
 import {
-  EMPTY_NAV_HISTORY, NAV_HISTORY_DEPTH, canRedoNav, canUndoNav, isStepBackEnabled,
+  EMPTY_NAV_HISTORY, FLOATING_MIN_VIEWPORT_WIDTH, NAV_HISTORY_DEPTH,
+  REPLAY_FLOATING_SAFE_TOP_PX, REPLAY_FLOATING_VIEWPORT_MARGIN_PX,
+  REPLAY_TIME_SCALE_RESERVE_PX, REPLAY_TOOLBAR_BOTTOM_CLEARANCE_PX,
+  canRedoNav, canUndoNav, clampReplayToolbarPosition, deriveBottomCentreToolbarPosition,
+  isStepBackEnabled,
   isTradingMutationDisabled, lastRevealedClose, parseEntryIntent, parseInitialStop,
   parseOrderQuantity, pushNavState, redoNav, roundPriceToTick, selectBarTargetCursor, undoNav,
   type NavHistory, type TradingMutationState, type WorkspaceNavState,
@@ -348,5 +364,148 @@ describe('roundPriceToTick', () => {
   it('works for a whole-number tick size', () => {
     expect(roundPriceToTick(101.4, 1)).toBe(101);
     expect(roundPriceToTick(101.6, 1)).toBe(102);
+  });
+});
+
+/**
+ * Replay UX Refresh UX-2A-ii-b2 — the pure toolbar-placement geometry.
+ *
+ * This is where the bottom-centre algorithm actually lives, and it is tested
+ * here rather than through the component because it has no React, DOM or
+ * chart-library dependency of any kind: it is arithmetic over three plain
+ * rectangles. Everything the toolbar does with it is wiring.
+ */
+describe('replayWorkspace — floating toolbar geometry', () => {
+  const CHART = { left: 100, top: 50, width: 800, height: 400 };
+  const STRIP = { width: 328, height: 38 };
+  const VIEWPORT = { width: 1400, height: 900 };
+
+  it('centres the strip horizontally on the chart region, not the viewport', () => {
+    const position = deriveBottomCentreToolbarPosition(CHART, STRIP, VIEWPORT);
+    expect(position.x).toBe(CHART.left + (CHART.width - STRIP.width) / 2);
+    // Chart-relative, so a chart that is not centred in the viewport moves it.
+    const shifted = deriveBottomCentreToolbarPosition({ ...CHART, left: 300 }, STRIP, VIEWPORT);
+    expect(shifted.x).toBe(300 + (CHART.width - STRIP.width) / 2);
+  });
+
+  it('sits above the reserved time scale with the bottom clearance kept clear', () => {
+    const position = deriveBottomCentreToolbarPosition(CHART, STRIP, VIEWPORT);
+    const chartBottom = CHART.top + CHART.height;
+    expect(position.y).toBe(chartBottom
+      - REPLAY_TIME_SCALE_RESERVE_PX - REPLAY_TOOLBAR_BOTTOM_CLEARANCE_PX - STRIP.height);
+    // Stated as the property that matters: the strip's own bottom edge clears
+    // the time-scale row by exactly the clearance.
+    expect(chartBottom - REPLAY_TIME_SCALE_RESERVE_PX - (position.y + STRIP.height))
+      .toBe(REPLAY_TOOLBAR_BOTTOM_CLEARANCE_PX);
+  });
+
+  it('uses the frozen reserve and clearance constants', () => {
+    expect(REPLAY_TIME_SCALE_RESERVE_PX).toBe(28);
+    expect(REPLAY_TOOLBAR_BOTTOM_CLEARANCE_PX).toBe(8);
+  });
+
+  it('never places the strip above the shared safe top', () => {
+    // A chart short enough that the honest answer would be under the Header.
+    const short = { left: 100, top: 0, width: 800, height: 60 };
+    expect(deriveBottomCentreToolbarPosition(short, STRIP, VIEWPORT).y)
+      .toBe(REPLAY_FLOATING_SAFE_TOP_PX);
+  });
+
+  it('keeps the strip inside the left, right and bottom viewport edges', () => {
+    const margin = REPLAY_FLOATING_VIEWPORT_MARGIN_PX;
+    // A chart hanging off the right edge cannot push the strip off with it.
+    const right = deriveBottomCentreToolbarPosition(
+      { ...CHART, left: 1300 }, STRIP, VIEWPORT);
+    expect(right.x).toBe(VIEWPORT.width - STRIP.width - margin);
+    // ...nor off the left.
+    const left = deriveBottomCentreToolbarPosition(
+      { ...CHART, left: -900 }, STRIP, VIEWPORT);
+    expect(left.x).toBe(margin);
+    // A chart taller than the viewport cannot push it below the bottom edge.
+    const tall = deriveBottomCentreToolbarPosition(
+      { ...CHART, height: 2000 }, STRIP, VIEWPORT);
+    expect(tall.y).toBe(VIEWPORT.height - STRIP.height - margin);
+  });
+
+  /**
+   * The degenerate case: a viewport narrower than the strip itself. The minimum
+   * must win over the maximum, so the strip stays reachable at the margin rather
+   * than being pushed off the left edge by a negative available span.
+   */
+  it('keeps an oversized strip reachable rather than pushing it off screen', () => {
+    const tiny = { width: 200, height: 300 };
+    const position = deriveBottomCentreToolbarPosition(CHART, STRIP, tiny);
+    // The strip is wider than the whole viewport, so the available span is
+    // NEGATIVE. The minimum wins, leaving it at the margin and reachable.
+    expect(position.x).toBe(REPLAY_FLOATING_VIEWPORT_MARGIN_PX);
+    // Vertically there is still room, so the bottom edge is what binds.
+    expect(position.y).toBe(tiny.height - STRIP.height - REPLAY_FLOATING_VIEWPORT_MARGIN_PX);
+  });
+
+  /** The vertical degenerate case: safe top outranks a bottom edge above it. */
+  it('floors at the safe top when the viewport is shorter than the safe band', () => {
+    const squat = { width: 1400, height: 80 };
+    expect(deriveBottomCentreToolbarPosition(CHART, STRIP, squat).y)
+      .toBe(REPLAY_FLOATING_SAFE_TOP_PX);
+    expect(clampReplayToolbarPosition({ x: 0, y: 0 }, STRIP, squat).y)
+      .toBe(REPLAY_FLOATING_SAFE_TOP_PX);
+  });
+
+  it('returns whole pixels', () => {
+    const odd = deriveBottomCentreToolbarPosition(
+      { left: 0.5, top: 0.5, width: 801, height: 401 }, { width: 327, height: 37 }, VIEWPORT);
+    expect(Number.isInteger(odd.x)).toBe(true);
+    expect(Number.isInteger(odd.y)).toBe(true);
+  });
+
+  it('clamps a dragged position through the same rules', () => {
+    const margin = REPLAY_FLOATING_VIEWPORT_MARGIN_PX;
+    expect(clampReplayToolbarPosition({ x: 500, y: 400 }, STRIP, VIEWPORT))
+      .toEqual({ x: 500, y: 400 });
+    expect(clampReplayToolbarPosition({ x: -50, y: 0 }, STRIP, VIEWPORT))
+      .toEqual({ x: margin, y: REPLAY_FLOATING_SAFE_TOP_PX });
+    expect(clampReplayToolbarPosition({ x: 9999, y: 9999 }, STRIP, VIEWPORT))
+      .toEqual({
+        x: VIEWPORT.width - STRIP.width - margin,
+        y: VIEWPORT.height - STRIP.height - margin,
+      });
+  });
+});
+
+/**
+ * UX-2A-ii-b2 — ONE THRESHOLD AUTHORITY, asserted as a source fact.
+ *
+ * A behavioural test can prove the threshold BEHAVES as 768; only a source scan
+ * can prove there is not a second 768 sitting in a component, waiting to drift
+ * away from this one during a later retune. The scan is deliberately narrow: the
+ * Replay production files that participate in responsive transport behaviour.
+ */
+describe('replayWorkspace — single floating threshold authority', () => {
+  const CONSUMERS: Array<[string, string]> = [
+    ['ReplayToolbar.tsx', toolbarSource],
+    ['ReplaySecondaryControls.tsx', secondarySource],
+    ['Replay.tsx', replayPageSource],
+    ['useReplayWorkspace.ts', workspaceHookSource],
+  ];
+
+  it('declares the threshold exactly once, here', () => {
+    expect(FLOATING_MIN_VIEWPORT_WIDTH).toBe(768);
+    expect(ownerSource.match(/\b768\b/g)).toHaveLength(1);
+  });
+
+  it('leaves no second copy of the threshold in any responsive consumer', () => {
+    for (const [name, source] of CONSUMERS) {
+      expect(source.match(/\b768\b/g), name).toBeNull();
+    }
+  });
+
+  /**
+   * Nor may a consumer restate the rule as its own comparison against a locally
+   * written number: the media query the toolbar observes has to be BUILT from
+   * the shared constant, which is what makes the observed boundary and the
+   * compared boundary the same fact.
+   */
+  it('builds the media query from the shared constant', () => {
+    expect(toolbarSource).toContain('${FLOATING_MIN_VIEWPORT_WIDTH}px');
   });
 });

@@ -1,4 +1,4 @@
-import { useEffect, useRef, type CSSProperties } from 'react';
+import { useEffect, useRef, type CSSProperties, type RefObject } from 'react';
 import { Button } from '@components/ui/Button.js';
 import { ReplayIconButton, REPLAY_ICONS, REPLAY_ICON_BUTTON_SIZE_PX } from './ReplayControls.js';
 import {
@@ -38,6 +38,15 @@ import type { AppSettings } from '@hooks/useSettings.js';
  * this surface if the page can SEE that this surface is open. A local boolean
  * here would be a second truth, and the two would drift the moment anything else
  * closed the popover.
+ *
+ * ── UX-5A — STILL SIX COLOURS, PLUS ONE WAY OUT ────────────────
+ * This surface gained exactly one row: `More settings…`, which asks the page to
+ * swap this popover for the Full Chart Settings dialog. It gained no setting, no
+ * state and no storage. The dialog is a second VIEW of the same `AppSettings`
+ * fields threaded through the same `onUpdateSettings`, so whichever surface the
+ * user edits, the other is already showing the new value the next time it
+ * renders — not because they are kept in sync, but because there is only one
+ * value to render.
  */
 export interface ReplaySettingsProps {
   open: boolean;
@@ -61,10 +70,51 @@ export interface ReplaySettingsProps {
    * 0 is a real value meaning the scale is hidden; see `CORNER`.
    */
   rightScaleWidthPx: number;
+  /**
+   * Replay UX Refresh UX-5A — opens the Full Chart Settings dialog.
+   *
+   * This surface only ANNOUNCES the intent. Closing this popover and opening
+   * that dialog is one transition between two mutually exclusive surfaces, and
+   * the page owns both — so it owns the transition. Doing half of it here would
+   * make "never both open at once" a rule two components have to remember
+   * instead of a fact one state value expresses.
+   */
+  onOpenFullSettings: () => void;
+  /**
+   * UX-5A — the gear's wrapper, supplied by the page so that CLOSING the Full
+   * Settings dialog can put focus back where it started.
+   *
+   * The dialog is rendered at page level (it must escape this corner cell's
+   * stacking context), so it cannot see the gear. Rather than let it guess at
+   * the DOM, the page holds the ref and both surfaces focus through the one
+   * helper below. Optional, with a local fallback, so the popover remains
+   * renderable on its own.
+   */
+  gearRef?: RefObject<HTMLDivElement>;
 }
 
-/** The frozen presentation order: bullish body/border/wick, then bearish. */
-const CONTROLS: ReadonlyArray<{ key: ReplayCandleColorKey; label: string }> = [
+/**
+ * UX-5A — the ONE way anything focuses the chart-settings gear.
+ *
+ * `ReplayIconButton` renders the button; this component wraps it in the div the
+ * ref is attached to. Two callers now need to return focus there — this
+ * popover's own Escape, and the page after the Full Settings dialog closes — so
+ * the "reach into the wrapper for its button" step is written down once instead
+ * of being re-derived by whoever needs it next.
+ */
+export function focusChartSettingsGear(ref: RefObject<HTMLDivElement>): void {
+  ref.current?.querySelector('button')?.focus();
+}
+
+/**
+ * The frozen presentation order: bullish body/border/wick, then bearish.
+ *
+ * EXPORTED as of UX-5A, because the Full Settings dialog presents the same six
+ * fields and must present them under the same names in the same order. A second
+ * list would be a second answer to "what is this control called", and the two
+ * surfaces would drift the first time one label was reworded.
+ */
+export const REPLAY_CANDLE_CONTROLS: ReadonlyArray<{ key: ReplayCandleColorKey; label: string }> = [
   { key: 'replayUpColor',         label: 'Bullish body' },
   { key: 'replayBorderUpColor',   label: 'Bullish border' },
   { key: 'replayWickUpColor',     label: 'Bullish wick' },
@@ -176,9 +226,11 @@ const SWATCH: CSSProperties = {
 
 export function ReplaySettings({
   open, onOpenChange, settings, onUpdateSettings, rightScaleWidthPx,
+  onOpenFullSettings, gearRef,
 }: ReplaySettingsProps) {
   const rootRef = useRef<HTMLDivElement>(null);
-  const gearRef = useRef<HTMLDivElement>(null);
+  const ownGearRef = useRef<HTMLDivElement>(null);
+  const gear = gearRef ?? ownGearRef;
 
   /*
    * Dismissal, following the accepted `ReplayContextMenu` convention verbatim:
@@ -200,7 +252,7 @@ export function ReplaySettings({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
       close();
-      gearRef.current?.querySelector('button')?.focus();
+      focusChartSettingsGear(gear);
     };
     const onPointerDown = (event: Event) => {
       const target = event.target;
@@ -218,17 +270,17 @@ export function ReplaySettings({
       document.removeEventListener('mousedown', onPointerDown, true);
       window.removeEventListener('scroll', onScroll, true);
     };
-  }, [open, onOpenChange]);
+  }, [open, onOpenChange, gear]);
 
   return <div ref={rootRef} data-replay-chart-settings="" style={CORNER(rightScaleWidthPx)}>
-    <div ref={gearRef}>
+    <div ref={gear}>
       <ReplayIconButton label="Chart settings" icon={REPLAY_ICONS.chartSettings}
         active={open} expanded={open} onClick={() => onOpenChange(!open)} />
     </div>
 
     {open && <div data-replay-chart-settings-popover="" style={POPOVER(rightScaleWidthPx)}
       role="group" aria-label="Chart settings">
-      {CONTROLS.map(({ key, label }) => (
+      {REPLAY_CANDLE_CONTROLS.map(({ key, label }) => (
         <div key={key} style={ROW}>
           {/* A REAL associated label. `FormField`'s label is a styled <div> with
               no `htmlFor`, so it would leave every swatch anonymous — the one
@@ -248,6 +300,14 @@ export function ReplaySettings({
           authority and would also clear currency and default risk %. */}
       <Button size="sm" variant="secondary" fullWidth
         onClick={() => onUpdateSettings({ ...REPLAY_CANDLE_DEFAULTS })}>Reset candle colours</Button>
+
+      {/* UX-5A — the way out to the FULL settings surface, and the only one.
+          A second gear was rejected: two chart-level settings controls in one
+          corner is a defect, not a shortcut. This row is last because it is the
+          escalation, not the fast path — the six colours above remain what this
+          popover is for. */}
+      <Button size="sm" variant="ghost" fullWidth
+        onClick={onOpenFullSettings}>More settings…</Button>
     </div>}
   </div>;
 }

@@ -1801,6 +1801,226 @@ describe('ReplayPage — chart settings inside Focus', () => {
 });
 
 /**
+ * Replay UX Refresh UX-5A — THE FULL CHART SETTINGS DIALOG, as composed.
+ *
+ * `ReplayChartSettingsModal.test.tsx` proves the dialog's own contract and
+ * `ReplaySettings.test.tsx` proves the popover asks for it. What only this file
+ * can prove is the composition: that the page performs the SWAP between two
+ * mutually exclusive surfaces, that both read and write the ONE settings
+ * authority it was handed, that closing returns focus to the corner gear, and
+ * that the dialog owns the first Escape inside Focus.
+ */
+describe('ReplayPage — Full Chart Settings', () => {
+  const gear = (c: HTMLElement) =>
+    c.querySelector<HTMLButtonElement>('button[aria-label="Chart settings"]')!;
+  const popover = (c: HTMLElement) =>
+    c.querySelector<HTMLElement>('[data-replay-chart-settings-popover]');
+  const dialogs = (c: HTMLElement) =>
+    Array.from(c.querySelectorAll<HTMLElement>('[data-replay-chart-settings-dialog]'));
+  const dialog = (c: HTMLElement) => dialogs(c)[0] ?? null;
+  const moreSettings = (c: HTMLElement) =>
+    Array.from(c.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'More settings…');
+
+  /** gear -> Quick Settings -> More settings… , the only route there is. */
+  async function openFullSettings(container: HTMLElement) {
+    await click(gear(container));
+    await click(moreSettings(container)!);
+  }
+
+  it('opens no dialog until it is asked for', async () => {
+    const { container } = await render();
+    expect(dialog(container)).toBeNull();
+    await click(gear(container));
+    expect(dialog(container)).toBeNull();
+  });
+
+  it('opens exactly one dialog from More settings…', async () => {
+    const { container } = await render();
+    await openFullSettings(container);
+    expect(dialogs(container)).toHaveLength(1);
+  });
+
+  it('closes the Quick Settings popover as it opens', async () => {
+    const { container } = await render();
+    await openFullSettings(container);
+    expect(popover(container)).toBeNull();
+  });
+
+  /* The mutual-exclusion contract, stated as the DOM fact it must always be. */
+  it('never shows both settings surfaces at once', async () => {
+    const { container } = await render();
+    await click(gear(container));
+    expect(popover(container)).not.toBeNull();
+    expect(dialog(container)).toBeNull();
+    await click(moreSettings(container)!);
+    expect(popover(container)).toBeNull();
+    expect(dialog(container)).not.toBeNull();
+  });
+
+  it('names the dialog Chart settings', async () => {
+    const { container } = await render();
+    await openFullSettings(container);
+    const id = dialog(container)!.getAttribute('aria-labelledby')!;
+    expect(container.querySelector(`#${id}`)?.textContent?.trim()).toBe('Chart settings');
+  });
+
+  it('presents Symbol as the only category', async () => {
+    const { container } = await render();
+    await openFullSettings(container);
+    const tabs = Array.from(dialog(container)!.querySelectorAll<HTMLElement>('[role="tab"]'));
+    expect(tabs.map((tab) => tab.textContent?.trim())).toEqual(['Symbol']);
+  });
+
+  it('shows the supplied settings in the dialog controls', async () => {
+    const { container } = await render({
+      settings: { ...DEFAULT_SETTINGS, replayUpColor: '#0a0b0c' },
+    });
+    await openFullSettings(container);
+    expect(container.querySelector<HTMLInputElement>('#replay-chart-settings-replayUpColor')!.value)
+      .toBe('#0a0b0c');
+  });
+
+  /* The page owns no settings authority: an edit leaves through the one supplied. */
+  it('routes a section reset to the supplied settings updater', async () => {
+    const onUpdateSettings = vi.fn();
+    const { container } = await render({ onUpdateSettings });
+    await openFullSettings(container);
+    const reset = Array.from(container.querySelectorAll('button'))
+      .find((b) => b.textContent?.trim() === 'Reset this section')!;
+    await click(reset);
+    expect(onUpdateSettings).toHaveBeenCalledWith({ ...REPLAY_CANDLE_DEFAULTS });
+  });
+
+  /*
+   * ONE AUTHORITY, PROVEN AS A ROUND TRIP. A colour changed while the dialog is
+   * open is the value the popover shows the moment the dialog is gone — not
+   * because anything synchronised them, but because both render `settings`.
+   */
+  it('shows the same value in both surfaces', async () => {
+    const view = await render();
+    await openFullSettings(view.container);
+    await view.rerender({ settings: { ...DEFAULT_SETTINGS, replayUpColor: '#0a0b0c' } });
+    expect(view.container.querySelector<HTMLInputElement>('#replay-chart-settings-replayUpColor')!.value)
+      .toBe('#0a0b0c');
+    await click(view.container.querySelector<HTMLButtonElement>('button[aria-label="Close chart settings"]')!);
+    await click(gear(view.container));
+    expect(view.container.querySelector<HTMLInputElement>('#replay-settings-replayUpColor')!.value)
+      .toBe('#0a0b0c');
+  });
+
+  it('adds no second gear', async () => {
+    const { container } = await render();
+    await openFullSettings(container);
+    expect(container.querySelectorAll('button[aria-label="Chart settings"]')).toHaveLength(1);
+  });
+});
+
+describe('ReplayPage — Full Chart Settings dismissal', () => {
+  const gear = (c: HTMLElement) =>
+    c.querySelector<HTMLButtonElement>('button[aria-label="Chart settings"]')!;
+  const dialog = (c: HTMLElement) =>
+    c.querySelector<HTMLElement>('[data-replay-chart-settings-dialog]');
+  const moreSettings = (c: HTMLElement) =>
+    Array.from(c.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'More settings…');
+
+  async function opened() {
+    const view = await render();
+    await click(gear(view.container));
+    await click(moreSettings(view.container)!);
+    expect(dialog(view.container)).not.toBeNull();
+    return view;
+  }
+
+  it('closes from the explicit close button', async () => {
+    const view = await opened();
+    await click(view.container.querySelector('button[aria-label="Close chart settings"]')!);
+    expect(dialog(view.container)).toBeNull();
+  });
+
+  it('closes on a backdrop click', async () => {
+    const view = await opened();
+    await click(dialog(view.container)!.parentElement!);
+    expect(dialog(view.container)).toBeNull();
+  });
+
+  it('closes on Escape', async () => {
+    const view = await opened();
+    await pressEscape();
+    expect(dialog(view.container)).toBeNull();
+  });
+
+  /* A keyboard user who left from the gear must be put back on the gear. */
+  it('returns focus to the scale-corner gear', async () => {
+    const view = await opened();
+    await pressEscape();
+    expect(document.activeElement).toBe(gear(view.container));
+  });
+
+  it('leaves the Quick Settings popover closed, not reopened', async () => {
+    const view = await opened();
+    await pressEscape();
+    expect(view.container.querySelector('[data-replay-chart-settings-popover]')).toBeNull();
+  });
+});
+
+/**
+ * UX-5A — THE ESCAPE ORDER, EXTENDED BY ONE SURFACE AND NO NEW RULE.
+ *
+ * Focus already stood down for the context menu and the Quick Settings popover.
+ * The dialog joins that set through the same state-based guard, and because the
+ * two settings surfaces are mutually exclusive there is never a three-deep
+ * stack: one Escape closes whichever is open, the next leaves Focus.
+ */
+describe('ReplayPage — Full Chart Settings inside Focus', () => {
+  const gear = (c: HTMLElement) =>
+    c.querySelector<HTMLButtonElement>('button[aria-label="Chart settings"]')!;
+  const dialog = (c: HTMLElement) =>
+    c.querySelector<HTMLElement>('[data-replay-chart-settings-dialog]');
+  const moreSettings = (c: HTMLElement) =>
+    Array.from(c.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'More settings…');
+
+  async function focusedWithDialogOpen() {
+    const view = await render();
+    await click(button(view.container, 'Focus')!);
+    expect(toggleState(view.container, 'focus')).toBe('true');
+    await click(gear(view.container));
+    await click(moreSettings(view.container)!);
+    expect(dialog(view.container)).not.toBeNull();
+    return view;
+  }
+
+  it('keeps exactly one dialog while focused', async () => {
+    const view = await focusedWithDialogOpen();
+    expect(view.container.querySelectorAll('[data-replay-chart-settings-dialog]')).toHaveLength(1);
+  });
+
+  it('renders it inside the focused layer', async () => {
+    const view = await focusedWithDialogOpen();
+    const layer = view.container.querySelector('[data-replay-focus-layer]')!;
+    expect(layer.contains(dialog(view.container)!)).toBe(true);
+  });
+
+  it('closes the dialog on the first Escape', async () => {
+    const view = await focusedWithDialogOpen();
+    await pressEscape();
+    expect(dialog(view.container)).toBeNull();
+  });
+
+  it('keeps Focus active on that first Escape', async () => {
+    const view = await focusedWithDialogOpen();
+    await pressEscape();
+    expect(toggleState(view.container, 'focus')).toBe('true');
+  });
+
+  it('leaves Focus on the second Escape', async () => {
+    const view = await focusedWithDialogOpen();
+    await pressEscape();
+    await pressEscape();
+    expect(toggleState(view.container, 'focus')).toBe('false');
+  });
+});
+
+/**
  * Replay UX Refresh UX-4R — THE CHART STATUS ROW.
  *
  * UX-3 gave the Replay time a home inside the plot, floating over the candles.

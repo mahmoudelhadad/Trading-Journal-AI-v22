@@ -51,8 +51,14 @@ const CONTROL_CONTRACT: ReadonlyArray<[string, ReplayCandleColorKey]> = [
 async function render(overrides: Partial<React.ComponentProps<typeof ReplaySettings>> = {}) {
   const onOpenChange = vi.fn();
   const onUpdateSettings = vi.fn();
+  // UX-5A — the escalation handler. Supplied by the page in production; a spy
+  // here, because what this surface owes the contract is that it ASKS, not that
+  // it performs the transition (the page owns both surfaces, so it owns the
+  // swap — see `ReplaySettingsProps.onOpenFullSettings`).
+  const onOpenFullSettings = vi.fn();
   const props = {
     open: false, onOpenChange, settings: STORED, onUpdateSettings, rightScaleWidthPx: 0,
+    onOpenFullSettings,
     ...overrides,
   };
   const container = document.createElement('div');
@@ -61,7 +67,7 @@ async function render(overrides: Partial<React.ComponentProps<typeof ReplaySetti
   roots.push({ root, container });
   await act(async () => { root.render(<ReplaySettings {...props} />); });
   return {
-    container, onOpenChange, onUpdateSettings,
+    container, onOpenChange, onUpdateSettings, onOpenFullSettings,
     rerender: async (next: Partial<React.ComponentProps<typeof ReplaySettings>> = {}) => {
       await act(async () => { root.render(<ReplaySettings {...{ ...props, ...next }} />); });
     },
@@ -435,6 +441,75 @@ describe('ReplaySettings — dismissal', () => {
     await pressEscape();
     await pointerDownOn(document.body);
     expect(onOpenChange).not.toHaveBeenCalled();
+  });
+});
+
+/**
+ * Replay UX Refresh UX-5A — the ONE way out of this popover.
+ *
+ * What this surface owes the contract is that it ASKS to escalate. Closing this
+ * popover and opening the dialog is one transition between two mutually
+ * exclusive surfaces, and the page owns both, so the page performs it — which is
+ * exactly why this row must not also call `onOpenChange` or write a setting.
+ */
+describe('ReplaySettings — More settings…', () => {
+  const moreSettings = (c: HTMLElement) =>
+    Array.from(c.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'More settings…');
+
+  it('offers the row inside the open popover', async () => {
+    const { container } = await render({ open: true });
+    expect(moreSettings(container)).toBeDefined();
+  });
+
+  it('lives in the popover, not on the corner', async () => {
+    const { container } = await render({ open: true });
+    expect(popover(container)!.contains(moreSettings(container)!)).toBe(true);
+  });
+
+  it('renders nothing while the popover is closed', async () => {
+    const { container } = await render({ open: false });
+    expect(moreSettings(container)).toBeUndefined();
+  });
+
+  /* The escalation is last: the six colours stay this surface's fast path. */
+  it('comes after Reset candle colours', async () => {
+    const { container } = await render({ open: true });
+    const order = Array.from(popover(container)!.querySelectorAll('button'))
+      .map((b) => b.textContent?.trim());
+    expect(order.indexOf('More settings…')).toBe(order.length - 1);
+    expect(order.indexOf('Reset candle colours')).toBeLessThan(order.indexOf('More settings…'));
+  });
+
+  it('asks the page to open Full Settings', async () => {
+    const { container, onOpenFullSettings } = await render({ open: true });
+    await click(moreSettings(container)!);
+    expect(onOpenFullSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not close itself — the page owns the swap', async () => {
+    const { container, onOpenChange } = await render({ open: true });
+    await click(moreSettings(container)!);
+    expect(onOpenChange).not.toHaveBeenCalled();
+  });
+
+  it('writes no setting', async () => {
+    const { container, onUpdateSettings } = await render({ open: true });
+    await click(moreSettings(container)!);
+    expect(onUpdateSettings).not.toHaveBeenCalled();
+  });
+
+  /* The added row must not disturb the accepted UX-4R corner geometry. */
+  it('leaves the corner sized by the published price-scale width', async () => {
+    const { container } = await render({ open: true, rightScaleWidthPx: 100 });
+    const corner = container.querySelector<HTMLElement>('[data-replay-chart-settings]')!;
+    expect(corner.style.width).toBe('100px');
+    expect(corner.style.height).toBe(`${REPLAY_TIME_SCALE_RESERVE_PX}px`);
+  });
+
+  it('leaves the popover opening upward, left of the price scale', async () => {
+    const { container } = await render({ open: true, rightScaleWidthPx: 100 });
+    expect(popover(container)!.style.bottom).toBe('100%');
+    expect(popover(container)!.style.right).toBe('104px');
   });
 });
 

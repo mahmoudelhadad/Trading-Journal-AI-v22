@@ -3,7 +3,8 @@ import { Card } from '@components/ui/Card.js';
 import { HistoricalImportPanel, ReplayChart, ReplayTimeReadout, ReplayTradingPanel } from '@components/replay/index.js';
 import { ReplayWorkspace } from '@components/replay/ReplayWorkspace.js';
 import { ReplayQuickTrade } from '@components/replay/ReplayQuickTrade.js';
-import { ReplaySettings } from '@components/replay/ReplaySettings.js';
+import { focusChartSettingsGear, ReplaySettings } from '@components/replay/ReplaySettings.js';
+import { ReplayChartSettingsModal } from '@components/replay/ReplayChartSettingsModal.js';
 import { ReplayContextMenu } from '@components/replay/ReplayContextMenu.js';
 import { ReplayToolbar } from '@components/replay/ReplayToolbar.js';
 import { ReplaySecondaryControls } from '@components/replay/ReplaySecondaryControls.js';
@@ -350,13 +351,34 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
    */
   const appearance = useMemo(() => resolveReplayCandleAppearance(settings), [settings]);
   /*
-   * The popover's open state lives HERE, not in the settings component, because
-   * the Focus Escape handler below has to be able to defer to it. One boolean,
-   * one owner. It is transient UI state like the scale width above: not a user
-   * decision to persist, not workspace state and not navigation history — which
-   * is why it is deliberately not in `useReplayWorkspace`.
+   * The settings surface state lives HERE, not in the settings components,
+   * because the Focus Escape handler below has to be able to defer to it. One
+   * value, one owner. It is transient UI state like the scale width above: not a
+   * user decision to persist, not workspace state and not navigation history —
+   * which is why it is deliberately not in `useReplayWorkspace`.
+   *
+   * UX-5A — ONE VALUE, NOT TWO BOOLEANS. Quick Settings and Full Settings are
+   * mutually exclusive by product contract, and a pair of booleans would make
+   * "never both open" a rule every transition has to remember; a single
+   * three-state value makes it unrepresentable. It is also why the Escape guard
+   * below needed no new term — `!== 'none'` already means "a settings surface
+   * owns this key event", whichever one it is.
    */
-  const [chartSettingsOpen, setChartSettingsOpen] = useState(false);
+  const [chartSettingsSurface, setChartSettingsSurface] =
+    useState<'none' | 'quick' | 'full'>('none');
+  /*
+   * The gear's wrapper. The page holds it because the Full Settings dialog is
+   * rendered at PAGE level — it must not live inside the corner cell, whose
+   * `z-index` creates a stacking context the dialog's backdrop could not escape,
+   * which in normal flow would put it underneath the sticky app header. So the
+   * dialog cannot see the gear, and the page returns focus there on its behalf,
+   * through the same helper the popover's own Escape uses.
+   */
+  const chartSettingsGearRef = useRef<HTMLDivElement>(null);
+  const closeFullChartSettings = useCallback(() => {
+    setChartSettingsSurface('none');
+    focusChartSettingsGear(chartSettingsGearRef);
+  }, []);
   const closeSelectBar = workspace.closeSelectBar;
   const closeFocusMode = workspace.closeFocusMode;
   const barsEmpty = snapshot.bars.length === 0;
@@ -373,15 +395,22 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
   // the Chart Settings popover to that set on exactly the released terms: it
   // closes itself, this handler stands down for that one key event, and the next
   // Escape leaves Focus. The context menu's behaviour is unchanged.
+  //
+  // UX-5A — the Full Settings dialog joins that set through the SAME term, not a
+  // new one: `chartSettingsSurface !== 'none'` covers both settings surfaces, and
+  // because they cannot both be open there is no three-deep Escape stack to
+  // reason about. The guard remains state-based, so it does not depend on which
+  // handler the browser happens to call first for one key event.
   useEffect(() => {
     if (!focusMode) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || contextRequest !== null || chartSettingsOpen) return;
+      if (event.key !== 'Escape' || contextRequest !== null
+        || chartSettingsSurface !== 'none') return;
       closeFocusMode();
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
-  }, [focusMode, contextRequest, chartSettingsOpen, closeFocusMode]);
+  }, [focusMode, contextRequest, chartSettingsSurface, closeFocusMode]);
   /*
    * The element tree below keeps every slot in a STABLE position across a Focus
    * toggle — the header and import card are hidden with style rather than
@@ -438,9 +467,12 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
               rather than as an inset, which is what makes the cell track a
               widening price axis. That publication is now this component's only
               consumer — the status time left the plot and no longer needs it. */}
-          <ReplaySettings open={chartSettingsOpen} onOpenChange={setChartSettingsOpen}
+          <ReplaySettings open={chartSettingsSurface === 'quick'}
+            onOpenChange={(next) => setChartSettingsSurface(next ? 'quick' : 'none')}
             settings={settings} onUpdateSettings={onUpdateSettings}
-            rightScaleWidthPx={rightScaleWidthPx} />
+            rightScaleWidthPx={rightScaleWidthPx}
+            gearRef={chartSettingsGearRef}
+            onOpenFullSettings={() => setChartSettingsSurface('full')} />
         </div>
         {/* UX-4R — the chart's own status line, OUT of the plot at last.
 
@@ -496,6 +528,21 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
       redoEnabled={workspace.canRedoNavigation && !applyingHistory}
       onUndo={undoNavigation} onRedo={redoNavigation}
       focusMode={focusMode} onToggleFocusMode={workspace.toggleFocusMode} />
+    {/* UX-5A — the FULL Chart Settings dialog.
+
+        ONE instance, rendered inside the same element tree the Focus layer
+        wraps, exactly as the context menu below is — so it is reachable in Focus
+        with no portal, no focus-specific copy and no second dialog. It is a
+        sibling of the chart card rather than a child of the corner cell on
+        purpose: the corner carries a `z-index`, which makes it a stacking
+        context a fixed backdrop could not escape.
+
+        It reads the SAME `settings` and writes through the SAME
+        `onUpdateSettings` the popover above does. No second authority, no draft,
+        no local copy — which is the whole reason the two surfaces agree. */}
+    <ReplayChartSettingsModal open={chartSettingsSurface === 'full'}
+      onClose={closeFullChartSettings}
+      settings={settings} onUpdateSettings={onUpdateSettings} />
     {contextRequest !== null && <ReplayContextMenu request={contextRequest} sessions={sessions}
       orderQuantityText={workspace.orderQuantityText} initialStopText={workspace.initialStopText}
       priceText={contextPriceText} onUseAsInitialStop={useClickedPriceAsStop}

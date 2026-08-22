@@ -53,10 +53,35 @@ export interface ReplayIconButtonProps {
    * `data-replay-active` attribute.
    */
   active?: boolean;
+  /**
+   * Replay UX Refresh UX-4 — DISCLOSURE STATE for a control that OWNS a popup.
+   *
+   * Optional and `undefined` by default, so `aria-expanded` is absent on every
+   * released control: the transport buttons own no popup, and claiming a
+   * collapsed disclosure for them would be a lie in the accessibility tree.
+   * Only the Chart Settings gear passes it.
+   *
+   * This is deliberately NOT folded into `active`. `active` is an ARMED visual
+   * (Select Bar), `expanded` is a semantic relationship to a surface; the gear
+   * happens to want both, but a future armed control must not start announcing
+   * a popup it does not have.
+   */
+  expanded?: boolean;
 }
 
+/**
+ * Replay UX Refresh UX-4R — the icon control's own FOOTPRINT, exported.
+ *
+ * Published because the chart's scale corner has to be able to hold this
+ * control when the price scale reports a width narrower than it (a hidden or
+ * very narrow axis). The corner asks the control how big it is rather than
+ * restating 28, so the two can never disagree. It is NOT a price-scale width
+ * and must never be used as a stand-in for one.
+ */
+export const REPLAY_ICON_BUTTON_SIZE_PX = 28;
+
 const ICON_BUTTON: CSSProperties = {
-  width: 28, height: 28, padding: 0,
+  width: REPLAY_ICON_BUTTON_SIZE_PX, height: REPLAY_ICON_BUTTON_SIZE_PX, padding: 0,
   display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
   background: 'transparent', border: '1px solid transparent', borderRadius: 6,
   lineHeight: 0, transition: 'background 0.12s, color 0.12s, border-color 0.12s',
@@ -87,7 +112,7 @@ const ICON_BUTTON: CSSProperties = {
 const TOOLTIP_HOST: CSSProperties = { display: 'inline-flex', flexShrink: 0 };
 
 export function ReplayIconButton({
-  label, icon, onClick, disabled = false, accent = false, active = false,
+  label, icon, onClick, disabled = false, accent = false, active = false, expanded,
 }: ReplayIconButtonProps) {
   const [hovered, setHovered] = useState(false);
   const interactive = !disabled;
@@ -105,6 +130,7 @@ export function ReplayIconButton({
    */
   return <span data-replay-icon-tooltip-host="" title={label} style={TOOLTIP_HOST}>
     <button type="button" title={label} aria-label={label}
+      aria-expanded={expanded}
       onClick={onClick} disabled={disabled}
       onMouseEnter={() => setHovered(true)} onMouseLeave={() => setHovered(false)}
       onBlur={() => setHovered(false)}
@@ -176,6 +202,20 @@ export const REPLAY_ICONS = {
    * it renders differently per OS font and can fall back to tofu. Six drawn dots
    * are the same idea with none of that variance, and no font dependency.
    */
+  /*
+   * UX-4 — the Chart Settings gear. Drawn in the same stroke idiom as
+   * undo / redo / selectBar so the Replay control set still reads as one family:
+   * a hub and eight spokes, at the stroke width the other outline glyphs use.
+   *
+   * It names CHART APPEARANCE, not application settings. The app's own settings
+   * entry point is the nav's "⚙ Settings" and is unrelated; this one lives on
+   * the chart and configures only what the chart draws.
+   */
+  chartSettings: svg(<g fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+    <circle cx="8" cy="8" r="2.1" />
+    <path d="M8 1.7v1.8M8 12.5v1.8M1.7 8h1.8M12.5 8h1.8" />
+    <path d="M3.55 3.55 4.82 4.82M11.18 11.18l1.27 1.27M12.45 3.55l-1.27 1.27M4.82 11.18l-1.27 1.27" />
+  </g>),
   dragGrip: svg(<g fill="currentColor">
     <circle cx="6" cy="4" r="1.1" /><circle cx="10" cy="4" r="1.1" />
     <circle cx="6" cy="8" r="1.1" /><circle cx="10" cy="8" r="1.1" />

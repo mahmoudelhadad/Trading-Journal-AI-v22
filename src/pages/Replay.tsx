@@ -3,10 +3,12 @@ import { Card } from '@components/ui/Card.js';
 import { HistoricalImportPanel, ReplayChart, ReplayTimeReadout, ReplayTradingPanel } from '@components/replay/index.js';
 import { ReplayWorkspace } from '@components/replay/ReplayWorkspace.js';
 import { ReplayQuickTrade } from '@components/replay/ReplayQuickTrade.js';
+import { ReplaySettings } from '@components/replay/ReplaySettings.js';
 import { ReplayContextMenu } from '@components/replay/ReplayContextMenu.js';
 import { ReplayToolbar } from '@components/replay/ReplayToolbar.js';
 import { ReplaySecondaryControls } from '@components/replay/ReplaySecondaryControls.js';
 import { deriveReplayOverlay, resolveOverlayEligibility } from '@calculations/replayOverlay.js';
+import { resolveReplayCandleAppearance } from '@calculations/replayAppearance.js';
 import {
   isStepBackEnabled, lastRevealedClose, roundPriceToTick, selectBarTargetCursor,
 } from '@calculations/replayWorkspace.js';
@@ -17,6 +19,7 @@ import { COLORS as C } from '@constants/lists.js';
 import type { HistoricalRoot } from '@apptypes/marketData.js';
 import type { ReplayImportRequest, ReplayImportResult, ReplaySnapshot, ReplaySpeed, ReplayTimeframe } from '@apptypes/replay.js';
 import type { ReplaySessionsState } from '@hooks/useReplaySessions.js';
+import type { AppSettings } from '@hooks/useSettings.js';
 
 export interface ReplayPageProps {
   snapshot: ReplaySnapshot;
@@ -38,6 +41,16 @@ export interface ReplayPageProps {
     importNinjaTrader(request: ReplayImportRequest): Promise<ReplayImportResult>;
   };
   sessions: ReplaySessionsState;
+  /**
+   * Replay UX Refresh UX-4 — the application settings, and their updater.
+   *
+   * The page reads exactly the six candle colours out of this and passes the
+   * whole updater down to the Quick Settings surface. It does NOT call
+   * `useSettings()`: `App.jsx` already owns that hook, and a second instance
+   * would be a second copy of one singleton's state.
+   */
+  settings: AppSettings;
+  onUpdateSettings: (patch: Partial<AppSettings>) => void;
 }
 
 /**
@@ -60,7 +73,41 @@ const FOCUS_LAYER = {
   overflow: 'hidden', padding: 12, display: 'flex', flexDirection: 'column', gap: 8,
 } as const;
 
-export function ReplayPage({ snapshot, actions, sessions }: ReplayPageProps) {
+/**
+ * UX-4R — the chart card becomes a COLUMN: the chart region, then the status row.
+ *
+ * Only Focus needs this spelled out. In normal flow the two stack by themselves
+ * and the card grows to fit; in Focus the card is height-constrained, so the
+ * region has to be the part that flexes and the status row the part that keeps
+ * its intrinsic height. `minHeight: 0` is what lets the region actually shrink
+ * inside that column instead of overflowing it.
+ */
+const FOCUS_CHART_CARD = {
+  height: '100%', marginBottom: 0, display: 'flex', flexDirection: 'column' as const,
+};
+const FOCUS_CHART_REGION = { position: 'relative' as const, flex: '1 1 auto', minHeight: 0 };
+const NORMAL_CHART_REGION = { position: 'relative' as const };
+
+/**
+ * UX-4R — THE CHART STATUS ROW.
+ *
+ * A compact line under the chart surface, below the time scale, carrying values
+ * that describe the chart without sitting on it. Today it holds exactly one
+ * thing, the Replay time; it is a row rather than a wrapper around that one
+ * label because status is what this strip is FOR, and the next chart-level value
+ * belongs here rather than back on top of the candles.
+ *
+ * Right-aligned, so the label sits under the chart's right edge — visually
+ * beneath the scale corner the gear now occupies, with the price scale between
+ * them. That alignment needs no measurement: the row spans the card, and the
+ * chart's right edge is the card's right edge.
+ */
+const CHART_STATUS_ROW = {
+  display: 'flex', justifyContent: 'flex-end', alignItems: 'center',
+  padding: '3px 8px 5px', flexShrink: 0,
+} as const;
+
+export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSettings }: ReplayPageProps) {
   const selectSeries = (root: HistoricalRoot, expiryText: string) => {
     const expiry = normalizeExpiry(expiryText);
     if (expiry !== null) actions.selectSeries({ root, ...expiry, timeframe: '1m' });
@@ -278,12 +325,38 @@ export function ReplayPage({ snapshot, actions, sessions }: ReplayPageProps) {
    * UX-3 fix — LIVE CHART GEOMETRY, and the shortest possible life for it.
    *
    * The chart publishes its right price-scale width; the page holds it only to
-   * hand it to the status readout. It is deliberately NOT in the workspace hook,
+   * hand it onward. UX-4R changed WHO reads it and not what it is: the status
+   * time left the plot and stopped needing an inset, and the settings corner now
+   * uses the same number as the width of the price-scale column it sits in.
+   * It is deliberately NOT in the workspace hook,
    * not persisted, not in settings and not in navigation history: it is not a
    * user decision or a session fact, it is what the axis happens to measure
    * right now, and it must be free to change whenever the labels do.
    */
   const [rightScaleWidthPx, setRightScaleWidthPx] = useState(0);
+  /*
+   * UX-4 — the CHART SETTINGS composition boundary.
+   *
+   * The page supplies the one real input (the persisted settings) and the
+   * resolver derives everything else: validation, per-field fallback and the
+   * mapping onto the library's option names all belong to
+   * `@calculations/replayAppearance.js`, so no colour rule is restated in React
+   * and the chart and the Quick Settings swatches can never disagree about what
+   * a malformed stored value resolves to.
+   *
+   * Memoised on `settings` — the singleton's own `data` identity, which changes
+   * only when a setting is actually written. That is what keeps the chart's
+   * `applyOptions` effect from firing on unrelated re-renders.
+   */
+  const appearance = useMemo(() => resolveReplayCandleAppearance(settings), [settings]);
+  /*
+   * The popover's open state lives HERE, not in the settings component, because
+   * the Focus Escape handler below has to be able to defer to it. One boolean,
+   * one owner. It is transient UI state like the scale width above: not a user
+   * decision to persist, not workspace state and not navigation history — which
+   * is why it is deliberately not in `useReplayWorkspace`.
+   */
+  const [chartSettingsOpen, setChartSettingsOpen] = useState(false);
   const closeSelectBar = workspace.closeSelectBar;
   const closeFocusMode = workspace.closeFocusMode;
   const barsEmpty = snapshot.bars.length === 0;
@@ -295,17 +368,20 @@ export function ReplayPage({ snapshot, actions, sessions }: ReplayPageProps) {
     void navActions.goTo(selectBarTargetCursor(barStartUtcMs, snapshot.timeframe, snapshot.nowUtcMs));
     closeSelectBar();                       // one selection, then the mode exits
   };
-  // Escape leaves Focus — but the context menu owns the FIRST Escape, so a menu
-  // that is still open swallows it and Focus survives that key event.
+  // Escape leaves Focus — but a transient surface owns the FIRST Escape, so one
+  // that is still open swallows it and Focus survives that key event. UX-4 adds
+  // the Chart Settings popover to that set on exactly the released terms: it
+  // closes itself, this handler stands down for that one key event, and the next
+  // Escape leaves Focus. The context menu's behaviour is unchanged.
   useEffect(() => {
     if (!focusMode) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || contextRequest !== null) return;
+      if (event.key !== 'Escape' || contextRequest !== null || chartSettingsOpen) return;
       closeFocusMode();
     };
     document.addEventListener('keydown', onKeyDown);
     return () => document.removeEventListener('keydown', onKeyDown);
-  }, [focusMode, contextRequest, closeFocusMode]);
+  }, [focusMode, contextRequest, chartSettingsOpen, closeFocusMode]);
   /*
    * The element tree below keeps every slot in a STABLE position across a Focus
    * toggle — the header and import card are hidden with style rather than
@@ -325,12 +401,12 @@ export function ReplayPage({ snapshot, actions, sessions }: ReplayPageProps) {
         custom menu instead of the browser's. Phase 6A adds Select Bar and the
         focus-fill chart height. */}
     <ReplayWorkspace focusMode={focusMode}
-      chart={<Card padding={0} style={focusMode ? { height: '100%', marginBottom: 0 } : undefined}>
+      chart={<Card padding={0} style={focusMode ? FOCUS_CHART_CARD : undefined}>
         <div ref={chartRegionRef} data-replay-chart-region=""
-          style={{ position: 'relative', height: focusMode ? '100%' : undefined }}>
+          style={focusMode ? FOCUS_CHART_REGION : NORMAL_CHART_REGION}>
           <ReplayChart bars={snapshot.bars} overlay={overlay} onContextRequest={workspace.openContextRequest}
             selectBarActive={workspace.selectBarActive} onSelectBar={selectRenderedBar} fillHeight={focusMode}
-            onRightScaleWidthChange={setRightScaleWidthPx} />
+            onRightScaleWidthChange={setRightScaleWidthPx} appearance={appearance} />
           <ReplayQuickTrade sessions={sessions}
             orderQuantityText={workspace.orderQuantityText}
             onOrderQuantityTextChange={workspace.setOrderQuantityText}
@@ -349,7 +425,33 @@ export function ReplayPage({ snapshot, actions, sessions }: ReplayPageProps) {
               It renders after the chart deliberately: it paints over the plot,
               and it is pointer-transparent so UX-2B's scissors cursor, the
               chart click and the context menu never feel it. */}
-          <ReplayTimeReadout nowUtcMs={snapshot.nowUtcMs} rightScaleWidthPx={rightScaleWidthPx} />
+          {/* UX-4R — the Chart Settings gear, in the BOTTOM-RIGHT SCALE CORNER.
+
+              It belongs to this wrapper because the wrapper is the positioning
+              context that bounds exactly the chart widget — plot AND both axes —
+              so `right: 0; bottom: 0` inside it IS the corner cell where the
+              price scale meets the time scale. It also survives a Focus toggle
+              unchanged, so this ONE instance is the one reachable in both modes,
+              with no portal and no second copy.
+
+              It consumes UX-3's published scale width as the corner's WIDTH
+              rather than as an inset, which is what makes the cell track a
+              widening price axis. That publication is now this component's only
+              consumer — the status time left the plot and no longer needs it. */}
+          <ReplaySettings open={chartSettingsOpen} onOpenChange={setChartSettingsOpen}
+            settings={settings} onUpdateSettings={onUpdateSettings}
+            rightScaleWidthPx={rightScaleWidthPx} />
+        </div>
+        {/* UX-4R — the chart's own status line, OUT of the plot at last.
+
+            One instance, inside the same card and the same element tree the
+            Focus layer wraps, so Focus reaches exactly this one with no second
+            copy and no focus-specific mode. It is a sibling of the chart region
+            rather than a child, which is precisely what takes it off the
+            candles: flow content below the time scale cannot overlap anything
+            the chart draws. */}
+        <div data-replay-chart-status="" style={CHART_STATUS_ROW}>
+          <ReplayTimeReadout nowUtcMs={snapshot.nowUtcMs} />
         </div></Card>}
       tradingPanel={<Card><ReplayTradingPanel sessions={sessions}
         orderQuantityText={workspace.orderQuantityText}

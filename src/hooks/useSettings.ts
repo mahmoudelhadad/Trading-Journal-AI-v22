@@ -36,6 +36,7 @@ import { createSyncMetadata, refreshForLocalWrite } from '@sync/record.js';
 import type { SingletonRecord } from '@sync/record.js';
 import { notifyLocalMutation } from '@sync/syncEngine.js';
 import { reportLocalPersistenceFailure } from '@services/localPersistenceEvents.js';
+import { REPLAY_CANDLE_DEFAULTS } from '@calculations/replayAppearance.js';
 
 // ─── Types ───────────────────────────────────────────────────
 
@@ -52,6 +53,29 @@ export type AppSettings = {
   currency: string;
   /** Default risk % used in the Position Calculator.  Default: 1 */
   riskPercent: number;
+  /*
+   * Replay UX Refresh UX-4 — the six Replay candlestick colours.
+   *
+   * FLAT AND TOP-LEVEL, deliberately, rather than one nested
+   * `replayAppearance` object. Both halves of this hook merge SHALLOWLY:
+   * hydration is `{ ...DEFAULT_SETTINGS, ...saved.data }` and an update is
+   * `{ ...r.data, ...patch }`. Under a nested object a caller patching one
+   * colour would overwrite the other five, and a record persisted with fewer
+   * sub-fields would hydrate them as `undefined` with no defaulting. Flat
+   * keys make both failures structurally impossible without changing one line
+   * of the merge behaviour above.
+   *
+   * Values are `#RRGGBB` strings. NOTHING VALIDATES THEM HERE — this hook
+   * performs no value validation for any field and UX-4 does not widen that.
+   * Validation and per-field fallback live at the consumption boundary, in
+   * `@calculations/replayAppearance.js`.
+   */
+  replayUpColor: string;
+  replayDownColor: string;
+  replayBorderUpColor: string;
+  replayBorderDownColor: string;
+  replayWickUpColor: string;
+  replayWickDownColor: string;
   /**
    * Future fields go here (theme, dateFormat, timezone, etc.).
    * Defined here so Phase 8+ can extend without touching storage keys.
@@ -63,6 +87,10 @@ export type AppSettings = {
 export const DEFAULT_SETTINGS: AppSettings = {
   currency:    '$',
   riskPercent: 1,
+  // SPREAD, never restated. The released candle colours have exactly one
+  // authority (UX-4), and a literal here could silently drift from the one the
+  // chart and the Quick Settings Reset both read.
+  ...REPLAY_CANDLE_DEFAULTS,
 };
 
 // ─── Hook ────────────────────────────────────────────────────

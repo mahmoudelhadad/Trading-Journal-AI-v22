@@ -25,6 +25,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ReplayChart, type ReplayChartContextRequest, type ReplayChartProps } from './ReplayChart.js';
 import { EMPTY_OVERLAY, type MarkerClass, type OverlayMarker, type ReplayOverlay } from '@calculations/replayOverlay.js';
 import type { HistoricalBar } from '@apptypes/marketData.js';
+import type { ReplayCandleAppearance } from '@calculations/replayAppearance.js';
 
 const chartMocks = vi.hoisted(() => {
   const setData = vi.fn();
@@ -36,8 +37,15 @@ const chartMocks = vi.hoisted(() => {
     return line;
   });
   const removePriceLine = vi.fn();
-  const series = { setData, createPriceLine, removePriceLine, coordinateToPrice };
-  const addSeries = vi.fn(() => series);
+  // UX-4 — the ONE public API the appearance path uses. Added to the existing
+  // series stub rather than to a new one, so every accepted lifecycle count in
+  // this file keeps measuring the same object.
+  const seriesApplyOptions = vi.fn();
+  const series = {
+    setData, createPriceLine, removePriceLine, coordinateToPrice,
+    applyOptions: seriesApplyOptions,
+  };
+  const addSeries = vi.fn((_type: unknown, _options: unknown) => series);
   const applyOptions = vi.fn();
   const remove = vi.fn();
   const subscribeCrosshairMove = vi.fn();
@@ -84,7 +92,7 @@ const chartMocks = vi.hoisted(() => {
   const markersPlugin = { setMarkers, detach, markers: vi.fn(() => []) };
   const createSeriesMarkers = vi.fn(() => markersPlugin);
   return {
-    setData, series, coordinateToPrice, createPriceLine, removePriceLine, createdLines,
+    setData, series, seriesApplyOptions, coordinateToPrice, createPriceLine, removePriceLine, createdLines,
     addSeries, applyOptions, remove, subscribeCrosshairMove, subscribeClick, unsubscribeClick,
     timeScale, timeScaleWidth, timeScaleHeight, coordinateToTime, chartElement, chart, createChart,
     createSeriesMarkers, markersPlugin, setMarkers, detach,
@@ -858,5 +866,162 @@ describe('ReplayChart — B2d Phase 3 right-click coordinate foundation', () => 
     await view.unmount();
     rightClick(370, 220);
     expect(second).toHaveLength(1);                     // listener removed on teardown
+  });
+});
+
+/**
+ * Replay UX Refresh UX-4 — LIVE CANDLE APPEARANCE.
+ *
+ * The acceptance constraint of this milestone is not that the colours change;
+ * it is WHAT MUST NOT HAPPEN when they do. A colour edit has to reach the bars
+ * already on screen through the existing series, leaving the chart, the series,
+ * the data, the marker plugin and every subscription exactly where they were.
+ *
+ * As everywhere else in this file the library is mocked, so this proves CALL
+ * ROUTING and LIFECYCLE COUNTS only. That the applied colours actually paint is
+ * browser acceptance, and is deliberately not claimed here.
+ */
+describe('ReplayChart — UX-4 candle appearance', () => {
+  const appearanceOf = (over: Partial<ReplayCandleAppearance> = {}): ReplayCandleAppearance => ({
+    upColor: '#111111', downColor: '#222222',
+    borderUpColor: '#333333', borderDownColor: '#444444',
+    wickUpColor: '#555555', wickDownColor: '#666666',
+    borderVisible: true, ...over,
+  });
+  const seriesOptions = () => chartMocks.addSeries.mock.calls[0][1] as Record<string, unknown>;
+
+  it('creates the series with the supplied appearance', async () => {
+    await render({ appearance: appearanceOf() });
+    expect(seriesOptions()).toMatchObject(appearanceOf());
+  });
+
+  /*
+   * DEFAULT PARITY. A caller that supplies no appearance gets the RELEASED
+   * colours — the same green and red the chart shipped with — so introducing
+   * settings cannot recolour an existing user's chart by itself.
+   */
+  it('falls back to the released colours when none are supplied', async () => {
+    await render();
+    expect(seriesOptions()).toMatchObject({
+      upColor: LONG, downColor: SHORT,
+      borderUpColor: LONG, borderDownColor: SHORT,
+      wickUpColor: LONG, wickDownColor: SHORT,
+    });
+  });
+
+  /*
+   * Borders are ON so the two border colours are reachable at all. With the
+   * defaults above they equal the body colours, which is what keeps the released
+   * appearance intact — see the renderer note in `replayAppearance.ts`.
+   */
+  it('enables candle borders', async () => {
+    await render();
+    expect(seriesOptions().borderVisible).toBe(true);
+  });
+
+  it('applies a later appearance to the EXISTING series', async () => {
+    const view = await render({ appearance: appearanceOf() });
+    await view.rerender({ appearance: appearanceOf({ upColor: '#00FF00' }) });
+    expect(chartMocks.seriesApplyOptions).toHaveBeenCalledWith(appearanceOf({ upColor: '#00FF00' }));
+  });
+
+  it('does not apply options at mount, because addSeries already carried them', async () => {
+    await render({ appearance: appearanceOf() });
+    expect(chartMocks.seriesApplyOptions).not.toHaveBeenCalled();
+  });
+
+  it('applies once per change, not once per render', async () => {
+    const view = await render({ appearance: appearanceOf() });
+    await view.rerender({ appearance: appearanceOf({ upColor: '#00FF00' }) });
+    expect(chartMocks.seriesApplyOptions).toHaveBeenCalledTimes(1);
+  });
+
+  /* A re-render that changes something else must not touch the series. */
+  it('ignores a re-render that does not change the appearance', async () => {
+    const appearance = appearanceOf();
+    const view = await render({ appearance });
+    await view.rerender({ bars: [bar(T0, 100), bar(T0 + 60_000, 101)] });
+    expect(chartMocks.seriesApplyOptions).not.toHaveBeenCalled();
+  });
+
+  describe('preserves the chart it is drawing on', () => {
+    async function changeAppearance() {
+      const view = await render({ appearance: appearanceOf() });
+      const before = {
+        setData: chartMocks.setData.mock.calls.length,
+        markers: chartMocks.setMarkers.mock.calls.length,
+      };
+      await view.rerender({ appearance: appearanceOf({ downColor: '#00FF00' }) });
+      return before;
+    }
+
+    it('never recreates the chart', async () => {
+      await changeAppearance();
+      expect(chartMocks.createChart).toHaveBeenCalledTimes(1);
+    });
+
+    it('never recreates the series', async () => {
+      await changeAppearance();
+      expect(chartMocks.addSeries).toHaveBeenCalledTimes(1);
+    });
+
+    it('never removes the chart', async () => {
+      await changeAppearance();
+      expect(chartMocks.remove).not.toHaveBeenCalled();
+    });
+
+    it('never re-sets the data', async () => {
+      const before = await changeAppearance();
+      expect(chartMocks.setData).toHaveBeenCalledTimes(before.setData);
+    });
+
+    it('never recreates the marker plugin', async () => {
+      await changeAppearance();
+      expect(chartMocks.createSeriesMarkers).toHaveBeenCalledTimes(1);
+    });
+
+    it('never re-sets the markers', async () => {
+      const before = await changeAppearance();
+      expect(chartMocks.setMarkers).toHaveBeenCalledTimes(before.markers);
+    });
+
+    /* UX-2B and Select Bar: one subscription for the chart's whole lifetime. */
+    it('never re-subscribes the chart click', async () => {
+      await changeAppearance();
+      expect(chartMocks.subscribeClick).toHaveBeenCalledTimes(1);
+      expect(chartMocks.unsubscribeClick).not.toHaveBeenCalled();
+    });
+
+    /* UX-3: the right-scale publication survives untouched. */
+    it('never re-subscribes the time-scale size change', async () => {
+      await changeAppearance();
+      expect(chartMocks.subscribeSizeChange).toHaveBeenCalledTimes(1);
+      expect(chartMocks.unsubscribeSizeChange).not.toHaveBeenCalled();
+    });
+
+    /*
+     * The DOM listeners UX-2B installs (contextmenu, pointermove, pointerleave).
+     * Counted on the real element rather than on a mock, because a duplicated
+     * listener is the failure mode a re-running mount effect actually produces.
+     */
+    it('never duplicates the chart element listeners', async () => {
+      const element = chartMocks.chartElement();
+      const added: string[] = [];
+      const originalAdd = element.addEventListener.bind(element);
+      element.addEventListener = ((type: string, ...rest: unknown[]) => {
+        added.push(type);
+        return (originalAdd as (...args: unknown[]) => void)(type, ...rest);
+      }) as typeof element.addEventListener;
+      const view = await render({ appearance: appearanceOf() });
+      const afterMount = added.length;
+      await view.rerender({ appearance: appearanceOf({ downColor: '#00FF00' }) });
+      expect(added.length).toBe(afterMount);
+    });
+
+    /* The price-line primitives are the series'; a repaint must not disturb them. */
+    it('never removes a price line', async () => {
+      await changeAppearance();
+      expect(chartMocks.removePriceLine).not.toHaveBeenCalled();
+    });
   });
 });

@@ -15,8 +15,11 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FOCUS_LAYER_Z_INDEX, ReplayPage, type ReplayPageProps } from './Replay.js';
+import { REPLAY_CANDLE_DEFAULTS } from '@calculations/replayAppearance.js';
+import { REPLAY_ICON_BUTTON_SIZE_PX } from '@components/replay/ReplayControls.js';
+import { DEFAULT_SETTINGS } from '@hooks/useSettings.js';
 import {
-  REPLAY_TIME_SCALE_RESERVE_PX, REPLAY_TOOLBAR_BOTTOM_CLEARANCE_PX, selectBarTargetCursor,
+  REPLAY_TIME_SCALE_RESERVE_PX, selectBarTargetCursor,
 } from '@calculations/replayWorkspace.js';
 import { formatReplayGoToTime, formatReplayStatusTime } from '@calculations/displayTime.js';
 import type { HistoricalBar } from '@apptypes/marketData.js';
@@ -24,9 +27,14 @@ import type { ReplaySnapshot } from '@apptypes/replay.js';
 import type { ReplaySessionsState } from '@hooks/useReplaySessions.js';
 
 const chartMocks = vi.hoisted(() => {
+  // UX-4 — the ONE public API the appearance path uses. Declared before the
+  // stub that carries it, and added to the EXISTING series object so every
+  // accepted lifecycle count in this file keeps measuring the same thing.
+  const seriesApplyOptions = vi.fn();
   const series = {
     setData: vi.fn(), createPriceLine: vi.fn(() => ({ applyOptions: vi.fn() })),
     removePriceLine: vi.fn(), coordinateToPrice: vi.fn(() => 20000.5),
+    applyOptions: seriesApplyOptions,
   };
   const coordinateToTime = vi.fn(() => 1_456_790_400);
   /*
@@ -59,14 +67,15 @@ const chartMocks = vi.hoisted(() => {
   });
   const subscribeClick = vi.fn();
   const chart = {
-    addSeries: vi.fn(() => series), applyOptions: vi.fn(), remove: vi.fn(), timeScale, priceScale,
+    addSeries: vi.fn((_type: unknown, _options: unknown) => series),
+    applyOptions: vi.fn(), remove: vi.fn(), timeScale, priceScale,
     subscribeCrosshairMove: vi.fn(), unsubscribeCrosshairMove: vi.fn(),
     subscribeClick, unsubscribeClick: vi.fn(), chartElement,
   };
   const createChart = vi.fn(() => chart);
   const createSeriesMarkers = vi.fn(() => ({ setMarkers: vi.fn(), detach: vi.fn(), markers: vi.fn(() => []) }));
   return {
-    chart, createChart, createSeriesMarkers, series, subscribeClick, chartElement,
+    chart, createChart, createSeriesMarkers, series, seriesApplyOptions, subscribeClick, chartElement,
     priceScale, priceScaleWidth, subscribeSizeChange,
     reset() { element = null; priceScaleWidth.mockReturnValue(100); },
   };
@@ -135,7 +144,11 @@ const roots: Array<{ root: Root; container: HTMLElement }> = [];
 
 async function render(overrides: Partial<ReplayPageProps> = {}) {
   const props: ReplayPageProps = {
-    snapshot: snapshotOf(), actions: actionsOf(), sessions: sessionsOf(), ...overrides,
+    snapshot: snapshotOf(), actions: actionsOf(), sessions: sessionsOf(),
+    // UX-4 — the released settings, so every accepted assertion in this file
+    // runs against the released candle appearance exactly as before.
+    settings: DEFAULT_SETTINGS, onUpdateSettings: vi.fn(),
+    ...overrides,
   };
   const container = document.createElement('div');
   document.body.appendChild(container);
@@ -331,12 +344,14 @@ describe('ReplayPage — toolbar composition', () => {
     expect(readouts(container)).toHaveLength(1);
     expect(container.querySelectorAll('[data-replay-toolbar]')).toHaveLength(1);
     /*
-     * UX-3 — the readout reached its FINAL home. UX-2A-ii-a had parked it in the
-     * secondary row because its ~53 character line fitted nowhere better; now it
-     * is a compact label belonging to the chart it describes, and both former
-     * homes must be able to prove they do not hold it.
+     * UX-4R — the readout reached its FINAL home. UX-2A-ii-a parked it in the
+     * secondary row; UX-3 moved it into the plot; manual acceptance rejected
+     * that, and it now sits in the chart's own status row. Every former home
+     * must still be able to prove it does not hold it.
      */
-    expect(chartRegion(container).contains(readouts(container)[0])).toBe(true);
+    expect(container.querySelector<HTMLElement>('[data-replay-chart-status]')!
+      .contains(readouts(container)[0])).toBe(true);
+    expect(chartRegion(container).contains(readouts(container)[0])).toBe(false);
     expect(secondary(container).contains(readouts(container)[0])).toBe(false);
     expect(toolbar(container).contains(readouts(container)[0])).toBe(false);
     // Released controls keep their released behaviour and are not duplicated.
@@ -378,67 +393,72 @@ describe('ReplayPage — toolbar composition', () => {
   });
 
   /**
-   * The PLACEMENT contract, asserted as a composition of the accepted geometry
-   * authorities rather than as the literal 36. This label and the floating
-   * transport clear the same native time scale by the same reserve; a literal
-   * here would let the two drift apart with nothing failing.
+   * UX-4R — THE PLACEMENT CORRECTION.
    *
-   * jsdom composites nothing, so this proves the DECLARED placement only —
-   * never that the label visually clears the axis or the transport.
+   * UX-3 put this label inside the plot, anchored to the chart-region wrapper and
+   * inset by the live price-scale width so its tail stayed off the axis. Manual
+   * acceptance rejected the placement itself: a status value on top of the data
+   * is in the way of the data. The label now lives in the chart's status row and
+   * carries no plot geometry at all — which is what these assert.
+   *
+   * jsdom composites nothing, so this proves the DECLARED structure only.
    */
-  it('places the readout bottom-right of the chart region', async () => {
+  it('keeps the readout out of the plot', async () => {
     const { container } = await render();
     const readout = readouts(container)[0];
-    expect(readout.style.position).toBe('absolute');
-    expect(readout.style.bottom)
-      .toBe(`${REPLAY_TIME_SCALE_RESERVE_PX + REPLAY_TOOLBAR_BOTTOM_CLEARANCE_PX}px`);
-    expect(readout.style.zIndex).toBe('2');
-    // The wrapper it anchors to is the positioning context, and stays one.
-    expect(chartRegion(container).style.position).toBe('relative');
+    expect(readout.style.position).toBe('');
+    expect(readout.style.bottom).toBe('');
+    expect(readout.style.right).toBe('');
+    expect(readout.style.zIndex).toBe('');
+    expect(chartRegion(container).contains(readout)).toBe(false);
   });
 
   /**
-   * UX-3 fix — THE WIRE, end to end.
+   * UX-4R — THE WIRE, end to end, now serving the SCALE CORNER.
    *
-   * Edge acceptance found the label's tail sitting in the right price scale,
-   * because 8 px from the chart WRAPPER is 8 px from the outside of the axis.
-   * The chart now publishes the scale's own measured width and the page hands it
-   * on, so the label ends inside the plot.
-   *
-   * This asserts the whole path in one place, which is the only level that can:
-   * the chart reads the width, the page holds it, the readout spends it. The
+   * The chart's published price-scale width did not go away with the readout's
+   * inset; it changed consumer. It is now the width of the corner cell the gear
+   * occupies, so this still asserts the whole path in the one place that can:
+   * the chart reads the width, the page holds it, the corner spends it. The
    * mock's 100 px scale is the difference between its 900 px element and its
-   * 800 px plot, so the expected 108 is arithmetic, not a magic number.
+   * 800 px plot, so the expectation is arithmetic, not a magic number.
    */
-  it('reserves the published right price-scale width beside the gap', async () => {
+  it('spends the published right price-scale width on the settings corner', async () => {
     const { container } = await render();
     expect(chartMocks.priceScale).toHaveBeenCalledWith('right');
-    expect(readouts(container)[0].style.right).toBe('108px');   // 8 gap + 100 scale
+    expect(container.querySelector<HTMLElement>('[data-replay-chart-settings]')!.style.width)
+      .toBe('100px');
   });
 
   /*
    * The width is not a one-time measurement. When the axis re-measures its
-   * labels the chart republishes, and the readout must follow — without any
-   * resize, and with no second readout appearing.
+   * labels the chart republishes, and the corner must follow — without any
+   * resize, and with no second readout or corner appearing.
    */
   it('follows the scale when the chart republishes a new width', async () => {
     const { container } = await render();
-    expect(readouts(container)[0].style.right).toBe('108px');
+    const corner = () => container.querySelector<HTMLElement>('[data-replay-chart-settings]')!;
+    expect(corner().style.width).toBe('100px');
 
     const handler = chartMocks.subscribeSizeChange.mock.calls[0][0] as (w: number, h: number) => void;
     chartMocks.priceScaleWidth.mockReturnValue(64);
     await act(async () => { handler(736, 30); });
 
+    expect(corner().style.width).toBe('64px');
     expect(readouts(container)).toHaveLength(1);
-    expect(readouts(container)[0].style.right).toBe('72px');    // 8 gap + 64 scale
-    expect(chartRegion(container).contains(readouts(container)[0])).toBe(true);
+    expect(container.querySelectorAll('[data-replay-chart-settings]')).toHaveLength(1);
   });
 
-  /* A hidden scale reports 0, and the placement collapses to the plain gap. */
-  it('falls back to the plain gap when the scale is hidden', async () => {
+  /*
+   * A hidden scale reports 0. The corner then collapses to the control's own
+   * footprint rather than to nothing — the gear must stay clickable on a chart
+   * with no visible price axis.
+   */
+  it('keeps the corner usable when the scale is hidden', async () => {
     chartMocks.priceScaleWidth.mockReturnValue(0);
     const { container } = await render();
-    expect(readouts(container)[0].style.right).toBe('8px');
+    expect(container.querySelector<HTMLElement>('[data-replay-chart-settings]')!.style.width)
+      .toBe(`${REPLAY_ICON_BUTTON_SIZE_PX}px`);
   });
 
   /*
@@ -1391,14 +1411,21 @@ describe('ReplayPage — history clearing', () => {
  * no responsive branch — so there is nothing that COULD fork into two.
  */
 describe('ReplayPage — one time readout', () => {
+  /*
+   * UX-4R — the OWNER changed, the single-instance claim did not. The readout
+   * moved from the chart-region wrapper to the chart status row; both survive a
+   * Focus toggle without unmounting, so the structural reason there can only
+   * ever be one of these is exactly the same as it was.
+   */
   const only = (c: HTMLElement) => {
     const found = readouts(c);
     expect(found).toHaveLength(1);
-    expect(chartRegion(c).contains(found[0])).toBe(true);
+    expect(c.querySelector<HTMLElement>('[data-replay-chart-status]')!.contains(found[0])).toBe(true);
+    expect(chartRegion(c).contains(found[0])).toBe(false);
     return found[0];
   };
 
-  it('keeps one, in the chart region, across the whole Focus round trip', async () => {
+  it('keeps one, in the status row, across the whole Focus round trip', async () => {
     const { container } = await render();
     only(container);
 
@@ -1416,7 +1443,7 @@ describe('ReplayPage — one time readout', () => {
    * gains no second copy there. The transport docks out of the chart's floating
    * band below the breakpoint; the readout simply does not react.
    */
-  it('keeps one, in the chart region, on both sides of the breakpoint', async () => {
+  it('keeps one, in the status row, on both sides of the breakpoint', async () => {
     const { container } = await render();
     expect(toolbar(container).getAttribute('data-replay-toolbar-mode')).toBe('floating');
     only(container);
@@ -1426,9 +1453,11 @@ describe('ReplayPage — one time readout', () => {
     expect(toolbar(container).getAttribute('data-replay-toolbar-mode')).toBe('docked');
     const narrow = only(container);
     expect(secondary(container).contains(narrow)).toBe(false);
-    // Still plot-anchored below the breakpoint: the reserve is the chart's, not
-    // the viewport's, so it does not change with width class.
-    expect(narrow.style.right).toBe('108px');
+    // UX-4R — nothing to re-measure any more. The label is flow content in a
+    // right-aligned row, so it carries no width-class-sensitive geometry at all;
+    // that it declares none is the assertion that replaces the old inset.
+    expect(narrow.style.right).toBe('');
+    expect(narrow.style.position).toBe('');
   });
 });
 
@@ -1562,5 +1591,308 @@ describe('ReplayPage — Focus Mode', () => {
     expect(container.querySelector('[data-replay-focus-layer]')).toBeNull();
     expect(container.querySelectorAll('[data-replay-secondary-controls]')).toHaveLength(1);
     expect(button(container, 'Focus')).toBeDefined();
+  });
+});
+
+/**
+ * Replay UX Refresh UX-4 — CHART SETTINGS, at the level that composes it.
+ *
+ * `ReplaySettings.test.tsx` proves the surface in isolation and
+ * `ReplayChart.test.tsx` proves the live-update contract. What only this file
+ * can prove is that the real page owns ONE gear, hangs it on the chart region
+ * rather than on the transport, insets it by the SAME published price-scale
+ * width UX-3 already measures, and threads the supplied settings authority
+ * through to it.
+ */
+describe('ReplayPage — chart settings', () => {
+  const gears = (c: HTMLElement) =>
+    Array.from(c.querySelectorAll<HTMLButtonElement>('button[aria-label="Chart settings"]'));
+  const settingsSurfaces = (c: HTMLElement) =>
+    Array.from(c.querySelectorAll<HTMLElement>('[data-replay-chart-settings]'));
+
+  it('renders exactly one gear', async () => {
+    const { container } = await render();
+    expect(gears(container)).toHaveLength(1);
+  });
+
+  it('renders exactly one settings surface', async () => {
+    const { container } = await render();
+    expect(settingsSurfaces(container)).toHaveLength(1);
+  });
+
+  /* Chart furniture: it belongs to the chart region, with the other overlays. */
+  it('hangs the gear on the chart region', async () => {
+    const { container } = await render();
+    expect(chartRegion(container).contains(gears(container)[0])).toBe(true);
+  });
+
+  /*
+   * THE TRANSPORT IS CLOSED. UX-2A froze the primary strip at six user-facing
+   * controls in one order; a gear there would be a seventh.
+   */
+  it('keeps the gear out of the transport', async () => {
+    const { container } = await render();
+    expect(toolbar(container).contains(gears(container)[0])).toBe(false);
+  });
+
+  it('keeps the gear out of the secondary row', async () => {
+    const { container } = await render();
+    expect(secondary(container).contains(gears(container)[0])).toBe(false);
+  });
+
+  /*
+   * UX-4R — the SCALE CORNER, wired to the same UX-3 publication the page
+   * already held. The number is now the corner's WIDTH rather than an inset, so
+   * the cell tracks the price-scale column instead of floating beside it.
+   */
+  it('pins the corner to the chart widget bottom-right', async () => {
+    const { container } = await render();
+    expect(settingsSurfaces(container)[0].style.right).toBe('0px');
+    expect(settingsSurfaces(container)[0].style.bottom).toBe('0px');
+  });
+
+  it('sizes the corner from the published price-scale width', async () => {
+    const { container } = await render();
+    // The chart mock publishes 100 through the accepted UX-3 channel.
+    expect(settingsSurfaces(container)[0].style.width).toBe('100px');
+    expect(settingsSurfaces(container)[0].style.height)
+      .toBe(`${REPLAY_TIME_SCALE_RESERVE_PX}px`);
+  });
+
+  it('resizes the corner when the axis re-measures', async () => {
+    const view = await render();
+    chartMocks.priceScaleWidth.mockReturnValue(140);
+    await act(async () => {
+      const publish = chartMocks.subscribeSizeChange.mock.calls[0][0] as () => void;
+      publish();
+    });
+    expect(settingsSurfaces(view.container)[0].style.width).toBe('140px');
+  });
+
+  /* The rejected UX-4 placement must not survive: the gear is off the plot. */
+  it('no longer floats the gear at the top of the plot', async () => {
+    const { container } = await render();
+    expect(settingsSurfaces(container)[0].style.top).toBe('');
+  });
+
+  /* The UX-3 readout is unaffected by the arrival of a second corner overlay. */
+  it('leaves exactly one time readout', async () => {
+    const { container } = await render();
+    expect(readouts(container)).toHaveLength(1);
+  });
+});
+
+describe('ReplayPage — chart settings wiring', () => {
+  const gear = (c: HTMLElement) =>
+    c.querySelector<HTMLButtonElement>('button[aria-label="Chart settings"]')!;
+  const popover = (c: HTMLElement) =>
+    c.querySelector<HTMLElement>('[data-replay-chart-settings-popover]');
+
+  it('opens the popover from the gear', async () => {
+    const { container } = await render();
+    expect(popover(container)).toBeNull();
+    await click(gear(container));
+    expect(popover(container)).not.toBeNull();
+  });
+
+  it('closes it again from the gear', async () => {
+    const { container } = await render();
+    await click(gear(container));
+    await click(gear(container));
+    expect(popover(container)).toBeNull();
+  });
+
+  it('shows the supplied settings in the controls', async () => {
+    const { container } = await render({
+      settings: { ...DEFAULT_SETTINGS, replayUpColor: '#0a0b0c' },
+    });
+    await click(gear(container));
+    expect(container.querySelector<HTMLInputElement>('#replay-settings-replayUpColor')!.value)
+      .toBe('#0a0b0c');
+  });
+
+  /* The page owns no settings authority: an edit leaves through the one supplied. */
+  it('routes a reset to the supplied settings updater', async () => {
+    const onUpdateSettings = vi.fn();
+    const { container } = await render({ onUpdateSettings });
+    await click(gear(container));
+    const reset = Array.from(container.querySelectorAll('button'))
+      .find((b) => b.textContent?.trim() === 'Reset candle colours')!;
+    await click(reset);
+    expect(onUpdateSettings).toHaveBeenCalledWith({ ...REPLAY_CANDLE_DEFAULTS });
+  });
+
+  /*
+   * The appearance reaches the CHART, not just the popover. The released
+   * colours are what the series is created with, which is the default-parity
+   * guarantee stated where the page actually composes it.
+   */
+  it('creates the series with the supplied candle colours', async () => {
+    await render({
+      settings: { ...DEFAULT_SETTINGS, replayUpColor: '#0a0b0c' },
+    });
+    const options = chartMocks.chart.addSeries.mock.calls[0][1] as Record<string, unknown>;
+    expect(options.upColor).toBe('#0a0b0c');
+  });
+
+  it('applies a changed colour to the existing series', async () => {
+    const view = await render();
+    await view.rerender({ settings: { ...DEFAULT_SETTINGS, replayUpColor: '#0a0b0c' } });
+    expect(chartMocks.seriesApplyOptions).toHaveBeenCalledTimes(1);
+    expect(chartMocks.chart.addSeries).toHaveBeenCalledTimes(1);
+    expect(chartMocks.createChart).toHaveBeenCalledTimes(1);
+  });
+});
+
+/**
+ * UX-4 — THE ESCAPE ORDER.
+ *
+ * Focus already stood down for the context menu. The settings popover joins
+ * that set on exactly the released terms: the transient surface owns the first
+ * Escape, and the next one leaves Focus. Nothing about the context menu changes.
+ */
+describe('ReplayPage — chart settings inside Focus', () => {
+  const gear = (c: HTMLElement) =>
+    c.querySelector<HTMLButtonElement>('button[aria-label="Chart settings"]')!;
+  const popover = (c: HTMLElement) =>
+    c.querySelector<HTMLElement>('[data-replay-chart-settings-popover]');
+
+  async function focusedWithSettingsOpen() {
+    const view = await render();
+    await click(button(view.container, 'Focus')!);
+    expect(toggleState(view.container, 'focus')).toBe('true');
+    await click(gear(view.container));
+    expect(popover(view.container)).not.toBeNull();
+    return view;
+  }
+
+  it('keeps one reachable gear while focused', async () => {
+    const view = await render();
+    await click(button(view.container, 'Focus')!);
+    expect(view.container.querySelectorAll('button[aria-label="Chart settings"]')).toHaveLength(1);
+  });
+
+  it('closes the settings on the first Escape', async () => {
+    const view = await focusedWithSettingsOpen();
+    await pressEscape();
+    expect(popover(view.container)).toBeNull();
+  });
+
+  it('keeps Focus active on that first Escape', async () => {
+    const view = await focusedWithSettingsOpen();
+    await pressEscape();
+    expect(toggleState(view.container, 'focus')).toBe('true');
+  });
+
+  it('leaves Focus on the second Escape', async () => {
+    const view = await focusedWithSettingsOpen();
+    await pressEscape();
+    await pressEscape();
+    expect(toggleState(view.container, 'focus')).toBe('false');
+  });
+
+  /* With no settings open, Escape leaves Focus exactly as it always did. */
+  it('leaves Focus on the first Escape when no settings are open', async () => {
+    const view = await render();
+    await click(button(view.container, 'Focus')!);
+    await pressEscape();
+    expect(toggleState(view.container, 'focus')).toBe('false');
+  });
+});
+
+/**
+ * Replay UX Refresh UX-4R — THE CHART STATUS ROW.
+ *
+ * UX-3 gave the Replay time a home inside the plot, floating over the candles.
+ * Manual acceptance rejected that, and this suite is what holds the correction
+ * in place: the label is now a sibling of the chart region, not a child, which
+ * is the structural fact that takes it off the data. `ReplayTimeReadout.test.tsx`
+ * proves the element itself carries no plot geometry any more; only this file
+ * can prove the PAGE stopped putting it there.
+ */
+describe('ReplayPage — chart status row', () => {
+  const statusRow = (c: HTMLElement) => c.querySelector<HTMLElement>('[data-replay-chart-status]')!;
+
+  it('renders exactly one status row', async () => {
+    const { container } = await render();
+    expect(container.querySelectorAll('[data-replay-chart-status]')).toHaveLength(1);
+  });
+
+  it('still renders exactly one time readout', async () => {
+    const { container } = await render();
+    expect(readouts(container)).toHaveLength(1);
+  });
+
+  /* THE CORRECTION, stated as structure. */
+  it('no longer places the readout inside the chart region', async () => {
+    const { container } = await render();
+    expect(chartRegion(container).contains(readouts(container)[0])).toBe(false);
+  });
+
+  it('places the readout in the status row', async () => {
+    const { container } = await render();
+    expect(statusRow(container).contains(readouts(container)[0])).toBe(true);
+  });
+
+  /* Below the chart surface, so nothing it says can cover anything it describes. */
+  it('puts the status row after the chart region', async () => {
+    const { container } = await render();
+    const region = chartRegion(container);
+    const row = statusRow(container);
+    expect(region.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING)
+      .toBeTruthy();
+    expect(row.parentElement).toBe(region.parentElement);
+  });
+
+  /*
+   * Far right, so the label reads as belonging to the chart's right edge —
+   * visually beneath the scale corner, with the price scale between them. The
+   * ROW owns this; the readout deliberately carries no alignment of its own.
+   */
+  it('aligns the row to the far right', async () => {
+    const { container } = await render();
+    expect(statusRow(container).style.justifyContent).toBe('flex-end');
+  });
+
+  /* The value and its semantics are untouched by the move. */
+  it('keeps the compact format and the semantic time element', async () => {
+    const { container } = await render();
+    const readout = readouts(container)[0];
+    expect(readout.tagName).toBe('TIME');
+    expect(readout.textContent).toMatch(/^[A-Z][a-z]{2} \d{2}, \d{4} · \d{2}:\d{2} [A-Z]{3}$/);
+    expect(readout.getAttribute('dateTime')).toBe(new Date(snapshotOf().nowUtcMs).toISOString());
+    expect(readout.getAttribute('aria-label')).toBe(`Replay time: ${readout.textContent}`);
+  });
+
+  it('still announces nothing automatically', async () => {
+    const { container } = await render();
+    const readout = readouts(container)[0];
+    expect(readout.getAttribute('aria-live')).toBeNull();
+    expect(readout.getAttribute('role')).toBeNull();
+    expect(readout.hasAttribute('tabindex')).toBe(false);
+  });
+
+  /* Go To reads the cursor directly and never read the readout. Unchanged. */
+  it('leaves Go To independent of the readout', async () => {
+    const { container } = await render();
+    expect(goToInputs(container)).toHaveLength(1);
+    expect(statusRow(container).querySelector('#replay-go-to')).toBeNull();
+  });
+
+  /* ONE instance in Focus too — same element tree, no portal, no second copy. */
+  it('keeps one readout and one status row in Focus', async () => {
+    const view = await render();
+    await click(button(view.container, 'Focus')!);
+    expect(toggleState(view.container, 'focus')).toBe('true');
+    expect(readouts(view.container)).toHaveLength(1);
+    expect(view.container.querySelectorAll('[data-replay-chart-status]')).toHaveLength(1);
+    expect(chartRegion(view.container).contains(readouts(view.container)[0])).toBe(false);
+  });
+
+  it('keeps one settings corner in Focus', async () => {
+    const view = await render();
+    await click(button(view.container, 'Focus')!);
+    expect(view.container.querySelectorAll('button[aria-label="Chart settings"]')).toHaveLength(1);
+    expect(view.container.querySelectorAll('[data-replay-chart-settings]')).toHaveLength(1);
   });
 });

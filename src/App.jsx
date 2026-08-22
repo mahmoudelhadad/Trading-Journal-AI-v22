@@ -379,7 +379,8 @@ export default function App() {
           `trades` every other page takes — see pages/Backtest.tsx */}
       {tab === 'backtest' && <BacktestPage allTrades={allTrades} accounts={accounts} />}
 
-      {tab === 'replay' && <ReplayPage snapshot={replay.snapshot} actions={replay.actions} sessions={replaySessions} />}
+      {tab === 'replay' && <ReplayPage snapshot={replay.snapshot} actions={replay.actions} sessions={replaySessions}
+        settings={settings} onUpdateSettings={updateSettings} />}
     </AppShell>
   );
 }

@@ -16,9 +16,6 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it } from 'vitest';
 import { formatReplayStatusTime } from '@calculations/displayTime.js';
-import {
-  REPLAY_TIME_SCALE_RESERVE_PX, REPLAY_TOOLBAR_BOTTOM_CLEARANCE_PX,
-} from '@calculations/replayWorkspace.js';
 import { ReplayTimeReadout } from './ReplayTimeReadout.js';
 
 /** Winter, so the expected abbreviation is the standard-time one. */
@@ -26,13 +23,13 @@ const T0 = Date.parse('2016-03-01T14:40:00Z');
 
 const roots: Array<{ root: Root; container: HTMLElement }> = [];
 
-async function render(nowUtcMs = T0, rightScaleWidthPx?: number) {
+async function render(nowUtcMs = T0) {
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
   roots.push({ root, container });
   await act(async () => {
-    root.render(<ReplayTimeReadout nowUtcMs={nowUtcMs} rightScaleWidthPx={rightScaleWidthPx} />);
+    root.render(<ReplayTimeReadout nowUtcMs={nowUtcMs} />);
   });
   return { container, readout: container.querySelector<HTMLElement>('[data-replay-time-readout]')! };
 }
@@ -117,19 +114,16 @@ describe('ReplayTimeReadout — accessibility', () => {
 });
 
 /**
- * THE OVERLAY CONTRACT.
+ * THE VALUE CONTRACT.
  *
- * These are correctness assertions, not decoration. The element paints over the
- * chart plot, so anything it captures is something the chart loses.
+ * UX-4R took this element out of the plot, which retired the reason these three
+ * were once about protecting the chart from a dead zone. They are kept because
+ * they still state the truth about what this element is: a value to read, never
+ * a target to hit, never a string to drag-select, and never a source of visible
+ * movement while the transport runs.
  */
-describe('ReplayTimeReadout — overlay behaviour', () => {
-  /*
-   * Without this the bottom-right corner becomes a dead zone that swallows the
-   * UX-2B scissors cursor and Select Bar click, the right-click context menu and
-   * the crosshair. It is also why the removed ISO tail did NOT become a `title`
-   * tooltip: a tooltip needs the pointer events this element must not have.
-   */
-  it('lets every pointer event through to the chart', async () => {
+describe('ReplayTimeReadout — value behaviour', () => {
+  it('is not a pointer target', async () => {
     const { readout } = await render();
     expect(readout.style.pointerEvents).toBe('none');
   });
@@ -148,59 +142,61 @@ describe('ReplayTimeReadout — overlay behaviour', () => {
 });
 
 /**
- * PLACEMENT. Asserted as a COMPOSITION of the accepted constants rather than as
- * the number 36: the point of the contract is that this label and the floating
- * transport clear the same native time scale by the same reserve, and a literal
- * would let the two drift apart without any test noticing.
+ * UX-4R — THE STATUS-LINE CONTRACT.
+ *
+ * UX-3 placed this label inside the plot and needed three pieces of geometry to
+ * survive there: an absolute position, a bottom offset composed from the
+ * time-scale reserve, and a right offset carrying the live price-scale width so
+ * the tail did not sit on the axis labels. Manual acceptance rejected the
+ * placement itself, and all three went with it.
+ *
+ * What replaces them is the absence of geometry: the label is now flow content
+ * in the chart status row, which the page right-aligns. These assertions exist
+ * so the overlay cannot quietly come back — a reintroduced `position: absolute`
+ * here would put the label back on the candles.
  */
-describe('ReplayTimeReadout — placement contract', () => {
-  it('anchors to its positioning context, not the viewport', async () => {
+describe('ReplayTimeReadout — status-line placement', () => {
+  it('is flow content, not a positioned overlay', async () => {
     const { readout } = await render();
-    expect(readout.style.position).toBe('absolute');
+    expect(readout.style.position).toBe('');
   });
 
-  it('clears the time scale by the shared reserve', async () => {
+  it('carries no plot-relative offsets', async () => {
     const { readout } = await render();
-    expect(readout.style.bottom)
-      .toBe(`${REPLAY_TIME_SCALE_RESERVE_PX + REPLAY_TOOLBAR_BOTTOM_CLEARANCE_PX}px`);
-    expect(readout.style.bottom).toBe('36px');   // the constants' current value
+    expect(readout.style.bottom).toBe('');
+    expect(readout.style.right).toBe('');
+    expect(readout.style.top).toBe('');
+    expect(readout.style.left).toBe('');
   });
 
   /*
-   * UX-3 fix — THE HORIZONTAL RESERVE.
-   *
-   * The first placement put the label 8 px from the chart WRAPPER's right edge,
-   * which is outside the right price scale, so its tail sat over the axis
-   * labels. The scale's own measured width is now added to that gap.
-   *
-   * These assert arithmetic and nothing else. A realistic scale width is
-   * text-derived and belongs to the library, so pinning one here would be
-   * testing font metrics rather than this component.
+   * It no longer competes for a layer with anything, because it no longer
+   * paints over anything.
    */
-  it('falls back to the plain gap when no scale width is supplied', async () => {
+  it('joins no overlay layer', async () => {
     const { readout } = await render();
-    expect(readout.style.right).toBe('8px');
+    expect(readout.style.zIndex).toBe('');
   });
 
-  it('treats a hidden scale (zero width) as the plain gap', async () => {
-    const { readout } = await render(T0, 0);
-    expect(readout.style.right).toBe('8px');
-  });
-
-  it('reserves the scale width plus the gap', async () => {
-    const { readout } = await render(T0, 60);
-    expect(readout.style.right).toBe('68px');
-  });
-
-  it('follows any width the chart reports', async () => {
-    expect((await render(T0, 74)).readout.style.right).toBe('82px');
-    expect((await render(T0, 41.5)).readout.style.right).toBe('49.5px');
-  });
-
-  /* The Quick Trade overlay's layer: both are chart furniture, and the accepted
-     floating transport stays above both at its own z-index. */
-  it('joins the chart-overlay layer', async () => {
+  /*
+   * The translucent floor existed only to keep the label legible with candles
+   * passing under it. Below the time scale there is nothing to read through, and
+   * a background here would just draw a box around a status value.
+   */
+  it('needs no floor to stay legible', async () => {
     const { readout } = await render();
-    expect(readout.style.zIndex).toBe('2');
+    expect(readout.style.background).toBe('');
+    expect(readout.style.borderRadius).toBe('');
+  });
+
+  /*
+   * The alignment that puts this under the chart's right edge belongs to the
+   * page's status row, not to this component — so this component must not
+   * carry a competing one. `pages/Replay.test.tsx` owns the row assertion.
+   */
+  it('leaves alignment to the row that owns it', async () => {
+    const { readout } = await render();
+    expect(readout.style.marginLeft).toBe('');
+    expect(readout.style.textAlign).toBe('');
   });
 });

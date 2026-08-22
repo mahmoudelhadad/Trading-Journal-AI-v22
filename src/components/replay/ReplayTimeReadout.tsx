@@ -1,8 +1,5 @@
 import type { CSSProperties } from 'react';
 import { formatReplayStatusTime } from '@calculations/displayTime.js';
-import {
-  REPLAY_TIME_SCALE_RESERVE_PX, REPLAY_TOOLBAR_BOTTOM_CLEARANCE_PX,
-} from '@calculations/replayWorkspace.js';
 import { COLORS as C } from '@constants/lists.js';
 
 /**
@@ -32,48 +29,48 @@ import { COLORS as C } from '@constants/lists.js';
  * A `title` tooltip was rejected deliberately — a tooltip needs pointer events,
  * and this element must not have any (see POSITION below).
  *
- * ── POSITION: AN OVERLAY THAT MUST NOT BE FELT ─────────────────
- * The element sits above the chart plot, so it is `pointerEvents: 'none'`. That
- * is a correctness requirement, not polish: without it the corner would become a
- * dead zone that swallows the Select Bar scissors cursor and click, the
- * right-click context menu and the crosshair. The chart's own mouse contract is
- * UX-2B's and stays exactly as accepted — this label is invisible to it.
+ * ── UX-4R — IT LEFT THE PLOT ───────────────────────────────────
+ * UX-3 put this label in the bottom-right corner OF THE PLOT, floating over the
+ * candles. Manual acceptance rejected that: a status value that sits on top of
+ * the data is in the way of the data, however carefully it is placed, and the
+ * translucent floor it needed to stay legible was the proof.
  *
- * Placement reuses the two accepted geometry constants rather than restating
- * their sum: the same reserve the floating transport clears the native time
- * scale by is the one that keeps this label from reading as an extra axis tick.
+ * Its final home is the chart's own STATUS LINE — a compact row below the time
+ * scale, owned by `pages/Replay.tsx`, where the label is aligned right so it
+ * still reads as belonging to the chart's right edge. Nothing overlaps anything:
+ * the row is flow content, so the plot, the grid, the price labels and the time
+ * labels are all untouched by it.
  *
- * ── HORIZONTAL: THE PLOT ENDS BEFORE THE WRAPPER DOES ──────────
- * The first UX-3 placement anchored 8 px from the chart-region wrapper's right
- * edge, and Edge acceptance found the trailing timezone sitting in the right
- * price scale. The wrapper bounds the whole chart widget, plot AND axis, so its
- * edge was never the plot's edge. `rightScaleWidthPx` is the difference,
- * measured by the library itself, and the 8 px survives unchanged as what it
- * always was: the gap. A hidden scale reports 0 and the placement collapses
- * back to a plain `right: 8`, so the original behaviour is now the degenerate
- * case rather than a special one.
+ * WHAT THAT DELETED. Three things existed only because this was an overlay and
+ * are gone with it: the absolute placement, the composed
+ * `REPLAY_TIME_SCALE_RESERVE_PX + REPLAY_TOOLBAR_BOTTOM_CLEARANCE_PX` bottom
+ * offset, and the `rightScaleWidthPx` prop that kept the label off the price
+ * axis. A status line below the chart clears all three by construction, and
+ * keeping the arithmetic "because UX-3 had it" would have been geometry with
+ * nothing left to justify it. The chart's scale-width publication itself stays —
+ * the settings corner consumes it now (see `ReplaySettings`).
+ *
+ * ── WHAT SURVIVED, DELIBERATELY ────────────────────────────────
+ * `pointerEvents: 'none'` and `userSelect: 'none'` stay. They are no longer
+ * protecting the plot from a dead zone — the label is out of the plot now — but
+ * they still say the true thing about this element: it is a value to read, never
+ * a target to hit or a string to drag-select, and a stray selection while
+ * scrubbing the transport would be noise.
+ *
+ * `nowrap` and tabular figures stay for the original reason: the clock changes
+ * on every published cursor and continuously during playback, and proportional
+ * digits would make that visible as movement.
+ */
+/**
+ * Flow content in the chart's status row — no `position`, no offsets, no
+ * z-index, and no translucent floor. The floor existed to keep the label
+ * legible with candles passing under it; below the time scale there is nothing
+ * to read through, so a background here would only draw a box around a value.
  */
 const READOUT: CSSProperties = {
-  position: 'absolute',
-  // 28 + 8. Composed, never written as 36: the time-scale reserve and the
-  // clearance are the accepted authorities, and a literal here could silently
-  // drift away from the transport that clears the same axis.
-  bottom: REPLAY_TIME_SCALE_RESERVE_PX + REPLAY_TOOLBAR_BOTTOM_CLEARANCE_PX,
-  // The Quick Trade overlay's layer. Both are chart furniture and neither can
-  // overlap the other, so they share one value; the floating transport stays
-  // above both at its own accepted z-index, which this phase does not touch.
-  zIndex: 2,
   pointerEvents: 'none', userSelect: 'none',
   color: C.dim, fontFamily: 'monospace', fontSize: 12,
-  // The clock changes every published cursor. Tabular figures and `nowrap`
-  // together are what stop that from being visible as movement.
   whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums',
-  // Candles pass under this corner, so the label needs a floor to stay legible.
-  // The released Quick Trade overlay's translucent background, deliberately
-  // WITHOUT its border: this is status, and a second bordered box in the same
-  // chart would read as a second control.
-  background: 'rgba(13, 20, 33, 0.88)',
-  borderRadius: 6, padding: '2px 6px',
 };
 
 /**
@@ -86,23 +83,12 @@ const READOUT: CSSProperties = {
  * announcing it automatically would produce an unusable stream. It stays a
  * quiet value that is read on demand.
  */
-/** The intentional gap between the label and whatever sits to its right. */
-const READOUT_GAP_PX = 8;
-
 export interface ReplayTimeReadoutProps {
   nowUtcMs: number;
-  /**
-   * The chart's CURRENT right price-scale width, straight from the library. Not
-   * a constant and not a guess: it re-measures with the axis labels, so this
-   * component simply adds it to the gap and never learns why it changed. 0 is a
-   * real value meaning the scale is hidden.
-   */
-  rightScaleWidthPx?: number;
 }
 
-export function ReplayTimeReadout({ nowUtcMs, rightScaleWidthPx = 0 }: ReplayTimeReadoutProps) {
+export function ReplayTimeReadout({ nowUtcMs }: ReplayTimeReadoutProps) {
   const text = formatReplayStatusTime(nowUtcMs);
   return <time data-replay-time-readout="" dateTime={new Date(nowUtcMs).toISOString()}
-    aria-label={`Replay time: ${text}`}
-    style={{ ...READOUT, right: READOUT_GAP_PX + rightScaleWidthPx }}>{text}</time>;
+    aria-label={`Replay time: ${text}`} style={READOUT}>{text}</time>;
 }

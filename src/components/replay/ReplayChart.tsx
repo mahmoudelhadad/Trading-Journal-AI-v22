@@ -6,6 +6,9 @@ import {
 } from 'lightweight-charts';
 import { formatReplayChartTime } from '@calculations/displayTime.js';
 import type { MarkerClass, OverlayLine, ReplayOverlay } from '@calculations/replayOverlay.js';
+import {
+  resolveReplayCandleAppearance, type ReplayCandleAppearance,
+} from '@calculations/replayAppearance.js';
 import type { HistoricalBar } from '@apptypes/marketData.js';
 
 /**
@@ -20,6 +23,16 @@ import type { HistoricalBar } from '@apptypes/marketData.js';
  *
  * `overlay` is therefore reconciled declaratively: an empty overlay is not a
  * special teardown path, it is simply the state in which no primitive is wanted.
+ *
+ * ── UX-4 — WHAT BECAME CONFIGURABLE, AND WHAT DID NOT ──────────
+ * Exactly six CANDLESTICK SERIES OPTIONS arrive as `appearance`. `PALETTE` below
+ * is untouched and stays hardcoded, because `PALETTE.long` and `PALETTE.short`
+ * each serve three semantic roles at once — the candles, the execution markers,
+ * and (for `short`) the STOP line. Routing a user colour through `PALETTE` would
+ * mean recolouring a bullish candle silently recolours every entry marker. So the
+ * user's colours reach `addSeries` / `applyOptions` and NOTHING ELSE: markers,
+ * AVG, STOP, grid, background, chart text and the scissors cursor all keep
+ * reading the released constants.
  */
 const PALETTE = {
   background: '#0D1421', grid: '#1A2535',
@@ -167,9 +180,33 @@ export interface ReplayChartProps {
    * status overlay can sit inside the plot instead of over the axis labels.
    */
   onRightScaleWidthChange?: (widthPx: number) => void;
+  /**
+   * Replay UX Refresh UX-4 — the six user-configurable candle colours, already
+   * resolved and validated by `@calculations/replayAppearance.js`.
+   *
+   * PRESENTATION IN, nothing else. This component never reads settings, never
+   * touches storage and never validates a colour: the page owns application
+   * state and hands down one already-decided object, exactly as it does for
+   * `bars` and `overlay`.
+   *
+   * Optional, defaulting to the RELEASED appearance. That default is not a
+   * fallback for a missing decision — it is the same object the resolver
+   * produces from an empty record, so a caller that supplies nothing gets
+   * precisely the released chart.
+   */
+  appearance?: ReplayCandleAppearance;
 }
 
 const NORMAL_CHART_HEIGHT = 520;
+
+/**
+ * The released candle appearance, resolved ONCE at module scope.
+ *
+ * Module scope matters: a default written inline in the destructuring below
+ * would mint a new object every render, and the `appearance` effect keys on
+ * identity — it would then call `applyOptions` on every unrelated re-render.
+ */
+const RELEASED_APPEARANCE = resolveReplayCandleAppearance({});
 
 /**
  * One deterministic reconcile step for one price line. Four cases, no other
@@ -192,7 +229,7 @@ function reconcilePriceLine(
 
 export function ReplayChart({
   bars, overlay, onContextRequest, selectBarActive = false, onSelectBar, fillHeight = false,
-  onRightScaleWidthChange,
+  onRightScaleWidthChange, appearance = RELEASED_APPEARANCE,
 }: ReplayChartProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const seriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
@@ -230,6 +267,29 @@ export function ReplayChart({
     fillHeightRef.current = fillHeight;
     applySizeRef.current?.();     // resize in place; the chart is never recreated
   }, [fillHeight]);
+  /*
+   * UX-4 — LIVE CANDLE APPEARANCE, and why it is shaped like the line above.
+   *
+   * `applyOptions` on the EXISTING series is the library's own public way to
+   * change these six values, and it repaints the bars already on screen. So this
+   * is the same "hold it in a ref, then apply it in place" pattern the fill-height
+   * effect uses, for the same reason: the mount effect owns the chart for its
+   * whole lifetime and must never re-run. `appearance` is therefore deliberately
+   * ABSENT from that effect's dependencies — adding it would destroy and rebuild
+   * the chart, the series, the marker plugin, both price lines and every
+   * subscription on a colour change.
+   *
+   * The `?.` is not a defensive guard against an unexpected state; it is the
+   * MOUNT case, stated once. On first render the series does not exist yet and
+   * `addSeries` below carries these same options, so there is nothing to apply
+   * and nothing is applied — which is also why a colour never reaches the chart
+   * twice.
+   */
+  const appearanceRef = useRef(appearance);
+  useEffect(() => {
+    appearanceRef.current = appearance;
+    seriesRef.current?.applyOptions(appearance);
+  }, [appearance]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -241,10 +301,11 @@ export function ReplayChart({
       localization: { timeFormatter: (time: Time) => typeof time === 'number' ? formatReplayChartTime(time) : '' },
       timeScale: { timeVisible: true, secondsVisible: false, tickMarkFormatter: (time: Time) => typeof time === 'number' ? formatReplayChartTime(time) : '' },
     });
-    const series = chart.addSeries(CandlestickSeries, {
-      upColor: PALETTE.long, downColor: PALETTE.short, borderVisible: false,
-      wickUpColor: PALETTE.long, wickDownColor: PALETTE.short,
-    });
+    // UX-4 — the SAME resolved object the update effect applies, so first paint
+    // and every later change come from one source and cannot drift. Read from the
+    // ref because this effect must stay `[]`-dependent; the ref already holds the
+    // current value at mount.
+    const series = chart.addSeries(CandlestickSeries, { ...appearanceRef.current });
     seriesRef.current = series;
     // Created ONCE for the chart's lifetime; overlay updates go through setMarkers.
     markersRef.current = createSeriesMarkers(series, [], { zOrder: 'aboveSeries' });

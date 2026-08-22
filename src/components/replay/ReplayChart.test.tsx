@@ -26,6 +26,7 @@ import { ReplayChart, type ReplayChartContextRequest, type ReplayChartProps } fr
 import { EMPTY_OVERLAY, type MarkerClass, type OverlayMarker, type ReplayOverlay } from '@calculations/replayOverlay.js';
 import type { HistoricalBar } from '@apptypes/marketData.js';
 import type { ReplayCandleAppearance } from '@calculations/replayAppearance.js';
+import type { ReplayScaleDisplay } from '@calculations/replayScaleDisplay.js';
 
 const chartMocks = vi.hoisted(() => {
   const setData = vi.fn();
@@ -67,13 +68,25 @@ const chartMocks = vi.hoisted(() => {
    */
   const subscribeSizeChange = vi.fn();
   const unsubscribeSizeChange = vi.fn();
+  // UX-5B targeted completion — the public visible-logical-range channel the
+  // high/low reference lines are driven by. Stable object, one subscribe and one
+  // unsubscribe, exactly like the size-change pair beside it.
+  const subscribeVisibleLogicalRangeChange = vi.fn();
+  const unsubscribeVisibleLogicalRangeChange = vi.fn();
+  const getVisibleLogicalRange = vi.fn((): { from: number; to: number } | null => ({ from: 0, to: 100 }));
   const timeScaleApi = {
     width: timeScaleWidth, height: timeScaleHeight, coordinateToTime,
     subscribeSizeChange, unsubscribeSizeChange,
+    subscribeVisibleLogicalRangeChange, unsubscribeVisibleLogicalRangeChange, getVisibleLogicalRange,
   };
   const timeScale = vi.fn(() => timeScaleApi);
   const priceScaleWidth = vi.fn(() => 60);
-  const rightPriceScale = { width: priceScaleWidth };
+  // UX-5B — the two further PUBLIC price-scale methods production now uses: one
+  // to apply the display options, one to run the Auto command. Still nothing
+  // private, and still the same single stable object per chart.
+  const priceScaleApplyOptions = vi.fn();
+  const setAutoScale = vi.fn();
+  const rightPriceScale = { width: priceScaleWidth, applyOptions: priceScaleApplyOptions, setAutoScale };
   const priceScale = vi.fn((_id: string) => rightPriceScale);
   // One stable element per mounted chart, so the component's captured reference
   // and the test's dispatch target are the same node.
@@ -86,7 +99,10 @@ const chartMocks = vi.hoisted(() => {
     addSeries, applyOptions, remove, timeScale, priceScale,
     subscribeCrosshairMove, unsubscribeCrosshairMove, subscribeClick, unsubscribeClick, chartElement,
   };
-  const createChart = vi.fn(() => chart);
+  // UX-5B — the stub now declares the two arguments production passes, so a test
+  // can assert the OPTIONS the chart was created with (the price-scale half is
+  // applied there at mount) rather than only that it was created.
+  const createChart = vi.fn((_container?: unknown, _options?: unknown) => chart);
   const setMarkers = vi.fn();
   const detach = vi.fn();
   const markersPlugin = { setMarkers, detach, markers: vi.fn(() => []) };
@@ -96,7 +112,9 @@ const chartMocks = vi.hoisted(() => {
     addSeries, applyOptions, remove, subscribeCrosshairMove, subscribeClick, unsubscribeClick,
     timeScale, timeScaleWidth, timeScaleHeight, coordinateToTime, chartElement, chart, createChart,
     createSeriesMarkers, markersPlugin, setMarkers, detach,
-    priceScale, priceScaleWidth, subscribeSizeChange, unsubscribeSizeChange,
+    priceScale, priceScaleWidth, priceScaleApplyOptions, setAutoScale,
+    subscribeSizeChange, unsubscribeSizeChange,
+    subscribeVisibleLogicalRangeChange, unsubscribeVisibleLogicalRangeChange, getVisibleLogicalRange,
     reset() { createdLines.length = 0; element = null; priceScaleWidth.mockReturnValue(60); },
   };
 });
@@ -107,6 +125,10 @@ vi.mock('lightweight-charts', () => ({
   CandlestickSeries: 'CandlestickSeries',
   ColorType: { Solid: 'solid' },
   LineStyle: { Solid: 0, Dotted: 1, Dashed: 2 },
+  // The library's own documented numbering, restated here only because the
+  // module is mocked: `replayScaleDisplay` maps onto this enum, so the stub has
+  // to carry it or the resolver cannot build its table.
+  PriceScaleMode: { Normal: 0, Logarithmic: 1, Percentage: 2, IndexedTo100: 3 },
 }));
 
 const bar = (t: number, p: number): HistoricalBar => ({ t, o: p, h: p + 2, l: p - 2, c: p + 1, v: 7 });
@@ -1023,5 +1045,378 @@ describe('ReplayChart — UX-4 candle appearance', () => {
       await changeAppearance();
       expect(chartMocks.removePriceLine).not.toHaveBeenCalled();
     });
+  });
+});
+
+/**
+ * Replay UX Refresh UX-5B — SCALE DISPLAY, and the Auto command.
+ *
+ * WHAT THIS PROVES: that the two resolved halves reach the two APIs that own
+ * them, that neither can erase the candle appearance, that a change is applied
+ * IN PLACE — no chart, series, marker plugin, subscription or price line is
+ * rebuilt — and that Auto is a command which changes no option.
+ */
+describe('ReplayChart — UX-5B scale display', () => {
+  const displayOf = (over: Partial<ReplayScaleDisplay['priceScale']> = {},
+    series: Partial<ReplayScaleDisplay['series']> = {}): ReplayScaleDisplay => ({
+    priceScale: { mode: 1, invertScale: true, alignLabels: false, ...over },
+    series: { lastValueVisible: false, priceLineVisible: false, ...series },
+    reference: { symbolNameVisible: false, highLowLinesVisible: false, highLowLabelsVisible: false },
+  });
+
+  it('creates the chart with the supplied price-scale options', async () => {
+    await render({ scaleDisplay: displayOf() });
+    const options = chartMocks.createChart.mock.calls[0][1] as Record<string, unknown>;
+    expect(options.rightPriceScale).toEqual({ mode: 1, invertScale: true, alignLabels: false });
+  });
+
+  it('creates the series carrying the supplied display options', async () => {
+    await render({ scaleDisplay: displayOf() });
+    const options = chartMocks.chart.addSeries.mock.calls[0][1] as Record<string, unknown>;
+    expect(options.lastValueVisible).toBe(false);
+    expect(options.priceLineVisible).toBe(false);
+  });
+
+  /* The released display when a caller supplies nothing — parity, not a fallback. */
+  it('creates the chart with the released display by default', async () => {
+    await render();
+    const options = chartMocks.createChart.mock.calls[0][1] as Record<string, unknown>;
+    expect(options.rightPriceScale).toEqual({ mode: 0, invertScale: false, alignLabels: true });
+  });
+
+  it('applies a changed mode to the existing price scale', async () => {
+    const view = await render();
+    await view.rerender({ scaleDisplay: displayOf({ mode: 2 }) });
+    expect(chartMocks.priceScaleApplyOptions)
+      .toHaveBeenCalledWith({ mode: 2, invertScale: true, alignLabels: false });
+  });
+
+  it('asks for the right price scale by its public id', async () => {
+    const view = await render();
+    await view.rerender({ scaleDisplay: displayOf() });
+    expect(chartMocks.priceScale).toHaveBeenCalledWith('right');
+  });
+
+  it('applies the display half to the existing series', async () => {
+    const view = await render();
+    await view.rerender({ scaleDisplay: displayOf() });
+    expect(chartMocks.seriesApplyOptions)
+      .toHaveBeenCalledWith({ lastValueVisible: false, priceLineVisible: false });
+  });
+
+  /*
+   * THE DISJOINTNESS GUARANTEE, at the only place it can actually be violated:
+   * two effects calling `applyOptions` on one series. Neither call may carry a
+   * key the other owns, or the later one would silently undo the earlier.
+   */
+  it('never carries a candle colour in the display apply', async () => {
+    const view = await render();
+    await view.rerender({ scaleDisplay: displayOf() });
+    for (const [options] of chartMocks.seriesApplyOptions.mock.calls) {
+      const keys = Object.keys(options as Record<string, unknown>);
+      if (!keys.includes('priceLineVisible')) continue;
+      expect(keys).toEqual(['lastValueVisible', 'priceLineVisible']);
+    }
+  });
+
+  it('never carries a display key in the appearance apply', async () => {
+    const view = await render();
+    await view.rerender({ appearance: {
+      upColor: '#111111', downColor: '#222222', borderUpColor: '#333333',
+      borderDownColor: '#444444', wickUpColor: '#555555', wickDownColor: '#666666',
+      borderVisible: true,
+    } });
+    for (const [options] of chartMocks.seriesApplyOptions.mock.calls) {
+      const keys = Object.keys(options as Record<string, unknown>);
+      if (!keys.includes('upColor')) continue;
+      expect(keys).not.toContain('priceLineVisible');
+      expect(keys).not.toContain('lastValueVisible');
+    }
+  });
+
+  /* IN PLACE. A scale preference must never cost the chart its lifetime. */
+  it('rebuilds nothing when the display changes', async () => {
+    const view = await render();
+    await view.rerender({ scaleDisplay: displayOf({ mode: 3 }) });
+    expect(chartMocks.createChart).toHaveBeenCalledTimes(1);
+    expect(chartMocks.chart.addSeries).toHaveBeenCalledTimes(1);
+    expect(chartMocks.createSeriesMarkers).toHaveBeenCalledTimes(1);
+    expect(chartMocks.remove).not.toHaveBeenCalled();
+    expect(chartMocks.detach).not.toHaveBeenCalled();
+    expect(chartMocks.removePriceLine).not.toHaveBeenCalled();
+  });
+
+  it('does not re-subscribe to the chart on a display change', async () => {
+    const view = await render();
+    const before = chartMocks.subscribeClick.mock.calls.length;
+    await view.rerender({ scaleDisplay: displayOf({ mode: 3 }) });
+    expect(chartMocks.subscribeClick.mock.calls.length).toBe(before);
+  });
+});
+
+describe('ReplayChart — UX-5B Auto command', () => {
+  it('publishes an action into the supplied ref', async () => {
+    const autoScaleRef = { current: null } as { current: (() => void) | null };
+    await render({ autoScaleRef });
+    expect(typeof autoScaleRef.current).toBe('function');
+  });
+
+  it('runs setAutoScale on the right price scale when invoked', async () => {
+    const autoScaleRef = { current: null } as { current: (() => void) | null };
+    await render({ autoScaleRef });
+    autoScaleRef.current?.();
+    expect(chartMocks.setAutoScale).toHaveBeenCalledWith(true);
+  });
+
+  /* A command, not a setting: nothing about the chart's options may change. */
+  it('applies no option when invoked', async () => {
+    const autoScaleRef = { current: null } as { current: (() => void) | null };
+    await render({ autoScaleRef });
+    chartMocks.priceScaleApplyOptions.mockClear();
+    chartMocks.seriesApplyOptions.mockClear();
+    autoScaleRef.current?.();
+    expect(chartMocks.priceScaleApplyOptions).not.toHaveBeenCalled();
+    expect(chartMocks.seriesApplyOptions).not.toHaveBeenCalled();
+  });
+
+  it('releases the action on unmount', async () => {
+    const autoScaleRef = { current: null } as { current: (() => void) | null };
+    const view = await render({ autoScaleRef });
+    await view.unmount();
+    expect(autoScaleRef.current).toBeNull();
+  });
+
+  it('builds the chart exactly once even though it publishes an action', async () => {
+    const autoScaleRef = { current: null } as { current: (() => void) | null };
+    await render({ autoScaleRef });
+    expect(chartMocks.createChart).toHaveBeenCalledTimes(1);
+  });
+});
+
+/**
+ * Replay UX Refresh UX-5B targeted completion — the SERIES TITLE.
+ *
+ * The chart neither reads a setting nor formats a symbol: it applies the string
+ * the page resolved, and the library's own rule — a title renders only when it is
+ * non-empty — is what makes "off" mean off.
+ */
+describe('ReplayChart — UX-5B series title', () => {
+  it('creates the series with no title by default', async () => {
+    await render();
+    const options = chartMocks.chart.addSeries.mock.calls[0][1] as Record<string, unknown>;
+    expect(options.title).toBe('');
+  });
+
+  it('creates the series with the supplied title', async () => {
+    await render({ seriesTitle: 'NQ 03-16' });
+    const options = chartMocks.chart.addSeries.mock.calls[0][1] as Record<string, unknown>;
+    expect(options.title).toBe('NQ 03-16');
+  });
+
+  it('applies a changed title to the existing series', async () => {
+    const view = await render();
+    await view.rerender({ seriesTitle: 'ES 06-16' });
+    expect(chartMocks.seriesApplyOptions).toHaveBeenCalledWith({ title: 'ES 06-16' });
+  });
+
+  it('clears it back to empty when the label is turned off', async () => {
+    const view = await render({ seriesTitle: 'NQ 03-16' });
+    await view.rerender({ seriesTitle: '' });
+    expect(chartMocks.seriesApplyOptions).toHaveBeenCalledWith({ title: '' });
+  });
+
+  /* One key, disjoint from the candle colours and from the display options. */
+  it('never carries another option alongside the title', async () => {
+    const view = await render();
+    await view.rerender({ seriesTitle: 'NQ 03-16' });
+    for (const [options] of chartMocks.seriesApplyOptions.mock.calls) {
+      const keys = Object.keys(options as Record<string, unknown>);
+      if (!keys.includes('title')) continue;
+      expect(keys).toEqual(['title']);
+    }
+  });
+
+  it('rebuilds nothing when the title changes', async () => {
+    const view = await render({ seriesTitle: 'NQ 03-16' });
+    await view.rerender({ seriesTitle: 'ES 06-16' });
+    expect(chartMocks.createChart).toHaveBeenCalledTimes(1);
+    expect(chartMocks.chart.addSeries).toHaveBeenCalledTimes(1);
+  });
+});
+
+/**
+ * Replay UX Refresh UX-5B targeted completion — VISIBLE-RANGE HIGH/LOW.
+ *
+ * The frozen definition is proved in `replayVisibleExtremes.test.ts`. What only
+ * this file can prove is the WIRING: that the extremes are computed from exactly
+ * the array the series is drawn from — which the runtime already revealed — that
+ * the two primitives track the two settings independently, that a range with no
+ * eligible bar leaves nothing behind, and that none of it costs the chart its
+ * lifetime or leaks a subscription.
+ */
+describe('ReplayChart — UX-5B visible-range high/low', () => {
+  const T = Date.parse('2016-03-01T00:00:00Z');
+  const MIN = 60_000;
+  const priced = (index: number, high: number, low: number): HistoricalBar =>
+    ({ t: T + index * MIN, o: low, h: high, l: low, c: high, v: 1 });
+  /** Highest high 130 at index 1, lowest low 70 at index 2. */
+  const BARS = [priced(0, 105, 95), priced(1, 130, 100), priced(2, 110, 70)];
+
+  const displayWith = (highLowLinesVisible: boolean, highLowLabelsVisible: boolean): ReplayScaleDisplay => ({
+    priceScale: { mode: 0, invertScale: false, alignLabels: true },
+    series: { lastValueVisible: true, priceLineVisible: true },
+    reference: { symbolNameVisible: false, highLowLinesVisible, highLowLabelsVisible },
+  });
+
+  /** Only the two reference primitives, identified by their own titles. */
+  const referenceLines = () => chartMocks.createPriceLine.mock.calls
+    .map(([options]) => options as Record<string, unknown>)
+    .filter((options) => options.title === 'H' || options.title === 'L');
+
+  const publishRange = async (range: { from: number; to: number } | null) => {
+    const handler = chartMocks.subscribeVisibleLogicalRangeChange.mock.calls[0][0] as
+      (range: { from: number; to: number } | null) => void;
+    await act(async () => { handler(range); });
+  };
+
+  it('draws nothing while both settings are off', async () => {
+    await render({ bars: BARS });
+    await publishRange({ from: 0, to: 2 });
+    expect(referenceLines()).toHaveLength(0);
+  });
+
+  it('creates exactly two reference lines when they are turned on', async () => {
+    await render({ bars: BARS, scaleDisplay: displayWith(true, true) });
+    await publishRange({ from: 0, to: 2 });
+    expect(referenceLines()).toHaveLength(2);
+  });
+
+  it('places them at the visible high and low', async () => {
+    await render({ bars: BARS, scaleDisplay: displayWith(true, true) });
+    await publishRange({ from: 0, to: 2 });
+    const [high, low] = referenceLines();
+    expect(high.price).toBe(130);
+    expect(low.price).toBe(70);
+  });
+
+  /* The range decides, and only the range: a narrower window drops the 130. */
+  it('follows a narrowed range without creating new primitives', async () => {
+    await render({ bars: BARS, scaleDisplay: displayWith(true, true) });
+    await publishRange({ from: 0, to: 2 });
+    const line = chartMocks.createdLines.find((entry) => entry.title === 'H');
+    await publishRange({ from: 2, to: 2 });
+    expect(referenceLines()).toHaveLength(2);
+    expect(line?.applyOptions).toHaveBeenCalledWith(
+      expect.objectContaining({ price: 110 }));
+  });
+
+  it('uses its own reference colour, never a trading semantic one', async () => {
+    await render({ bars: BARS, scaleDisplay: displayWith(true, true) });
+    await publishRange({ from: 0, to: 2 });
+    for (const line of referenceLines()) {
+      expect(line.color).not.toBe('#22C55E');
+      expect(line.color).not.toBe('#EF4444');
+      expect(line.color).not.toBe('#C8D6E8');
+    }
+  });
+
+  it.each([
+    [true, true], [true, false], [false, true],
+  ])('carries lineVisible=%s and axisLabelVisible=%s onto both lines', async (lines, labels) => {
+    await render({ bars: BARS, scaleDisplay: displayWith(lines, labels) });
+    await publishRange({ from: 0, to: 2 });
+    expect(referenceLines()).toHaveLength(2);
+    for (const line of referenceLines()) {
+      expect(line.lineVisible).toBe(lines);
+      expect(line.axisLabelVisible).toBe(labels);
+    }
+  });
+
+  it('draws nothing at all when both are off, even with bars in range', async () => {
+    await render({ bars: BARS, scaleDisplay: displayWith(false, false) });
+    await publishRange({ from: 0, to: 2 });
+    expect(referenceLines()).toHaveLength(0);
+  });
+
+  /* A viewport entirely in future space has no visible high — remove, never stale. */
+  it('removes the pair when the range leaves the data', async () => {
+    await render({ bars: BARS, scaleDisplay: displayWith(true, true) });
+    await publishRange({ from: 0, to: 2 });
+    chartMocks.removePriceLine.mockClear();
+    await publishRange({ from: 40, to: 90 });
+    expect(chartMocks.removePriceLine).toHaveBeenCalledTimes(2);
+  });
+
+  /*
+   * The mount seeds the range from the chart's own `getVisibleLogicalRange`, so a
+   * pair already exists before any pan — that is the point of the seed. What must
+   * hold is that panning into empty space leaves NOTHING drawn: nothing new is
+   * created, and what existed is removed rather than left at a stale price.
+   */
+  it('creates nothing new when the range is empty space', async () => {
+    await render({ bars: BARS, scaleDisplay: displayWith(true, true) });
+    const before = referenceLines().length;
+    await publishRange({ from: 40, to: 90 });
+    expect(referenceLines()).toHaveLength(before);
+  });
+
+  it('seeds the pair from the range the chart already reports', async () => {
+    await render({ bars: BARS, scaleDisplay: displayWith(true, true) });
+    // The mock reports 0..100, which covers every bar.
+    const [high, low] = referenceLines();
+    expect(high.price).toBe(130);
+    expect(low.price).toBe(70);
+  });
+
+  it('recomputes in place when newly revealed bars arrive', async () => {
+    const view = await render({ bars: BARS, scaleDisplay: displayWith(true, true) });
+    await publishRange({ from: 0, to: 10 });
+    const line = chartMocks.createdLines.find((entry) => entry.title === 'H');
+    await view.rerender({ bars: [...BARS, priced(3, 400, 300)], scaleDisplay: displayWith(true, true) });
+    expect(referenceLines()).toHaveLength(2);
+    expect(line?.applyOptions).toHaveBeenCalledWith(expect.objectContaining({ price: 400 }));
+  });
+
+  it('subscribes to the visible range exactly once', async () => {
+    await render({ bars: BARS });
+    expect(chartMocks.subscribeVisibleLogicalRangeChange).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not re-subscribe when settings or bars change', async () => {
+    const view = await render({ bars: BARS });
+    await view.rerender({ bars: [...BARS], scaleDisplay: displayWith(true, true) });
+    expect(chartMocks.subscribeVisibleLogicalRangeChange).toHaveBeenCalledTimes(1);
+  });
+
+  it('unsubscribes exactly once on unmount', async () => {
+    const view = await render({ bars: BARS });
+    await view.unmount();
+    expect(chartMocks.unsubscribeVisibleLogicalRangeChange).toHaveBeenCalledTimes(1);
+  });
+
+  it('releases both reference lines on unmount', async () => {
+    const view = await render({ bars: BARS, scaleDisplay: displayWith(true, true) });
+    await publishRange({ from: 0, to: 2 });
+    chartMocks.removePriceLine.mockClear();
+    await view.unmount();
+    expect(chartMocks.removePriceLine).toHaveBeenCalledTimes(2);
+  });
+
+  it('rebuilds nothing when the high/low settings change', async () => {
+    const view = await render({ bars: BARS });
+    await view.rerender({ bars: BARS, scaleDisplay: displayWith(true, true) });
+    expect(chartMocks.createChart).toHaveBeenCalledTimes(1);
+    expect(chartMocks.chart.addSeries).toHaveBeenCalledTimes(1);
+    expect(chartMocks.createSeriesMarkers).toHaveBeenCalledTimes(1);
+  });
+
+  /* AVG and STOP belong to the overlay; the reference pair must not create them. */
+  it('creates no overlay price line of its own', async () => {
+    await render({ bars: BARS, scaleDisplay: displayWith(true, true) });
+    await publishRange({ from: 0, to: 2 });
+    const titles = chartMocks.createPriceLine.mock.calls
+      .map(([options]) => (options as Record<string, unknown>).title);
+    expect(titles.filter((title) => title === 'AVG')).toHaveLength(0);
+    expect(titles.filter((title) => title === 'STOP')).toHaveLength(0);
   });
 });

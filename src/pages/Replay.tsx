@@ -11,6 +11,9 @@ import { ReplaySecondaryControls } from '@components/replay/ReplaySecondaryContr
 import { deriveReplayOverlay, resolveOverlayEligibility } from '@calculations/replayOverlay.js';
 import { resolveReplayCandleAppearance } from '@calculations/replayAppearance.js';
 import {
+  formatReplaySeriesTitle, resolveReplayScaleDisplay,
+} from '@calculations/replayScaleDisplay.js';
+import {
   isStepBackEnabled, lastRevealedClose, roundPriceToTick, selectBarTargetCursor,
 } from '@calculations/replayWorkspace.js';
 import { useReplayWorkspace, type ResolvedNavTransition } from '@hooks/useReplayWorkspace.js';
@@ -45,8 +48,9 @@ export interface ReplayPageProps {
   /**
    * Replay UX Refresh UX-4 — the application settings, and their updater.
    *
-   * The page reads exactly the six candle colours out of this and passes the
-   * whole updater down to the Quick Settings surface. It does NOT call
+   * The page resolves the candle appearance and (UX-5B) the scale display out of
+   * this, and passes the whole updater down to both settings surfaces. It does
+   * NOT call
    * `useSettings()`: `App.jsx` already owns that hook, and a second instance
    * would be a second copy of one singleton's state.
    */
@@ -351,6 +355,40 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
    */
   const appearance = useMemo(() => resolveReplayCandleAppearance(settings), [settings]);
   /*
+   * UX-5B — the SCALE DISPLAY composition boundary, built exactly like the
+   * appearance one above: the page supplies the persisted settings and the
+   * resolver derives validation, per-field fallback and the mapping onto the
+   * library's own option names, so no scale rule is restated in React.
+   *
+   * Memoised on `settings` for the same reason — the singleton's `data` identity
+   * changes only when a setting is actually written, which is what keeps the
+   * chart's live `applyOptions` effect from firing on unrelated re-renders.
+   */
+  const scaleDisplay = useMemo(() => resolveReplayScaleDisplay(settings), [settings]);
+  /*
+   * UX-5B targeted completion — the SERIES TITLE the chart renders.
+   *
+   * The page is the only place that holds both halves: the resolved preference
+   * and the series actually loaded. It turns them into the one string the chart
+   * needs, and the empty string is how "off" is expressed — the library renders
+   * a symbol label only for a non-empty title, so no second visibility flag
+   * reaches the chart and no stale title can survive a series change.
+   */
+  const seriesTitle = useMemo(
+    () => scaleDisplay.reference.symbolNameVisible ? formatReplaySeriesTitle(snapshot.series) : '',
+    [scaleDisplay.reference.symbolNameVisible, snapshot.series]);
+  /*
+   * UX-5B — the Auto COMMAND channel.
+   *
+   * The chart owns the only reference to the price scale, so it publishes one
+   * closure here and the Quick Menu invokes it. A ref rather than state because
+   * nothing renders differently when it is filled, and the page hands the menu a
+   * stable callback rather than the ref itself — a menu row asks for Auto; it
+   * does not get a handle on the chart.
+   */
+  const autoScaleRef = useRef<(() => void) | null>(null);
+  const runAutoScale = useCallback(() => { autoScaleRef.current?.(); }, []);
+  /*
    * The settings surface state lives HERE, not in the settings components,
    * because the Focus Escape handler below has to be able to defer to it. One
    * value, one owner. It is transient UI state like the scale width above: not a
@@ -435,7 +473,8 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
           style={focusMode ? FOCUS_CHART_REGION : NORMAL_CHART_REGION}>
           <ReplayChart bars={snapshot.bars} overlay={overlay} onContextRequest={workspace.openContextRequest}
             selectBarActive={workspace.selectBarActive} onSelectBar={selectRenderedBar} fillHeight={focusMode}
-            onRightScaleWidthChange={setRightScaleWidthPx} appearance={appearance} />
+            onRightScaleWidthChange={setRightScaleWidthPx} appearance={appearance}
+            scaleDisplay={scaleDisplay} autoScaleRef={autoScaleRef} seriesTitle={seriesTitle} />
           <ReplayQuickTrade sessions={sessions}
             orderQuantityText={workspace.orderQuantityText}
             onOrderQuantityTextChange={workspace.setOrderQuantityText}
@@ -471,7 +510,7 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
             onOpenChange={(next) => setChartSettingsSurface(next ? 'quick' : 'none')}
             settings={settings} onUpdateSettings={onUpdateSettings}
             rightScaleWidthPx={rightScaleWidthPx}
-            gearRef={chartSettingsGearRef}
+            gearRef={chartSettingsGearRef} onAutoScale={runAutoScale}
             onOpenFullSettings={() => setChartSettingsSurface('full')} />
         </div>
         {/* UX-4R — the chart's own status line, OUT of the plot at last.

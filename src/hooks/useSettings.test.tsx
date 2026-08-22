@@ -23,6 +23,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createSyncMetadata } from '@sync/record.js';
 import { REPLAY_CANDLE_DEFAULTS } from '@calculations/replayAppearance.js';
+import { REPLAY_SCALE_DEFAULTS } from '@calculations/replayScaleDisplay.js';
 
 const storageMocks = vi.hoisted(() => ({
   loadSettings: vi.fn(async (): Promise<unknown> => null),
@@ -234,5 +235,200 @@ describe('useSettings — global reset compatibility', () => {
     await hook.run((state) => state.updateSettings({ currency: '€' } as Partial<Settings>));
     await hook.run((state) => state.resetSettings());
     expect(hook.settings().currency).toBe('$');
+  });
+});
+
+/**
+ * Replay UX Refresh UX-5B — the five scale-display fields.
+ *
+ * Exactly the UX-4 contract, extended: additive keys, no migration, no key
+ * rename, no validation in the hook. What these prove is that a record written
+ * before UX-5B existed gains the new preferences purely through the hydrate
+ * merge, and that one write still cannot disturb a sibling.
+ */
+describe('useSettings — UX-5B scale display defaults', () => {
+  it('carries the released scale display in DEFAULT_SETTINGS', () => {
+    expect(DEFAULT_SETTINGS).toMatchObject(REPLAY_SCALE_DEFAULTS);
+  });
+
+  it('keeps the released candle colours alongside them', () => {
+    expect(DEFAULT_SETTINGS).toMatchObject(REPLAY_CANDLE_DEFAULTS);
+  });
+
+  it('hydrates a brand-new user with every scale-display field', async () => {
+    storageMocks.loadSettings.mockResolvedValue(null);
+    const hook = await mountHook();
+    expect(hook.settings()).toMatchObject(REPLAY_SCALE_DEFAULTS);
+  });
+});
+
+describe('useSettings — old saved records (UX-5B backward compatibility)', () => {
+  /* A pre-UX-5B record holds the two released fields and the six colours. */
+  it('gives a pre-UX-5B record every scale-display default', async () => {
+    storageMocks.loadSettings.mockResolvedValue(storedRecord({
+      currency: '€', riskPercent: 2.5, ...REPLAY_CANDLE_DEFAULTS,
+    }));
+    const hook = await mountHook();
+    expect(hook.settings()).toMatchObject(REPLAY_SCALE_DEFAULTS);
+  });
+
+  it('preserves that record\'s own values while defaulting the new ones', async () => {
+    storageMocks.loadSettings.mockResolvedValue(storedRecord({
+      currency: '€', riskPercent: 2.5, replayUpColor: '#00FF00',
+    }));
+    const hook = await mountHook();
+    expect(hook.settings().currency).toBe('€');
+    expect(hook.settings().replayUpColor).toBe('#00FF00');
+    expect(hook.settings().replayPriceScaleMode).toBe('normal');
+  });
+
+  it('lets a saved scale mode override its default', async () => {
+    storageMocks.loadSettings.mockResolvedValue(storedRecord({ replayPriceScaleMode: 'logarithmic' }));
+    const hook = await mountHook();
+    expect(hook.settings().replayPriceScaleMode).toBe('logarithmic');
+  });
+
+  it('defaults the siblings of a single saved scale field', async () => {
+    storageMocks.loadSettings.mockResolvedValue(storedRecord({ replayInvertScale: true }));
+    const hook = await mountHook();
+    expect(hook.settings().replayInvertScale).toBe(true);
+    expect(hook.settings().replayAlignLabels).toBe(true);
+    expect(hook.settings().replayPriceLineVisible).toBe(true);
+    expect(hook.settings().replayPriceScaleMode).toBe('normal');
+  });
+
+  /* Validation is the resolver's job, not the hook's — see the UX-4 note above. */
+  it('hydrates a malformed stored mode verbatim, leaving fallback to the resolver', async () => {
+    storageMocks.loadSettings.mockResolvedValue(storedRecord({ replayPriceScaleMode: 'sideways' }));
+    const hook = await mountHook();
+    expect(hook.settings().replayPriceScaleMode).toBe('sideways');
+  });
+});
+
+describe('useSettings — one-key scale-display updates', () => {
+  it('exposes a new scale mode to consumers immediately', async () => {
+    const hook = await mountHook();
+    await hook.run((state) => state.updateSettings({ replayPriceScaleMode: 'percentage' }));
+    expect(hook.settings().replayPriceScaleMode).toBe('percentage');
+  });
+
+  it('leaves the candle colours untouched', async () => {
+    const hook = await mountHook();
+    await hook.run((state) => state.updateSettings({ replayInvertScale: true }));
+    expect(hook.settings()).toMatchObject(REPLAY_CANDLE_DEFAULTS);
+  });
+
+  it('leaves the other scale fields untouched', async () => {
+    const hook = await mountHook();
+    await hook.run((state) => state.updateSettings({ replayAlignLabels: false }));
+    expect(hook.settings().replayAlignLabels).toBe(false);
+    expect(hook.settings().replayInvertScale).toBe(false);
+    expect(hook.settings().replayLastValueVisible).toBe(true);
+  });
+
+  it('leaves currency and default risk % untouched', async () => {
+    const hook = await mountHook();
+    await hook.run((state) => state.updateSettings({ replayLastValueVisible: false }));
+    expect(hook.settings().currency).toBe(DEFAULT_SETTINGS.currency);
+    expect(hook.settings().riskPercent).toBe(DEFAULT_SETTINGS.riskPercent);
+  });
+
+  it('returns the scale display to its defaults on a global reset', async () => {
+    const hook = await mountHook();
+    await hook.run((state) => state.updateSettings({ replayPriceScaleMode: 'logarithmic', replayInvertScale: true }));
+    await hook.run((state) => state.resetSettings());
+    expect(hook.settings()).toMatchObject(REPLAY_SCALE_DEFAULTS);
+  });
+});
+
+/**
+ * Replay UX Refresh UX-5B targeted completion — the three OPT-IN fields.
+ *
+ * Unlike the five before them these default to `false`, because they draw
+ * furniture the released chart never had. A record written before they existed
+ * must gain them switched off, never switched on.
+ */
+describe('useSettings — UX-5B targeted completion defaults', () => {
+  const OPT_IN = {
+    replaySymbolNameLabelVisible: false,
+    replayHighLowLinesVisible: false,
+    replayHighLowLabelsVisible: false,
+  };
+
+  it('carries all three in DEFAULT_SETTINGS, switched off', () => {
+    expect(DEFAULT_SETTINGS).toMatchObject(OPT_IN);
+  });
+
+  it('hydrates a brand-new user with them off', async () => {
+    storageMocks.loadSettings.mockResolvedValue(null);
+    const hook = await mountHook();
+    expect(hook.settings()).toMatchObject(OPT_IN);
+  });
+
+  it('gives a pre-completion record all three defaults', async () => {
+    storageMocks.loadSettings.mockResolvedValue(storedRecord({
+      currency: '€', riskPercent: 2, replayPriceScaleMode: 'logarithmic',
+    }));
+    const hook = await mountHook();
+    expect(hook.settings()).toMatchObject(OPT_IN);
+    expect(hook.settings().replayPriceScaleMode).toBe('logarithmic');
+  });
+
+  it('lets a saved value override its default', async () => {
+    storageMocks.loadSettings.mockResolvedValue(storedRecord({ replayHighLowLinesVisible: true }));
+    const hook = await mountHook();
+    expect(hook.settings().replayHighLowLinesVisible).toBe(true);
+    expect(hook.settings().replayHighLowLabelsVisible).toBe(false);
+    expect(hook.settings().replaySymbolNameLabelVisible).toBe(false);
+  });
+
+  it('hydrates a malformed value verbatim, leaving fallback to the resolver', async () => {
+    storageMocks.loadSettings.mockResolvedValue(storedRecord({ replayHighLowLinesVisible: 'yes' }));
+    const hook = await mountHook();
+    expect(hook.settings().replayHighLowLinesVisible).toBe('yes');
+  });
+});
+
+describe('useSettings — UX-5B targeted completion updates', () => {
+  it('exposes each new value to consumers immediately', async () => {
+    const hook = await mountHook();
+    await hook.run((state) => state.updateSettings({ replaySymbolNameLabelVisible: true }));
+    expect(hook.settings().replaySymbolNameLabelVisible).toBe(true);
+  });
+
+  it('keeps the lines and labels toggles independent', async () => {
+    const hook = await mountHook();
+    await hook.run((state) => state.updateSettings({ replayHighLowLinesVisible: true }));
+    expect(hook.settings().replayHighLowLinesVisible).toBe(true);
+    expect(hook.settings().replayHighLowLabelsVisible).toBe(false);
+  });
+
+  it('leaves the five released scale fields untouched', async () => {
+    const hook = await mountHook();
+    await hook.run((state) => state.updateSettings({ replayHighLowLabelsVisible: true }));
+    expect(hook.settings().replayPriceScaleMode).toBe('normal');
+    expect(hook.settings().replayLastValueVisible).toBe(true);
+    expect(hook.settings().replayPriceLineVisible).toBe(true);
+  });
+
+  it('leaves the candle colours untouched', async () => {
+    const hook = await mountHook();
+    await hook.run((state) => state.updateSettings({ replaySymbolNameLabelVisible: true }));
+    expect(hook.settings()).toMatchObject(REPLAY_CANDLE_DEFAULTS);
+  });
+
+  it('returns all three to false on a global reset', async () => {
+    const hook = await mountHook();
+    await hook.run((state) => state.updateSettings({
+      replaySymbolNameLabelVisible: true,
+      replayHighLowLinesVisible: true,
+      replayHighLowLabelsVisible: true,
+    }));
+    await hook.run((state) => state.resetSettings());
+    expect(hook.settings()).toMatchObject({
+      replaySymbolNameLabelVisible: false,
+      replayHighLowLinesVisible: false,
+      replayHighLowLabelsVisible: false,
+    });
   });
 });

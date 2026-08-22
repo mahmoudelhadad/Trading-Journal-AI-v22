@@ -9,6 +9,12 @@ import type { MarkerClass, OverlayLine, ReplayOverlay } from '@calculations/repl
 import {
   resolveReplayCandleAppearance, type ReplayCandleAppearance,
 } from '@calculations/replayAppearance.js';
+import {
+  resolveReplayScaleDisplay, type ReplayScaleDisplay,
+} from '@calculations/replayScaleDisplay.js';
+import {
+  resolveReplayVisibleExtremes, type ReplayLogicalRange,
+} from '@calculations/replayVisibleExtremes.js';
 import type { HistoricalBar } from '@apptypes/marketData.js';
 
 /**
@@ -33,6 +39,14 @@ import type { HistoricalBar } from '@apptypes/marketData.js';
  * user's colours reach `addSeries` / `applyOptions` and NOTHING ELSE: markers,
  * AVG, STOP, grid, background, chart text and the scissors cursor all keep
  * reading the released constants.
+ *
+ * ── UX-5B — WHAT ELSE BECAME CONFIGURABLE ──────────────────────
+ * Five PRICE-SCALE DISPLAY options arrive as `scaleDisplay`, and one command
+ * channel (`autoScaleRef`) lets the Quick Menu ask the scale to re-fit. Both are
+ * rendering only: no bar, fill, execution price or calculation is touched, and
+ * the library keeps returning ABSOLUTE canonical prices from `coordinateToPrice`
+ * in every mode, so the context menu, Copy Price, the clicked-price initial stop
+ * and Go To This Bar are unaffected by the axis the user chose to read.
  */
 const PALETTE = {
   background: '#0D1421', grid: '#1A2535',
@@ -40,6 +54,17 @@ const PALETTE = {
   long: '#22C55E', short: '#EF4444',
   /** Released chart foreground, reused as the neutral exit / basis tone. */
   neutral: '#C8D6E8',
+  /**
+   * UX-5B — the REFERENCE tone, and the reason it is its own entry.
+   *
+   * The visible-range high and low describe the chart, not the trade. Borrowing
+   * `long` / `short` would paint a market observation in the colours this app
+   * reserves for direction and risk, and borrowing `neutral` would make a
+   * reference level indistinguishable from AVG. It is the muted axis tone —
+   * present, clearly subordinate to every semantic overlay, and deliberately not
+   * user-configurable in this phase.
+   */
+  reference: '#6B82A0',
 } as const;
 
 interface MarkerPresentation {
@@ -78,6 +103,24 @@ const BASIS_STYLE: PriceLineStyle = {
 const STOP_STYLE: PriceLineStyle = {
   title: 'STOP', color: PALETTE.short, lineWidth: 1,
   lineStyle: LineStyle.Dashed, lineVisible: true, axisLabelVisible: true,
+};
+
+/**
+ * UX-5B — the two visible-range reference levels.
+ *
+ * `lineVisible` and `axisLabelVisible` are placeholders here: unlike AVG and
+ * STOP, whose visibility is fixed, these two are the user's settings and are
+ * overwritten on every reconcile. They stay in the style object so one shape
+ * describes a price line everywhere in this file.
+ */
+const HIGH_STYLE: PriceLineStyle = {
+  title: 'H', color: PALETTE.reference, lineWidth: 1,
+  lineStyle: LineStyle.Dotted, lineVisible: true, axisLabelVisible: true,
+};
+
+const LOW_STYLE: PriceLineStyle = {
+  title: 'L', color: PALETTE.reference, lineWidth: 1,
+  lineStyle: LineStyle.Dotted, lineVisible: true, axisLabelVisible: true,
 };
 
 /*
@@ -195,6 +238,45 @@ export interface ReplayChartProps {
    * precisely the released chart.
    */
   appearance?: ReplayCandleAppearance;
+  /**
+   * Replay UX Refresh UX-5B — the price-scale DISPLAY options, already resolved
+   * and validated by `@calculations/replayScaleDisplay.js`.
+   *
+   * PRESENTATION IN, exactly like `appearance`, and split by the API that
+   * applies each half. The series half's keys are disjoint from the candle
+   * colours', so the two live effects below can never overwrite one another.
+   *
+   * Optional, defaulting to the RELEASED display. As with `appearance`, that
+   * default is not a fallback for a missing decision — it is the same object the
+   * resolver produces from an empty record, so a caller that supplies nothing
+   * gets precisely the released chart.
+   */
+  scaleDisplay?: ReplayScaleDisplay;
+  /**
+   * UX-5B — the AUTO action channel, and the whole of the chart API this
+   * component lends out.
+   *
+   * `setAutoScale` is a COMMAND, not a setting: the library turns auto-scaling
+   * off by itself when the user drags the axis and publishes no event saying so,
+   * so a stored boolean would go stale and an "Auto" click would become a no-op
+   * patch. The Quick Menu therefore needs to invoke it, and this ref is the
+   * smallest thing that lets it: one closure over one price-scale method. The
+   * chart, the series and the scale API itself never cross the boundary.
+   */
+  autoScaleRef?: MutableRefObject<(() => void) | null>;
+  /**
+   * UX-5B targeted completion — the SERIES TITLE, already resolved.
+   *
+   * A string, not a boolean, because only the page knows which contract is
+   * loaded: it turns `replaySymbolNameLabelVisible` into either the formatted
+   * symbol or the empty string, and the library's own rule — a title renders iff
+   * it is non-empty — is what makes "off" mean off. This component neither reads
+   * a setting nor formats a symbol.
+   *
+   * It is applied on its own, never merged into the candle or display option
+   * objects, so `title` stays disjoint from both.
+   */
+  seriesTitle?: string;
 }
 
 const NORMAL_CHART_HEIGHT = 520;
@@ -207,6 +289,12 @@ const NORMAL_CHART_HEIGHT = 520;
  * identity — it would then call `applyOptions` on every unrelated re-render.
  */
 const RELEASED_APPEARANCE = resolveReplayCandleAppearance({});
+
+/** The released scale display, resolved ONCE at module scope — see above. */
+const RELEASED_SCALE_DISPLAY = resolveReplayScaleDisplay({});
+
+/** The price scale UX-5B controls. UX-5C3 owns making this side configurable. */
+const PRICE_SCALE_ID = 'right';
 
 /**
  * One deterministic reconcile step for one price line. Four cases, no other
@@ -227,15 +315,62 @@ function reconcilePriceLine(
   return existing;
 }
 
+/**
+ * One deterministic reconcile step for one REFERENCE line.
+ *
+ * A sibling of `reconcilePriceLine` rather than a widening of it: that helper
+ * serves the derived trading overlay and only ever changes a price, while this
+ * one also carries two visibility booleans the user can change at any moment. An
+ * absent price and a hidden-by-settings line are the same case here — nothing is
+ * drawn — so a single `undefined` covers both and the primitive count can never
+ * drift above one line per level.
+ */
+function reconcileReferenceLine(
+  series: ISeriesApi<'Candlestick'>,
+  existing: IPriceLine | null,
+  price: number | undefined,
+  style: PriceLineStyle,
+  lineVisible: boolean,
+  axisLabelVisible: boolean,
+): IPriceLine | null {
+  if (price === undefined || (!lineVisible && !axisLabelVisible)) {
+    if (existing !== null) series.removePriceLine(existing);
+    return null;
+  }
+  if (existing === null) {
+    return series.createPriceLine({ ...style, price, lineVisible, axisLabelVisible });
+  }
+  existing.applyOptions({ price, lineVisible, axisLabelVisible });   // never recreated
+  return existing;
+}
+
 export function ReplayChart({
   bars, overlay, onContextRequest, selectBarActive = false, onSelectBar, fillHeight = false,
   onRightScaleWidthChange, appearance = RELEASED_APPEARANCE,
+  scaleDisplay = RELEASED_SCALE_DISPLAY, autoScaleRef, seriesTitle = '',
 }: ReplayChartProps) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const chartRef = useRef<IChartApi | null>(null);
   const seriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
   const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const basisLineRef = useRef<IPriceLine | null>(null);
   const stopLineRef = useRef<IPriceLine | null>(null);
+  /*
+   * UX-5B — the visible-range high/low primitives and their three inputs.
+   *
+   * All refs, because the reconcile runs from a PAN/ZOOM handler: the library
+   * publishes a new logical range on every frame of a drag, and turning that into
+   * React state would re-render the page at pointer speed for a value only this
+   * component consumes. The bars and the settings are held the same way so the
+   * handler always reads the current three without re-subscribing.
+   */
+  const highLineRef = useRef<IPriceLine | null>(null);
+  const lowLineRef = useRef<IPriceLine | null>(null);
+  const visibleRangeRef = useRef<ReplayLogicalRange | null>(null);
+  const displayedBarsRef = useRef<readonly HistoricalBar[]>(bars);
+  const referenceRef = useRef(scaleDisplay.reference);
+  /** Installed by the mount effect; the only way anything here redraws the pair. */
+  const reconcileExtremesRef = useRef<(() => void) | null>(null);
   // Refs, so a new callback identity or a mode toggle never rebuilds the chart
   // or re-subscribes. These are LATEST-CONSUMER refs; none of them is, or may
   // become, a cached crosshair or mouse-position cache — the native event and
@@ -290,6 +425,65 @@ export function ReplayChart({
     appearanceRef.current = appearance;
     seriesRef.current?.applyOptions(appearance);
   }, [appearance]);
+  /*
+   * UX-5B — LIVE SCALE DISPLAY, built exactly like the appearance effect above
+   * and for the same reasons: hold it in a ref so the mount effect can read it
+   * at creation time, then apply it in place on every later change. It is
+   * deliberately ABSENT from that effect's dependencies — adding it would
+   * destroy and rebuild the chart, the series, the marker plugin, both price
+   * lines and every subscription because a user picked Logarithmic.
+   *
+   * TWO APPLIES, TWO APIS, ONE DECISION. The price-scale half is the library's
+   * own way to change a scale's mode, inversion and label alignment; the series
+   * half carries only `lastValueVisible` and `priceLineVisible`, which are not
+   * candle-colour keys, so this call and the appearance call above are free to
+   * both target the series without either erasing the other's fields.
+   *
+   * The `?.` is the MOUNT case, stated once, exactly as above: on first render
+   * neither primitive exists yet and `createChart` / `addSeries` below carry
+   * these same values, so nothing is applied twice.
+   */
+  const scaleDisplayRef = useRef(scaleDisplay);
+  useEffect(() => {
+    scaleDisplayRef.current = scaleDisplay;
+    chartRef.current?.priceScale(PRICE_SCALE_ID).applyOptions(scaleDisplay.priceScale);
+    seriesRef.current?.applyOptions(scaleDisplay.series);
+  }, [scaleDisplay]);
+  /*
+   * UX-5B — the SERIES TITLE, applied alone.
+   *
+   * Its own effect and its own `applyOptions` call because `title` belongs to
+   * neither the candle appearance nor the resolved display object: it is the one
+   * series option whose value the page derives rather than the resolver. One key,
+   * disjoint from both, so no ordering between the three effects can matter.
+   */
+  const seriesTitleRef = useRef(seriesTitle);
+  useEffect(() => {
+    seriesTitleRef.current = seriesTitle;
+    seriesRef.current?.applyOptions({ title: seriesTitle });
+  }, [seriesTitle]);
+  /*
+   * UX-5B — the high/low VISIBILITY settings. The values themselves come from the
+   * range subscription; this effect only republishes the two booleans and asks
+   * for a redraw, so toggling a setting never touches the chart's lifetime.
+   */
+  useEffect(() => {
+    referenceRef.current = scaleDisplay.reference;
+    reconcileExtremesRef.current?.();
+  }, [scaleDisplay.reference]);
+  /*
+   * UX-5B — the Auto command channel. Installed in its own effect rather than in
+   * the mount effect so it can key on the ref prop's identity without that
+   * identity ever being able to rebuild the chart; the chart is read from
+   * `chartRef` at INVOCATION time, so the order the two effects run in is
+   * irrelevant and a click before the chart exists is a no-op rather than a
+   * crash.
+   */
+  useEffect(() => {
+    if (autoScaleRef === undefined) return;
+    autoScaleRef.current = () => { chartRef.current?.priceScale(PRICE_SCALE_ID).setAutoScale(true); };
+    return () => { autoScaleRef.current = null; };
+  }, [autoScaleRef]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -298,6 +492,10 @@ export function ReplayChart({
       height: NORMAL_CHART_HEIGHT,
       layout: { background: { type: ColorType.Solid, color: PALETTE.background }, textColor: PALETTE.neutral },
       grid: { vertLines: { color: PALETTE.grid }, horzLines: { color: PALETTE.grid } },
+      // UX-5B — the SAME resolved object the update effect applies, so first
+      // paint and every later change come from one source and cannot drift.
+      // Read from the ref because this effect must stay `[]`-dependent.
+      rightPriceScale: { ...scaleDisplayRef.current.priceScale },
       localization: { timeFormatter: (time: Time) => typeof time === 'number' ? formatReplayChartTime(time) : '' },
       timeScale: { timeVisible: true, secondsVisible: false, tickMarkFormatter: (time: Time) => typeof time === 'number' ? formatReplayChartTime(time) : '' },
     });
@@ -305,8 +503,44 @@ export function ReplayChart({
     // and every later change come from one source and cannot drift. Read from the
     // ref because this effect must stay `[]`-dependent; the ref already holds the
     // current value at mount.
-    const series = chart.addSeries(CandlestickSeries, { ...appearanceRef.current });
+    chartRef.current = chart;
+    const series = chart.addSeries(CandlestickSeries,
+      { ...appearanceRef.current, ...scaleDisplayRef.current.series, title: seriesTitleRef.current });
     seriesRef.current = series;
+
+    /*
+     * UX-5B — THE VISIBLE-RANGE HIGH/LOW RECONCILE.
+     *
+     * Installed here because it needs the series, and exposed through a ref so
+     * the three effects above can ask for a redraw without this effect ever
+     * depending on their values — the chart is built once and must stay built.
+     *
+     * The decision is not made here: `resolveReplayVisibleExtremes` is a pure
+     * function of (displayed bars, logical range), and both are exactly what the
+     * chart is currently showing. A range that selects no revealed bar returns
+     * null, which removes both primitives — never a zero, a NaN or a stale level.
+     */
+    const reconcileExtremes = (): void => {
+      const { highLowLinesVisible, highLowLabelsVisible } = referenceRef.current;
+      const extremes = highLowLinesVisible || highLowLabelsVisible
+        ? resolveReplayVisibleExtremes(displayedBarsRef.current, visibleRangeRef.current)
+        : null;
+      highLineRef.current = reconcileReferenceLine(series, highLineRef.current,
+        extremes?.high, HIGH_STYLE, highLowLinesVisible, highLowLabelsVisible);
+      lowLineRef.current = reconcileReferenceLine(series, lowLineRef.current,
+        extremes?.low, LOW_STYLE, highLowLinesVisible, highLowLabelsVisible);
+    };
+    reconcileExtremesRef.current = reconcileExtremes;
+    /*
+     * The library's own published range, never a derived one. Subscribed ONCE
+     * for the chart's lifetime and gated by refs, so a settings change or a new
+     * bar array can never add a second listener.
+     */
+    const onVisibleLogicalRangeChange = (range: ReplayLogicalRange | null) => {
+      visibleRangeRef.current = range;
+      reconcileExtremes();
+    };
+    chart.timeScale().subscribeVisibleLogicalRangeChange(onVisibleLogicalRangeChange);
     // Created ONCE for the chart's lifetime; overlay updates go through setMarkers.
     markersRef.current = createSeriesMarkers(series, [], { zOrder: 'aboveSeries' });
     // Width is reconciled exactly as released. Height joins it ONLY in fill mode,
@@ -355,6 +589,10 @@ export function ReplayChart({
      */
     const onTimeScaleSizeChange = () => { publishRightScaleWidth(); };
     chart.timeScale().subscribeSizeChange(onTimeScaleSizeChange);
+    // The first range exists before any pan: seeding it here means the very
+    // first reconcile has the real window rather than waiting for the user to
+    // touch the chart.
+    visibleRangeRef.current = chart.timeScale().getVisibleLogicalRange();
 
     const chartElement = chart.chartElement();
     /*
@@ -446,6 +684,7 @@ export function ReplayChart({
     chart.subscribeClick(onChartClick);
 
     return () => {
+      chart.timeScale().unsubscribeVisibleLogicalRangeChange(onVisibleLogicalRangeChange);
       chart.timeScale().unsubscribeSizeChange(onTimeScaleSizeChange);
       chart.unsubscribeClick(onChartClick);
       chartElement.removeEventListener('contextmenu', onContextMenu);
@@ -458,18 +697,28 @@ export function ReplayChart({
       // so a later reconcile can never remove an already-removed line.
       if (basisLineRef.current !== null) { series.removePriceLine(basisLineRef.current); basisLineRef.current = null; }
       if (stopLineRef.current !== null) { series.removePriceLine(stopLineRef.current); stopLineRef.current = null; }
+      if (highLineRef.current !== null) { series.removePriceLine(highLineRef.current); highLineRef.current = null; }
+      if (lowLineRef.current !== null) { series.removePriceLine(lowLineRef.current); lowLineRef.current = null; }
+      reconcileExtremesRef.current = null;
       markersRef.current?.detach();
       markersRef.current = null;
       observer.disconnect();
       chart.remove();
+      chartRef.current = null;
       seriesRef.current = null;
     };
   }, []);
 
   useEffect(() => {
+    // UX-5B — the extremes are computed from EXACTLY the array the series is
+    // drawn from, which the runtime already revealed and folded to the display
+    // timeframe. Capturing it here is what makes "revealed only" structural
+    // rather than a rule this component has to remember.
+    displayedBarsRef.current = bars;
     seriesRef.current?.setData(bars.map((bar) => ({
       time: (bar.t / 1000) as UTCTimestamp, open: bar.o, high: bar.h, low: bar.l, close: bar.c,
     })));
+    reconcileExtremesRef.current?.();
   }, [bars]);
 
   useEffect(() => {

@@ -1,9 +1,10 @@
 import { useEffect, useRef, type CSSProperties, type RefObject } from 'react';
-import { Button } from '@components/ui/Button.js';
 import { ReplayIconButton, REPLAY_ICONS, REPLAY_ICON_BUTTON_SIZE_PX } from './ReplayControls.js';
 import {
-  REPLAY_CANDLE_DEFAULTS, resolveReplayCandleColor, type ReplayCandleColorKey,
-} from '@calculations/replayAppearance.js';
+  ReplayScaleSettingsMenu, REPLAY_QUICK_MENU_INLINE_PADDING_PX,
+} from './ReplayScaleSettingsMenu.js';
+import type { ReplayCandleColorKey } from '@calculations/replayAppearance.js';
+import type { ReplayScaleSettingKey } from '@calculations/replayScaleDisplay.js';
 import { REPLAY_TIME_SCALE_RESERVE_PX } from '@calculations/replayWorkspace.js';
 import { COLORS as C } from '@constants/lists.js';
 import type { AppSettings } from '@hooks/useSettings.js';
@@ -11,7 +12,7 @@ import type { AppSettings } from '@hooks/useSettings.js';
 /**
  * components/replay/ReplaySettings.tsx
  *
- * Replay UX Refresh UX-4 — the Chart Settings gear and its Quick Settings popover.
+ * Replay UX Refresh UX-4R / UX-5B — the Chart Settings gear and its Quick Menu.
  *
  * ── WHAT THIS COMPONENT IS ─────────────────────────────────────
  * A UI shell over the EXISTING application settings authority. It owns no
@@ -20,17 +21,24 @@ import type { AppSettings } from '@hooks/useSettings.js';
  * threaded down from `App.jsx`. There is exactly one settings authority in this
  * application and this surface is not a second one.
  *
- * ── SIX COLOURS, AND ONLY SIX ──────────────────────────────────
- * Bullish body / border / wick and bearish body / border / wick. Not the
- * background, not the grid, not the crosshair, not the AVG or STOP lines, not
- * the execution markers, and no visibility switches — UX-4 exposes COLOURS.
+ * ── UX-5B — WHAT THIS SURFACE NOW OPENS ────────────────────────
+ * A PRICE-SCALE QUICK MENU, not candle colours. UX-4 put six colour swatches
+ * here; that was superseded by explicit product decision, and the six colours
+ * moved to More settings… > Symbol where a real settings category can hold them.
+ * Nothing about the colours themselves changed — same fields, same resolver,
+ * same live application — only which surface presents them.
+ *
+ * What stayed here is exactly what this component is FOR: the corner, the gear,
+ * the popover geometry and the dismissal contract. The menu's rows live in
+ * `ReplayScaleSettingsMenu`, so a geometry change and a menu change can never be
+ * the same diff.
  *
  * ── ONE PATCH KEY PER EDIT ─────────────────────────────────────
  * Each control sends `{ [itsKey]: value }` and nothing else. The settings
  * authority merges patches shallowly at top level, so `currency`, `riskPercent`
- * and every future field survive a colour edit by construction rather than by a
- * caller remembering to spread them. That is the whole reason the six fields are
- * flat instead of nested.
+ * and every other field survive an edit by construction rather than by a caller
+ * remembering to spread them. That is the whole reason these fields are flat
+ * instead of nested.
  *
  * ── OPEN STATE IS THE PAGE'S ───────────────────────────────────
  * `open` / `onOpenChange` are controlled, with no internal mirror. Focus Mode
@@ -39,20 +47,18 @@ import type { AppSettings } from '@hooks/useSettings.js';
  * here would be a second truth, and the two would drift the moment anything else
  * closed the popover.
  *
- * ── UX-5A — STILL SIX COLOURS, PLUS ONE WAY OUT ────────────────
- * This surface gained exactly one row: `More settings…`, which asks the page to
- * swap this popover for the Full Chart Settings dialog. It gained no setting, no
- * state and no storage. The dialog is a second VIEW of the same `AppSettings`
- * fields threaded through the same `onUpdateSettings`, so whichever surface the
- * user edits, the other is already showing the new value the next time it
- * renders — not because they are kept in sync, but because there is only one
- * value to render.
+ * ── ONE WAY OUT ────────────────────────────────────────────────
+ * `More settings…` asks the page to swap this popover for the Full Chart
+ * Settings dialog. Both surfaces are VIEWS of the same `AppSettings` threaded
+ * through the same `onUpdateSettings`, so whichever one the user edits, the
+ * other is already showing the new value the next time it renders — not because
+ * they are kept in sync, but because there is only one value to render.
  */
 export interface ReplaySettingsProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  /** The six stored colours. Raw as persisted — this surface resolves for display. */
-  settings: Pick<AppSettings, ReplayCandleColorKey>;
+  /** The five stored scale-display values. Raw as persisted — the menu resolves them. */
+  settings: Pick<AppSettings, ReplayScaleSettingKey>;
   /** `useSettings().updateSettings`, threaded down. Never called with more than one key. */
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
   /**
@@ -80,6 +86,15 @@ export interface ReplaySettingsProps {
    * instead of a fact one state value expresses.
    */
   onOpenFullSettings: () => void;
+  /**
+   * UX-5B — runs the price scale's Auto command.
+   *
+   * An action, never a setting. It travels as a plain callback because that is
+   * all the chart API this surface is entitled to: the page owns the channel the
+   * chart publishes it through, and nothing here can reach the chart, the series
+   * or the scale.
+   */
+  onAutoScale: () => void;
   /**
    * UX-5A — the gear's wrapper, supplied by the page so that CLOSING the Full
    * Settings dialog can put focus back where it started.
@@ -109,10 +124,14 @@ export function focusChartSettingsGear(ref: RefObject<HTMLDivElement>): void {
 /**
  * The frozen presentation order: bullish body/border/wick, then bearish.
  *
- * EXPORTED as of UX-5A, because the Full Settings dialog presents the same six
- * fields and must present them under the same names in the same order. A second
- * list would be a second answer to "what is this control called", and the two
- * surfaces would drift the first time one label was reworded.
+ * EXPORTED as of UX-5A, because the Full Settings dialog presents these six
+ * fields and must present them under one set of names in one order. A second
+ * list would be a second answer to "what is this control called".
+ *
+ * It still lives here, in the file that first defined it, even though UX-5B
+ * moved the controls themselves into the dialog: relocating a released authority
+ * to a new module is a rename with no behavioural payoff, and the dialog already
+ * imports it from here.
  */
 export const REPLAY_CANDLE_CONTROLS: ReadonlyArray<{ key: ReplayCandleColorKey; label: string }> = [
   { key: 'replayUpColor',         label: 'Bullish body' },
@@ -122,8 +141,6 @@ export const REPLAY_CANDLE_CONTROLS: ReadonlyArray<{ key: ReplayCandleColorKey; 
   { key: 'replayBorderDownColor', label: 'Bearish border' },
   { key: 'replayWickDownColor',   label: 'Bearish wick' },
 ];
-
-const inputId = (key: ReplayCandleColorKey) => `replay-settings-${key}`;
 
 /**
  * UX-4R — THE SCALE CORNER.
@@ -197,36 +214,13 @@ const POPOVER = (rightScaleWidthPx: number): CSSProperties => ({
   right: rightScaleWidthPx + POPOVER_GAP_PX,
   width: 210, maxWidth: '80vw',
   background: 'rgba(13, 20, 33, 0.88)', border: `1px solid ${C.border}`,
-  borderRadius: 8, padding: '8px 10px',
+  borderRadius: 8, padding: `8px ${REPLAY_QUICK_MENU_INLINE_PADDING_PX}px`,
   display: 'grid', gap: 6,
 });
 
-const ROW: CSSProperties = {
-  display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8,
-};
-
-const LABEL: CSSProperties = { color: C.text, fontSize: 10 };
-
-/**
- * A native `<input type="color">`, deliberately raw rather than routed through
- * the shared `ui/Input` atom.
- *
- * The atom's type union has no `color`, and its text-field padding, font size
- * and border are wrong for a swatch — widening a site-wide component so one
- * surface can borrow a third of it would cost every other consumer a type it
- * cannot use. The native control brings the picker, the keyboard behaviour and
- * `#rrggbb` normalisation for free, which is the whole reason no third-party
- * picker is here.
- */
-const SWATCH: CSSProperties = {
-  width: 44, height: 22, padding: 0,
-  background: 'transparent', border: `1px solid ${C.border}`, borderRadius: 5,
-  cursor: 'pointer', flexShrink: 0,
-};
-
 export function ReplaySettings({
   open, onOpenChange, settings, onUpdateSettings, rightScaleWidthPx,
-  onOpenFullSettings, gearRef,
+  onOpenFullSettings, onAutoScale, gearRef,
 }: ReplaySettingsProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const ownGearRef = useRef<HTMLDivElement>(null);
@@ -278,36 +272,14 @@ export function ReplaySettings({
         active={open} expanded={open} onClick={() => onOpenChange(!open)} />
     </div>
 
+    {/* UX-5B — the popover is now a real MENU rather than a form group. Its rows,
+        its flyouts and its keyboard model belong to `ReplayScaleSettingsMenu`;
+        what stays here is the geometry above and the dismissal contract, both
+        accepted at UX-4R and both unchanged by this phase. */}
     {open && <div data-replay-chart-settings-popover="" style={POPOVER(rightScaleWidthPx)}
-      role="group" aria-label="Chart settings">
-      {REPLAY_CANDLE_CONTROLS.map(({ key, label }) => (
-        <div key={key} style={ROW}>
-          {/* A REAL associated label. `FormField`'s label is a styled <div> with
-              no `htmlFor`, so it would leave every swatch anonymous — the one
-              place this surface deliberately does not reuse a shared atom. */}
-          <label htmlFor={inputId(key)} style={LABEL}>{label}</label>
-          <input id={inputId(key)} type="color" style={SWATCH}
-            // The RESOLVED value, so a malformed persisted colour shows as its
-            // released default here exactly as the chart draws it. A native
-            // colour input cannot represent anything else, and the two surfaces
-            // must not disagree about what the user is currently looking at.
-            value={resolveReplayCandleColor(key, settings[key])}
-            onChange={(event) => onUpdateSettings({ [key]: event.target.value })} />
-        </div>
-      ))}
-
-      {/* SCOPED reset. Deliberately not `resetSettings()`, which is the global
-          authority and would also clear currency and default risk %. */}
-      <Button size="sm" variant="secondary" fullWidth
-        onClick={() => onUpdateSettings({ ...REPLAY_CANDLE_DEFAULTS })}>Reset candle colours</Button>
-
-      {/* UX-5A — the way out to the FULL settings surface, and the only one.
-          A second gear was rejected: two chart-level settings controls in one
-          corner is a defect, not a shortcut. This row is last because it is the
-          escalation, not the fast path — the six colours above remain what this
-          popover is for. */}
-      <Button size="sm" variant="ghost" fullWidth
-        onClick={onOpenFullSettings}>More settings…</Button>
+      role="menu" aria-label="Chart settings">
+      <ReplayScaleSettingsMenu settings={settings} onUpdateSettings={onUpdateSettings}
+        onAutoScale={onAutoScale} onOpenFullSettings={onOpenFullSettings} />
     </div>}
   </div>;
 }

@@ -2,23 +2,24 @@
 /**
  * components/replay/ReplaySettings.test.tsx
  *
- * Replay UX Refresh UX-4 — the Chart Settings gear and Quick Settings popover.
+ * Replay UX Refresh UX-4R / UX-5B — the Chart Settings gear and its Quick Menu.
  *
- * WHAT THIS PROVES: the surface's own contract — that it opens and closes on the
- * established Replay terms, that each of the six controls names and edits the
- * correct semantic property, that an edit leaves through the settings authority
- * carrying EXACTLY ONE key, and that Reset is scoped to the six colours.
+ * WHAT THIS PROVES: the SURFACE's own contract — that the gear opens and closes
+ * on the established Replay terms, that the corner and the popover are placed by
+ * the measured authorities and never by a literal, and that dismissal behaves
+ * exactly as it did when this file was written.
  *
- * WHAT IT DELIBERATELY DOES NOT PROVE: anything about the operating system's
- * colour picker. `<input type="color">` is the platform's control; testing its
- * internals would be testing the browser. What is asserted is the value it
- * carries and the change it reports.
+ * WHAT UX-5B CHANGED HERE: only what the popover CONTAINS. The six candle
+ * colours left for Full Settings > Symbol and a price-scale menu took their
+ * place, so the suites that asserted swatches are gone and one suite asserting
+ * they are gone replaces them. The menu's own rows are proved in
+ * `ReplayScaleSettingsMenu.test.tsx`; nothing about the geometry moved.
  */
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ReplaySettings } from './ReplaySettings.js';
-import { REPLAY_CANDLE_DEFAULTS, type ReplayCandleColorKey } from '@calculations/replayAppearance.js';
+import { REPLAY_SCALE_DEFAULTS, type ReplayScaleSettingKey } from '@calculations/replayScaleDisplay.js';
 import { REPLAY_TIME_SCALE_RESERVE_PX } from '@calculations/replayWorkspace.js';
 import { REPLAY_ICON_BUTTON_SIZE_PX } from './ReplayControls.js';
 import type { AppSettings } from '@hooks/useSettings.js';
@@ -26,27 +27,13 @@ import type { AppSettings } from '@hooks/useSettings.js';
 const roots: Array<{ root: Root; container: HTMLElement }> = [];
 
 /**
- * SIX DISTINCT stored colours, none of them a default. A shared value would let
- * a control read the wrong field and still pass every assertion below.
+ * The released scale-display record. UX-5B replaced this surface's CONTENT — the
+ * popover now shows a price-scale menu, and the six candle colours moved to Full
+ * Settings > Symbol — so what this file feeds in changed with it. Everything
+ * this file actually asserts (the corner, the placement, the dismissal contract)
+ * is unchanged and is exactly why those suites are still here untouched.
  */
-const STORED: Pick<AppSettings, ReplayCandleColorKey> = {
-  replayUpColor:         '#010101',
-  replayBorderUpColor:   '#020202',
-  replayWickUpColor:     '#030303',
-  replayDownColor:       '#040404',
-  replayBorderDownColor: '#050505',
-  replayWickDownColor:   '#060606',
-};
-
-/** Label -> the settings key it must own, and the value it must display. */
-const CONTROL_CONTRACT: ReadonlyArray<[string, ReplayCandleColorKey]> = [
-  ['Bullish body',   'replayUpColor'],
-  ['Bullish border', 'replayBorderUpColor'],
-  ['Bullish wick',   'replayWickUpColor'],
-  ['Bearish body',   'replayDownColor'],
-  ['Bearish border', 'replayBorderDownColor'],
-  ['Bearish wick',   'replayWickDownColor'],
-];
+const STORED: Pick<AppSettings, ReplayScaleSettingKey> = { ...REPLAY_SCALE_DEFAULTS };
 
 async function render(overrides: Partial<React.ComponentProps<typeof ReplaySettings>> = {}) {
   const onOpenChange = vi.fn();
@@ -56,9 +43,12 @@ async function render(overrides: Partial<React.ComponentProps<typeof ReplaySetti
   // it performs the transition (the page owns both surfaces, so it owns the
   // swap — see `ReplaySettingsProps.onOpenFullSettings`).
   const onOpenFullSettings = vi.fn();
+  // UX-5B — the Auto command. A spy, because this surface only forwards it: the
+  // page owns the channel the chart publishes the real action through.
+  const onAutoScale = vi.fn();
   const props = {
     open: false, onOpenChange, settings: STORED, onUpdateSettings, rightScaleWidthPx: 0,
-    onOpenFullSettings,
+    onOpenFullSettings, onAutoScale,
     ...overrides,
   };
   const container = document.createElement('div');
@@ -67,7 +57,7 @@ async function render(overrides: Partial<React.ComponentProps<typeof ReplaySetti
   roots.push({ root, container });
   await act(async () => { root.render(<ReplaySettings {...props} />); });
   return {
-    container, onOpenChange, onUpdateSettings, onOpenFullSettings,
+    container, onOpenChange, onUpdateSettings, onOpenFullSettings, onAutoScale,
     rerender: async (next: Partial<React.ComponentProps<typeof ReplaySettings>> = {}) => {
       await act(async () => { root.render(<ReplaySettings {...{ ...props, ...next }} />); });
     },
@@ -78,14 +68,9 @@ const gear = (c: HTMLElement) =>
   c.querySelector<HTMLButtonElement>('button[aria-label="Chart settings"]')!;
 const popover = (c: HTMLElement) =>
   c.querySelector<HTMLElement>('[data-replay-chart-settings-popover]');
-const swatches = (c: HTMLElement) =>
-  Array.from(c.querySelectorAll<HTMLInputElement>('input[type="color"]'));
-const resetButton = (c: HTMLElement) =>
-  Array.from(c.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Reset candle colours');
-
-/** The accessible name of a control, taken from its own associated <label>. */
-const labelTextFor = (c: HTMLElement, input: HTMLInputElement) =>
-  c.querySelector<HTMLLabelElement>(`label[for="${input.id}"]`)?.textContent?.trim();
+/** Any row of the menu the popover now hosts. */
+const menuItems = (c: HTMLElement) =>
+  Array.from(c.querySelectorAll<HTMLElement>('[data-replay-menu-item]'));
 
 async function click(element: Element) {
   await act(async () => { element.dispatchEvent(new window.MouseEvent('click', { bubbles: true })); });
@@ -98,15 +83,6 @@ async function pressEscape() {
 async function pointerDownOn(target: EventTarget) {
   await act(async () => {
     target.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true }));
-  });
-}
-async function setColor(input: HTMLInputElement, value: string) {
-  await act(async () => {
-    // React tracks the last value it wrote; bypassing the tracker is what makes
-    // a programmatic value change fire onChange, exactly as a user edit does.
-    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!;
-    setter.call(input, value);
-    input.dispatchEvent(new window.Event('input', { bubbles: true }));
   });
 }
 
@@ -302,90 +278,57 @@ describe('ReplaySettings — scale-corner placement', () => {
   });
 });
 
-describe('ReplaySettings — the six controls', () => {
-  it('renders exactly six colour controls', async () => {
+/**
+ * UX-5B — WHAT THE POPOVER NOW HOSTS.
+ *
+ * The candle colours were not deleted, they MOVED: Full Settings > Symbol still
+ * has all six, with the same fields, the same resolver and the same live
+ * application. What this suite pins is that the gear no longer leads to them and
+ * that this surface hosts exactly one menu instead.
+ */
+describe('ReplaySettings — the Quick Menu', () => {
+  it('hosts the scale menu inside the popover', async () => {
     const { container } = await render({ open: true });
-    expect(swatches(container)).toHaveLength(6);
+    expect(popover(container)!.querySelector('[data-replay-scale-menu]')).not.toBeNull();
   });
 
-  it('presents them in the frozen bullish-then-bearish order', async () => {
+  it('hosts exactly one', async () => {
     const { container } = await render({ open: true });
-    expect(swatches(container).map((input) => labelTextFor(container, input)))
-      .toEqual(CONTROL_CONTRACT.map(([label]) => label));
+    expect(container.querySelectorAll('[data-replay-scale-menu]')).toHaveLength(1);
   });
 
-  it.each(CONTROL_CONTRACT)('gives "%s" a real associated label', async (label, key) => {
+  it('presents the popover as a menu', async () => {
     const { container } = await render({ open: true });
-    const input = container.querySelector<HTMLInputElement>(`#replay-settings-${key}`)!;
-    expect(labelTextFor(container, input)).toBe(label);
+    expect(popover(container)!.getAttribute('role')).toBe('menu');
+    expect(popover(container)!.getAttribute('aria-label')).toBe('Chart settings');
   });
 
-  it.each(CONTROL_CONTRACT)('shows "%s" the value stored under its own key', async (_label, key) => {
+  it('renders no candle colour control', async () => {
     const { container } = await render({ open: true });
-    const input = container.querySelector<HTMLInputElement>(`#replay-settings-${key}`)!;
-    expect(input.value).toBe(STORED[key].toLowerCase());
+    expect(container.querySelectorAll('input[type="color"]')).toHaveLength(0);
   });
 
-  /*
-   * A malformed persisted value resolves to its released default HERE too, so
-   * the swatch and the chart never show the user different colours.
-   */
-  it('displays the released default for a malformed stored colour', async () => {
-    const { container } = await render({
-      open: true, settings: { ...STORED, replayUpColor: 'not-a-colour' },
+  it.each(['Bullish body', 'Bearish body', 'Reset candle colours'])(
+    'no longer offers %s', async (text) => {
+      const { container } = await render({ open: true });
+      expect(container.textContent).not.toContain(text);
     });
-    expect(container.querySelector<HTMLInputElement>('#replay-settings-replayUpColor')!.value)
-      .toBe(REPLAY_CANDLE_DEFAULTS.replayUpColor.toLowerCase());
+
+  it('forwards the Auto command to the page', async () => {
+    const { container, onAutoScale } = await render({ open: true });
+    await click(container.querySelector('[data-replay-menu-action="auto"]')!);
+    expect(onAutoScale).toHaveBeenCalledTimes(1);
   });
 
-  it('reflects a changed setting on the next render', async () => {
-    const view = await render({ open: true });
-    await view.rerender({ settings: { ...STORED, replayUpColor: '#ABCDEF' } });
-    expect(view.container.querySelector<HTMLInputElement>('#replay-settings-replayUpColor')!.value)
-      .toBe('#abcdef');
-  });
-});
-
-describe('ReplaySettings — one patch key per edit', () => {
-  it.each(CONTROL_CONTRACT)('editing "%s" patches only its own key', async (_label, key) => {
+  it('forwards a menu edit to the supplied settings updater', async () => {
     const { container, onUpdateSettings } = await render({ open: true });
-    await setColor(container.querySelector<HTMLInputElement>(`#replay-settings-${key}`)!, '#0a0b0c');
-    expect(onUpdateSettings).toHaveBeenCalledTimes(1);
-    expect(onUpdateSettings).toHaveBeenCalledWith({ [key]: '#0a0b0c' });
+    await click(container.querySelector('[data-replay-menu-key="replayInvertScale"]')!);
+    expect(onUpdateSettings).toHaveBeenCalledWith({ replayInvertScale: true });
   });
 
-  /*
-   * The guarantee that makes flat fields worth having: a colour edit can never
-   * carry — and therefore never clobber — an unrelated setting.
-   */
-  it('never sends a second key alongside a colour', async () => {
-    const { container, onUpdateSettings } = await render({ open: true });
-    await setColor(container.querySelector<HTMLInputElement>('#replay-settings-replayUpColor')!, '#0a0b0c');
-    expect(Object.keys(onUpdateSettings.mock.calls[0][0])).toEqual(['replayUpColor']);
-  });
-});
-
-describe('ReplaySettings — scoped reset', () => {
-  it('offers a reset inside the popover', async () => {
-    const { container } = await render({ open: true });
-    expect(resetButton(container)).toBeDefined();
-  });
-
-  it('sends exactly the six released defaults', async () => {
-    const { container, onUpdateSettings } = await render({ open: true });
-    await click(resetButton(container)!);
-    expect(onUpdateSettings).toHaveBeenCalledWith({ ...REPLAY_CANDLE_DEFAULTS });
-  });
-
-  /*
-   * SCOPED, not global. `resetSettings()` would also clear currency and default
-   * risk %; this control must never reach beyond the chart it belongs to.
-   */
-  it('touches no key outside the six', async () => {
-    const { container, onUpdateSettings } = await render({ open: true });
-    await click(resetButton(container)!);
-    expect(Object.keys(onUpdateSettings.mock.calls[0][0]).sort())
-      .toEqual(Object.keys(REPLAY_CANDLE_DEFAULTS).sort());
+  it('renders nothing of the menu while closed', async () => {
+    const { container } = await render({ open: false });
+    expect(container.querySelector('[data-replay-scale-menu]')).toBeNull();
   });
 });
 
@@ -421,9 +364,9 @@ describe('ReplaySettings — dismissal', () => {
     expect(onOpenChange).not.toHaveBeenCalled();
   });
 
-  it('stays open when a colour swatch is pressed', async () => {
+  it('stays open when a menu row is pressed', async () => {
     const { container, onOpenChange } = await render({ open: true });
-    await pointerDownOn(swatches(container)[0]);
+    await pointerDownOn(menuItems(container)[0]);
     expect(onOpenChange).not.toHaveBeenCalled();
   });
 

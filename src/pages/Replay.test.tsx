@@ -32,7 +32,10 @@ const chartMocks = vi.hoisted(() => {
   // accepted lifecycle count in this file keeps measuring the same thing.
   const seriesApplyOptions = vi.fn();
   const series = {
-    setData: vi.fn(), createPriceLine: vi.fn(() => ({ applyOptions: vi.fn() })),
+    setData: vi.fn(),
+    // UX-5B targeted completion — the stub declares the options argument so a
+    // test can assert WHICH price line was created, not merely that one was.
+    createPriceLine: vi.fn((_options?: unknown) => ({ applyOptions: vi.fn() })),
     removePriceLine: vi.fn(), coordinateToPrice: vi.fn(() => 20000.5),
     applyOptions: seriesApplyOptions,
   };
@@ -48,13 +51,24 @@ const chartMocks = vi.hoisted(() => {
    */
   const subscribeSizeChange = vi.fn();
   const unsubscribeSizeChange = vi.fn();
+  // UX-5B targeted completion — see ReplayChart.test.tsx.
+  const subscribeVisibleLogicalRangeChange = vi.fn();
+  const unsubscribeVisibleLogicalRangeChange = vi.fn();
+  const getVisibleLogicalRange = vi.fn((): { from: number; to: number } | null => ({ from: 0, to: 100 }));
   const timeScaleApi = {
     width: () => 800, height: () => 30, coordinateToTime,
     subscribeSizeChange, unsubscribeSizeChange,
+    subscribeVisibleLogicalRangeChange, unsubscribeVisibleLogicalRangeChange, getVisibleLogicalRange,
   };
   const timeScale = vi.fn(() => timeScaleApi);
   const priceScaleWidth = vi.fn(() => 100);
-  const priceScale = vi.fn((_id: string) => ({ width: priceScaleWidth }));
+  // UX-5B — the price-scale object is now STABLE across calls and carries the
+  // two further public methods production uses: `applyOptions` for the display
+  // options and `setAutoScale` for the Auto command.
+  const priceScaleApplyOptions = vi.fn();
+  const setAutoScale = vi.fn();
+  const rightPriceScale = { width: priceScaleWidth, applyOptions: priceScaleApplyOptions, setAutoScale };
+  const priceScale = vi.fn((_id: string) => rightPriceScale);
   let element: HTMLDivElement | null = null;
   const chartElement = vi.fn(() => {
     if (element === null) {
@@ -72,11 +86,15 @@ const chartMocks = vi.hoisted(() => {
     subscribeCrosshairMove: vi.fn(), unsubscribeCrosshairMove: vi.fn(),
     subscribeClick, unsubscribeClick: vi.fn(), chartElement,
   };
-  const createChart = vi.fn(() => chart);
+  // UX-5B — the stub now declares the two arguments production passes, so a test
+  // can assert the OPTIONS the chart was created with (the price-scale half is
+  // applied there at mount) rather than only that it was created.
+  const createChart = vi.fn((_container?: unknown, _options?: unknown) => chart);
   const createSeriesMarkers = vi.fn(() => ({ setMarkers: vi.fn(), detach: vi.fn(), markers: vi.fn(() => []) }));
   return {
     chart, createChart, createSeriesMarkers, series, seriesApplyOptions, subscribeClick, chartElement,
-    priceScale, priceScaleWidth, subscribeSizeChange,
+    priceScale, priceScaleWidth, priceScaleApplyOptions, setAutoScale, subscribeSizeChange,
+    subscribeVisibleLogicalRangeChange, unsubscribeVisibleLogicalRangeChange, getVisibleLogicalRange,
     reset() { element = null; priceScaleWidth.mockReturnValue(100); },
   };
 });
@@ -87,6 +105,8 @@ vi.mock('lightweight-charts', () => ({
   CandlestickSeries: 'CandlestickSeries',
   ColorType: { Solid: 'solid' },
   LineStyle: { Solid: 0, Dotted: 1, Dashed: 2 },
+  // See ReplayChart.test.tsx: carried only because the module is mocked.
+  PriceScaleMode: { Normal: 0, Logarithmic: 1, Percentage: 2, IndexedTo100: 3 },
 }));
 
 const T0 = Date.parse('2016-03-01T00:00:00Z');
@@ -1702,24 +1722,34 @@ describe('ReplayPage — chart settings wiring', () => {
     expect(popover(container)).toBeNull();
   });
 
-  it('shows the supplied settings in the controls', async () => {
+  /*
+   * UX-5B — the gear leads to the price-scale MENU now. The candle colours were
+   * not removed from the product, they moved to More settings… > Symbol, which
+   * the Full Chart Settings suites below still prove.
+   */
+  it('opens the scale menu rather than candle colours', async () => {
+    const { container } = await render();
+    await click(gear(container));
+    expect(popover(container)!.querySelector('[data-replay-scale-menu]')).not.toBeNull();
+    expect(container.querySelectorAll('input[type="color"]')).toHaveLength(0);
+  });
+
+  it('shows the supplied scale settings in the menu', async () => {
     const { container } = await render({
-      settings: { ...DEFAULT_SETTINGS, replayUpColor: '#0a0b0c' },
+      settings: { ...DEFAULT_SETTINGS, replayPriceScaleMode: 'logarithmic' },
     });
     await click(gear(container));
-    expect(container.querySelector<HTMLInputElement>('#replay-settings-replayUpColor')!.value)
-      .toBe('#0a0b0c');
+    expect(container.querySelector('[data-replay-menu-mode="logarithmic"]')!
+      .getAttribute('aria-checked')).toBe('true');
   });
 
   /* The page owns no settings authority: an edit leaves through the one supplied. */
-  it('routes a reset to the supplied settings updater', async () => {
+  it('routes a menu edit to the supplied settings updater', async () => {
     const onUpdateSettings = vi.fn();
     const { container } = await render({ onUpdateSettings });
     await click(gear(container));
-    const reset = Array.from(container.querySelectorAll('button'))
-      .find((b) => b.textContent?.trim() === 'Reset candle colours')!;
-    await click(reset);
-    expect(onUpdateSettings).toHaveBeenCalledWith({ ...REPLAY_CANDLE_DEFAULTS });
+    await click(container.querySelector('[data-replay-menu-mode="percentage"]')!);
+    expect(onUpdateSettings).toHaveBeenCalledWith({ replayPriceScaleMode: 'percentage' });
   });
 
   /*
@@ -1735,10 +1765,20 @@ describe('ReplayPage — chart settings wiring', () => {
     expect(options.upColor).toBe('#0a0b0c');
   });
 
-  it('applies a changed colour to the existing series', async () => {
+  /*
+   * UX-5B — a settings write now re-applies BOTH resolved objects, because both
+   * are memoised on the settings identity and that identity changes on any
+   * write. That is the released UX-4 behaviour extended, not altered: the two
+   * calls carry disjoint keys, so neither can erase the other, and the chart and
+   * series are still built exactly once.
+   */
+  it('applies a changed colour to the existing series without rebuilding it', async () => {
     const view = await render();
     await view.rerender({ settings: { ...DEFAULT_SETTINGS, replayUpColor: '#0a0b0c' } });
-    expect(chartMocks.seriesApplyOptions).toHaveBeenCalledTimes(1);
+    const applied = chartMocks.seriesApplyOptions.mock.calls.map(([options]) => options as Record<string, unknown>);
+    expect(applied.some((options) => options.upColor === '#0a0b0c')).toBe(true);
+    expect(applied.some((options) => 'priceLineVisible' in options)).toBe(true);
+    expect(applied.every((options) => !('upColor' in options && 'priceLineVisible' in options))).toBe(true);
     expect(chartMocks.chart.addSeries).toHaveBeenCalledTimes(1);
     expect(chartMocks.createChart).toHaveBeenCalledTimes(1);
   });
@@ -1795,6 +1835,137 @@ describe('ReplayPage — chart settings inside Focus', () => {
   it('leaves Focus on the first Escape when no settings are open', async () => {
     const view = await render();
     await click(button(view.container, 'Focus')!);
+    await pressEscape();
+    expect(toggleState(view.container, 'focus')).toBe('false');
+  });
+});
+
+/**
+ * Replay UX Refresh UX-5B — THE QUICK SCALE MENU, as composed.
+ *
+ * `ReplayScaleSettingsMenu.test.tsx` proves the rows and `ReplayChart.test.tsx`
+ * proves the live application. What only this file can prove is the wiring: that
+ * the page resolves the persisted settings through the scale authority, hands
+ * the result to the chart, and connects the menu's Auto row to the command the
+ * chart publishes — with no second settings store anywhere in between.
+ */
+describe('ReplayPage — Quick scale menu', () => {
+  const gear = (c: HTMLElement) =>
+    c.querySelector<HTMLButtonElement>('button[aria-label="Chart settings"]')!;
+
+  it('resolves the released display for the released settings', async () => {
+    await render();
+    const options = chartMocks.createChart.mock.calls[0][1] as Record<string, unknown>;
+    expect(options.rightPriceScale).toEqual({ mode: 0, invertScale: false, alignLabels: true });
+  });
+
+  it('resolves a stored mode through to the chart', async () => {
+    await render({ settings: { ...DEFAULT_SETTINGS, replayPriceScaleMode: 'percentage' } });
+    const options = chartMocks.createChart.mock.calls[0][1] as Record<string, unknown>;
+    expect(options.rightPriceScale).toMatchObject({ mode: 2 });
+  });
+
+  it('resolves a malformed stored mode to the released one', async () => {
+    await render({ settings: { ...DEFAULT_SETTINGS, replayPriceScaleMode: 'sideways' as never } });
+    const options = chartMocks.createChart.mock.calls[0][1] as Record<string, unknown>;
+    expect(options.rightPriceScale).toMatchObject({ mode: 0 });
+  });
+
+  it('applies a changed mode to the existing chart rather than rebuilding it', async () => {
+    const view = await render();
+    await view.rerender({ settings: { ...DEFAULT_SETTINGS, replayPriceScaleMode: 'logarithmic' } });
+    expect(chartMocks.priceScaleApplyOptions).toHaveBeenCalledWith(
+      { mode: 1, invertScale: false, alignLabels: true });
+    expect(chartMocks.createChart).toHaveBeenCalledTimes(1);
+    expect(chartMocks.chart.addSeries).toHaveBeenCalledTimes(1);
+  });
+
+  it('carries the display half into the series at creation', async () => {
+    await render({ settings: { ...DEFAULT_SETTINGS, replayPriceLineVisible: false } });
+    const options = chartMocks.chart.addSeries.mock.calls[0][1] as Record<string, unknown>;
+    expect(options.priceLineVisible).toBe(false);
+    expect(options.lastValueVisible).toBe(true);
+  });
+
+  /* The Auto row runs the chart's command; nothing is written to settings. */
+  it('runs the chart Auto command from the menu', async () => {
+    const onUpdateSettings = vi.fn();
+    const { container } = await render({ onUpdateSettings });
+    await click(gear(container));
+    await click(container.querySelector('[data-replay-menu-action="auto"]')!);
+    expect(chartMocks.setAutoScale).toHaveBeenCalledWith(true);
+    expect(onUpdateSettings).not.toHaveBeenCalled();
+  });
+
+  it('offers exactly one Auto row', async () => {
+    const { container } = await render();
+    await click(gear(container));
+    expect(container.querySelectorAll('[data-replay-menu-action="auto"]')).toHaveLength(1);
+  });
+
+  /* The submenu belongs to the menu, so closing the surface disposes of it. */
+  it('forgets an open submenu when the menu closes', async () => {
+    const { container } = await render();
+    await click(gear(container));
+    await click(container.querySelector('[data-replay-submenu-parent="labels"]')!);
+    expect(container.querySelectorAll('[data-replay-scale-menu-flyout]')).toHaveLength(1);
+    await click(gear(container));
+    await click(gear(container));
+    expect(container.querySelectorAll('[data-replay-scale-menu-flyout]')).toHaveLength(0);
+  });
+
+  it('leaves no submenu behind when Full Settings is opened', async () => {
+    const { container } = await render();
+    await click(gear(container));
+    await click(container.querySelector('[data-replay-submenu-parent="lines"]')!);
+    await click(Array.from(container.querySelectorAll('button'))
+      .find((b) => b.textContent?.trim() === 'More settings…')!);
+    expect(container.querySelectorAll('[data-replay-scale-menu-flyout]')).toHaveLength(0);
+    expect(container.querySelector('[data-replay-chart-settings-dialog]')).not.toBeNull();
+  });
+});
+
+/**
+ * UX-5B — THE ESCAPE DEPTH CONTRACT.
+ *
+ * A submenu must not cost the user an extra Escape. One press closes the whole
+ * Quick surface however deep they are, and inside Focus the next press — and
+ * only the next — leaves Focus.
+ */
+describe('ReplayPage — Escape from an open submenu', () => {
+  const gear = (c: HTMLElement) =>
+    c.querySelector<HTMLButtonElement>('button[aria-label="Chart settings"]')!;
+  const popover = (c: HTMLElement) =>
+    c.querySelector<HTMLElement>('[data-replay-chart-settings-popover]');
+
+  async function menuWithSubmenu(container: HTMLElement) {
+    await click(gear(container));
+    await click(container.querySelector('[data-replay-submenu-parent="labels"]')!);
+    expect(container.querySelectorAll('[data-replay-scale-menu-flyout]')).toHaveLength(1);
+  }
+
+  it('closes the entire surface in one press', async () => {
+    const { container } = await render();
+    await menuWithSubmenu(container);
+    await pressEscape();
+    expect(popover(container)).toBeNull();
+    expect(container.querySelectorAll('[data-replay-scale-menu-flyout]')).toHaveLength(0);
+  });
+
+  it('returns focus to the gear', async () => {
+    const { container } = await render();
+    await menuWithSubmenu(container);
+    await pressEscape();
+    expect(document.activeElement).toBe(gear(container));
+  });
+
+  it('keeps Focus on that first press and leaves on the second', async () => {
+    const view = await render();
+    await click(button(view.container, 'Focus')!);
+    await menuWithSubmenu(view.container);
+    await pressEscape();
+    expect(popover(view.container)).toBeNull();
+    expect(toggleState(view.container, 'focus')).toBe('true');
     await pressEscape();
     expect(toggleState(view.container, 'focus')).toBe('false');
   });
@@ -1902,9 +2073,10 @@ describe('ReplayPage — Full Chart Settings', () => {
     await view.rerender({ settings: { ...DEFAULT_SETTINGS, replayUpColor: '#0a0b0c' } });
     expect(view.container.querySelector<HTMLInputElement>('#replay-chart-settings-replayUpColor')!.value)
       .toBe('#0a0b0c');
+    // Reopening the dialog shows the same value: one authority, two visits.
     await click(view.container.querySelector<HTMLButtonElement>('button[aria-label="Close chart settings"]')!);
-    await click(gear(view.container));
-    expect(view.container.querySelector<HTMLInputElement>('#replay-settings-replayUpColor')!.value)
+    await openFullSettings(view.container);
+    expect(view.container.querySelector<HTMLInputElement>('#replay-chart-settings-replayUpColor')!.value)
       .toBe('#0a0b0c');
   });
 
@@ -2114,5 +2286,150 @@ describe('ReplayPage — chart status row', () => {
     await click(button(view.container, 'Focus')!);
     expect(view.container.querySelectorAll('button[aria-label="Chart settings"]')).toHaveLength(1);
     expect(view.container.querySelectorAll('[data-replay-chart-settings]')).toHaveLength(1);
+  });
+});
+
+/**
+ * Replay UX Refresh UX-5B targeted completion — SYMBOL NAME as composed.
+ *
+ * `replayScaleDisplay.test.ts` proves the formatter and `ReplayChart.test.tsx`
+ * proves the chart applies whatever title it is handed. What only this file can
+ * prove is the join: the page turns a stored boolean plus the loaded series into
+ * the one string the chart renders, and the empty string is how "off" travels.
+ */
+describe('ReplayPage — symbol name label', () => {
+  const gear = (c: HTMLElement) =>
+    c.querySelector<HTMLButtonElement>('button[aria-label="Chart settings"]')!;
+  const seriesTitle = () =>
+    (chartMocks.chart.addSeries.mock.calls[0][1] as Record<string, unknown>).title;
+
+  it('creates the series with no title while the setting is off', async () => {
+    await render();
+    expect(seriesTitle()).toBe('');
+  });
+
+  it('creates the series with the formatted contract when it is on', async () => {
+    await render({ settings: { ...DEFAULT_SETTINGS, replaySymbolNameLabelVisible: true } });
+    expect(seriesTitle()).toBe('NQ 03-16');
+  });
+
+  it('applies the title when the setting is turned on', async () => {
+    const view = await render();
+    await view.rerender({ settings: { ...DEFAULT_SETTINGS, replaySymbolNameLabelVisible: true } });
+    expect(chartMocks.seriesApplyOptions).toHaveBeenCalledWith({ title: 'NQ 03-16' });
+  });
+
+  it('clears the title when it is turned off again', async () => {
+    const view = await render({ settings: { ...DEFAULT_SETTINGS, replaySymbolNameLabelVisible: true } });
+    await view.rerender({ settings: DEFAULT_SETTINGS });
+    expect(chartMocks.seriesApplyOptions).toHaveBeenCalledWith({ title: '' });
+  });
+
+  /* A new contract must never keep the old symbol on the chart. */
+  it('follows a series change', async () => {
+    const view = await render({ settings: { ...DEFAULT_SETTINGS, replaySymbolNameLabelVisible: true } });
+    await view.rerender({
+      settings: { ...DEFAULT_SETTINGS, replaySymbolNameLabelVisible: true },
+      snapshot: snapshotOf({
+        series: { root: 'ES', expiryYear: 2016, expiryMonth: 6, timeframe: '1m' },
+      }),
+    });
+    expect(chartMocks.seriesApplyOptions).toHaveBeenCalledWith({ title: 'ES 06-16' });
+  });
+
+  it('routes the menu toggle to the supplied settings updater', async () => {
+    const onUpdateSettings = vi.fn();
+    const { container } = await render({ onUpdateSettings });
+    await click(gear(container));
+    await click(container.querySelector('[data-replay-submenu-parent="labels"]')!);
+    await click(container.querySelector('[data-replay-menu-key="replaySymbolNameLabelVisible"]')!);
+    expect(onUpdateSettings).toHaveBeenCalledWith({ replaySymbolNameLabelVisible: true });
+  });
+
+  /* Two labels, two controls: the last-price label is not disturbed. */
+  it('leaves the last-value option alone when the symbol name changes', async () => {
+    const view = await render();
+    await view.rerender({ settings: { ...DEFAULT_SETTINGS, replaySymbolNameLabelVisible: true } });
+    for (const [options] of chartMocks.seriesApplyOptions.mock.calls) {
+      const keys = Object.keys(options as Record<string, unknown>);
+      if (!keys.includes('title')) continue;
+      expect(keys).not.toContain('lastValueVisible');
+    }
+  });
+});
+
+/**
+ * UX-5B targeted completion — HIGH/LOW as composed.
+ *
+ * The page's whole job here is to resolve two stored booleans and hand them to
+ * the chart; the extremes themselves are the chart's, from the library's own
+ * visible range. These pin the resolution and the wiring, not the arithmetic.
+ */
+describe('ReplayPage — visible-range high/low', () => {
+  const gear = (c: HTMLElement) =>
+    c.querySelector<HTMLButtonElement>('button[aria-label="Chart settings"]')!;
+  const referenceLines = () => chartMocks.series.createPriceLine.mock.calls
+    .map(([options]) => options as Record<string, unknown>)
+    .filter((options) => options.title === 'H' || options.title === 'L');
+
+  it('draws no reference line for the released settings', async () => {
+    await render();
+    expect(referenceLines()).toHaveLength(0);
+  });
+
+  it('draws the pair when the stored setting turns the lines on', async () => {
+    await render({ settings: { ...DEFAULT_SETTINGS, replayHighLowLinesVisible: true } });
+    expect(referenceLines()).toHaveLength(2);
+  });
+
+  it('draws the pair for labels alone, with the line hidden', async () => {
+    await render({ settings: { ...DEFAULT_SETTINGS, replayHighLowLabelsVisible: true } });
+    expect(referenceLines()).toHaveLength(2);
+    for (const line of referenceLines()) {
+      expect(line.lineVisible).toBe(false);
+      expect(line.axisLabelVisible).toBe(true);
+    }
+  });
+
+  it('places them at the extremes of the revealed bars', async () => {
+    await render({ settings: { ...DEFAULT_SETTINGS, replayHighLowLinesVisible: true } });
+    // The harness snapshot reveals three bars at p = 100, each h = p + 1, l = p - 1.
+    const [high, low] = referenceLines();
+    expect(high.price).toBe(101);
+    expect(low.price).toBe(99);
+  });
+
+  it('routes the lines toggle to the supplied settings updater', async () => {
+    const onUpdateSettings = vi.fn();
+    const { container } = await render({ onUpdateSettings });
+    await click(gear(container));
+    await click(container.querySelector('[data-replay-submenu-parent="lines"]')!);
+    await click(container.querySelector('[data-replay-menu-key="replayHighLowLinesVisible"]')!);
+    expect(onUpdateSettings).toHaveBeenCalledWith({ replayHighLowLinesVisible: true });
+  });
+
+  it('routes the labels toggle to the supplied settings updater', async () => {
+    const onUpdateSettings = vi.fn();
+    const { container } = await render({ onUpdateSettings });
+    await click(gear(container));
+    await click(container.querySelector('[data-replay-submenu-parent="labels"]')!);
+    await click(container.querySelector('[data-replay-menu-key="replayHighLowLabelsVisible"]')!);
+    expect(onUpdateSettings).toHaveBeenCalledWith({ replayHighLowLabelsVisible: true });
+  });
+
+  it('rebuilds nothing when the high/low settings change', async () => {
+    const view = await render();
+    await view.rerender({ settings: { ...DEFAULT_SETTINGS, replayHighLowLinesVisible: true } });
+    expect(chartMocks.createChart).toHaveBeenCalledTimes(1);
+    expect(chartMocks.chart.addSeries).toHaveBeenCalledTimes(1);
+  });
+
+  /* The reference pair must not touch the trading overlay's own primitives. */
+  it('leaves AVG and STOP unowned by this feature', async () => {
+    await render({ settings: { ...DEFAULT_SETTINGS, replayHighLowLinesVisible: true } });
+    const titles = chartMocks.series.createPriceLine.mock.calls
+      .map(([options]) => (options as Record<string, unknown>).title);
+    expect(titles.filter((title) => title === 'AVG')).toHaveLength(0);
+    expect(titles.filter((title) => title === 'STOP')).toHaveLength(0);
   });
 });

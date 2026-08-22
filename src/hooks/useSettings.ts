@@ -37,6 +37,7 @@ import type { SingletonRecord } from '@sync/record.js';
 import { notifyLocalMutation } from '@sync/syncEngine.js';
 import { reportLocalPersistenceFailure } from '@services/localPersistenceEvents.js';
 import { REPLAY_CANDLE_DEFAULTS } from '@calculations/replayAppearance.js';
+import { REPLAY_SCALE_DEFAULTS, type ReplayPriceScaleMode } from '@calculations/replayScaleDisplay.js';
 
 // ─── Types ───────────────────────────────────────────────────
 
@@ -76,6 +77,32 @@ export type AppSettings = {
   replayBorderDownColor: string;
   replayWickUpColor: string;
   replayWickDownColor: string;
+  /*
+   * Replay UX Refresh UX-5B — the five Replay price-scale DISPLAY preferences.
+   *
+   * Flat and top-level for exactly the reasons spelled out above; the shallow
+   * merge that makes that necessary has not changed. Nothing validates them
+   * here either — validation and per-field fallback live at the consumption
+   * boundary, in `@calculations/replayScaleDisplay.js`.
+   *
+   * Every one of these is a RENDERING option. None is read by any calculation,
+   * none transforms a bar, a fill or an execution price, and the relative modes
+   * leave `coordinateToPrice` returning absolute canonical prices.
+   */
+  replayPriceScaleMode: ReplayPriceScaleMode;
+  replayInvertScale: boolean;
+  replayAlignLabels: boolean;
+  replayLastValueVisible: boolean;
+  replayPriceLineVisible: boolean;
+  /*
+   * UX-5B targeted completion — the symbol-name label and the visible-range
+   * high/low reference lines. Flat, additive, and defaulting to `false`: they
+   * draw furniture the released chart never had, so an existing record must not
+   * gain it silently. Validation still lives in the resolver, not here.
+   */
+  replaySymbolNameLabelVisible: boolean;
+  replayHighLowLinesVisible: boolean;
+  replayHighLowLabelsVisible: boolean;
   /**
    * Future fields go here (theme, dateFormat, timezone, etc.).
    * Defined here so Phase 8+ can extend without touching storage keys.
@@ -91,6 +118,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   // authority (UX-4), and a literal here could silently drift from the one the
   // chart and the Quick Settings Reset both read.
   ...REPLAY_CANDLE_DEFAULTS,
+  // SPREAD for the same reason: UX-5B's released scale-display values have one
+  // authority, and the chart and the Quick Menu both read it.
+  ...REPLAY_SCALE_DEFAULTS,
 };
 
 // ─── Hook ────────────────────────────────────────────────────

@@ -18,6 +18,7 @@ import { FOCUS_LAYER_Z_INDEX, ReplayPage, type ReplayPageProps } from './Replay.
 import { REPLAY_CANDLE_DEFAULTS } from '@calculations/replayAppearance.js';
 import { REPLAY_ICON_BUTTON_SIZE_PX } from '@components/replay/ReplayControls.js';
 import { DEFAULT_SETTINGS } from '@hooks/useSettings.js';
+import { REPLAY_CANVAS_DEFAULTS } from '@calculations/replayCanvas.js';
 import {
   REPLAY_TIME_SCALE_RESERVE_PX, selectBarTargetCursor,
 } from '@calculations/replayWorkspace.js';
@@ -2035,11 +2036,13 @@ describe('ReplayPage — Full Chart Settings', () => {
     expect(container.querySelector(`#${id}`)?.textContent?.trim()).toBe('Chart settings');
   });
 
-  it('presents Symbol as the only category', async () => {
+  /* UX-5C-a — Canvas joined Symbol. The rail carries implemented categories
+     only, so this list grows exactly when a phase ships one. */
+  it('presents Symbol and Canvas as the categories', async () => {
     const { container } = await render();
     await openFullSettings(container);
     const tabs = Array.from(dialog(container)!.querySelectorAll<HTMLElement>('[role="tab"]'));
-    expect(tabs.map((tab) => tab.textContent?.trim())).toEqual(['Symbol']);
+    expect(tabs.map((tab) => tab.textContent?.trim())).toEqual(['Symbol', 'Canvas']);
   });
 
   it('shows the supplied settings in the dialog controls', async () => {
@@ -2431,5 +2434,99 @@ describe('ReplayPage — visible-range high/low', () => {
       .map(([options]) => (options as Record<string, unknown>).title);
     expect(titles.filter((title) => title === 'AVG')).toHaveLength(0);
     expect(titles.filter((title) => title === 'STOP')).toHaveLength(0);
+  });
+});
+
+/**
+ * UX-5C-a — THE CANVAS COMPOSITION BOUNDARY.
+ *
+ * `replayCanvas.test.ts` proves the resolver and `ReplayChart.test.tsx` proves
+ * the live-apply contract. What only this file can prove is that the PAGE is the
+ * one place the two meet: it resolves the persisted settings once and threads
+ * the result to the chart, with no second settings authority anywhere in the
+ * chain and no canvas literal restated in React.
+ */
+describe('ReplayPage — UX-5C-a canvas composition', () => {
+  const chartOptions = () => chartMocks.createChart.mock.calls[0][1] as Record<string, unknown>;
+  /** Only the canvas patches — `chart.applyOptions` also carries resize width. */
+  const canvasPatches = () => chartMocks.chart.applyOptions.mock.calls
+    .map(([options]) => options as Record<string, unknown>)
+    .filter((options) => 'layout' in options || 'grid' in options);
+
+  it('creates the chart with the released surface for a default record', async () => {
+    await render();
+    expect(chartOptions().layout)
+      .toEqual({ background: { type: 'solid', color: '#0D1421' }, textColor: '#C8D6E8' });
+    expect(chartOptions().grid).toEqual({
+      vertLines: { color: '#1A2535', visible: true },
+      horzLines: { color: '#1A2535', visible: true },
+    });
+  });
+
+  /* THE BACKWARD-COMPATIBILITY CASE, end to end: a record predating UX-5C-a
+     carries none of the six keys and must still build the released surface. */
+  it('creates the released surface from a record with no canvas keys at all', async () => {
+    // The keys to omit come from the authority, never a list restated here: a
+    // seventh canvas field would be dropped by this fixture automatically.
+    const legacy: Record<string, unknown> = { ...DEFAULT_SETTINGS };
+    for (const key of Object.keys(REPLAY_CANVAS_DEFAULTS)) delete legacy[key];
+    await render({ settings: legacy as unknown as typeof DEFAULT_SETTINGS });
+    expect(chartOptions().layout)
+      .toEqual({ background: { type: 'solid', color: '#0D1421' }, textColor: '#C8D6E8' });
+    expect(chartOptions().grid).toEqual({
+      vertLines: { color: '#1A2535', visible: true },
+      horzLines: { color: '#1A2535', visible: true },
+    });
+  });
+
+  it('creates the chart with a stored canvas colour', async () => {
+    await render({ settings: { ...DEFAULT_SETTINGS, replayCanvasBackground: '#0a0b0c' } });
+    expect(chartOptions().layout)
+      .toMatchObject({ background: { type: 'solid', color: '#0a0b0c' } });
+  });
+
+  it('resolves a malformed stored canvas colour to its released default', async () => {
+    await render({
+      settings: { ...DEFAULT_SETTINGS, replayCanvasBackground: 'not-a-colour' },
+    });
+    expect(chartOptions().layout)
+      .toMatchObject({ background: { type: 'solid', color: '#0D1421' } });
+  });
+
+  it('applies a changed canvas to the existing chart without rebuilding it', async () => {
+    const view = await render();
+    await view.rerender({ settings: { ...DEFAULT_SETTINGS, replayCanvasVertGridVisible: false } });
+    expect(canvasPatches().some((options) =>
+      (options.grid as { vertLines: { visible: boolean } }).vertLines.visible === false)).toBe(true);
+    expect(chartMocks.createChart).toHaveBeenCalledTimes(1);
+    expect(chartMocks.chart.addSeries).toHaveBeenCalledTimes(1);
+  });
+
+  /* The three option sets stay disjoint at the composition level too: a canvas
+     write reaches the CHART, never the series and never the price scale. */
+  it('carries no series or price-scale key in a canvas patch', async () => {
+    const view = await render();
+    await view.rerender({ settings: { ...DEFAULT_SETTINGS, replayCanvasTextColor: '#0a0b0c' } });
+    for (const patch of canvasPatches()) {
+      expect(Object.keys(patch).sort()).toEqual(['grid', 'layout']);
+    }
+  });
+
+  /* One authority: the dialog edits the same settings object the chart renders,
+     so what the Canvas swatch shows is what the chart was built from. The route
+     is restated locally rather than shared — gear -> More settings… is exactly
+     the released path, and the helper that spells it is describe-scoped. */
+  it('shows the chart\'s own canvas value in the dialog', async () => {
+    const { container } = await render({
+      settings: { ...DEFAULT_SETTINGS, replayCanvasBackground: '#0a0b0c' },
+    });
+    await click(container.querySelector<HTMLButtonElement>('button[aria-label="Chart settings"]')!);
+    await click(Array.from(container.querySelectorAll('button'))
+      .find((b) => b.textContent?.trim() === 'More settings…')!);
+    const tabs = Array.from(container.querySelectorAll<HTMLElement>('[role="tab"]'));
+    await click(tabs[1]);
+    expect(container
+      .querySelector<HTMLInputElement>('#replay-chart-settings-replayCanvasBackground')!.value)
+      .toBe('#0a0b0c');
   });
 });

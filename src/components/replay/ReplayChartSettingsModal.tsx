@@ -5,6 +5,10 @@ import { REPLAY_CANDLE_CONTROLS } from './ReplaySettings.js';
 import {
   REPLAY_CANDLE_DEFAULTS, resolveReplayCandleColor, type ReplayCandleColorKey,
 } from '@calculations/replayAppearance.js';
+import {
+  REPLAY_CANVAS_DEFAULTS, resolveReplayCanvasColor, resolveReplayCanvasVisible,
+  type ReplayCanvasColorKey, type ReplayCanvasSettingKey, type ReplayCanvasVisibleKey,
+} from '@calculations/replayCanvas.js';
 import { COLORS as C } from '@constants/lists.js';
 import type { AppSettings } from '@hooks/useSettings.js';
 
@@ -21,13 +25,17 @@ import type { AppSettings } from '@hooks/useSettings.js';
  * for the Quick Settings popover. That is what makes the two surfaces agree
  * without a line of synchronisation code — they are rendering one value.
  *
- * ── ONE CATEGORY, BECAUSE ONE IS IMPLEMENTED ───────────────────
- * The navigation is a real tablist rather than a heading, so a later phase adds
- * a tab by adding an entry to `CATEGORIES` and a branch to the panel. What it
- * deliberately does NOT contain is a disabled or placeholder tab for Canvas,
- * Scales, Status line, Trading, Replay, Timezone or Templates. A control that
- * cannot act is not a preview of a feature, it is a lie about one, so those tabs
- * appear when their phase implements them and not one commit earlier.
+ * ── ONLY IMPLEMENTED CATEGORIES, EVER ──────────────────────────
+ * The navigation is a real tablist rather than a heading, so a phase adds a tab
+ * by adding an entry to `CATEGORIES` and a branch to the panel. UX-5C-a is the
+ * first phase to spend that: Canvas joins Symbol, and Symbol is untouched.
+ *
+ * What this still deliberately does NOT contain is a disabled or placeholder tab
+ * for Scales, Status line, Trading, Replay, Timezone or Templates. A control
+ * that cannot act is not a preview of a feature, it is a lie about one, so those
+ * tabs appear when their phase implements them and not one commit earlier. For
+ * the same reason the Canvas panel carries exactly the six controls UX-5C-a
+ * implements — no crosshair, no font, no border, no status line.
  *
  * ── LIVE, LIKE EVERY OTHER SETTING IN THIS APPLICATION ─────────
  * Immediate-save. No OK, no Apply, no Cancel, no preview state, no
@@ -52,18 +60,29 @@ export interface ReplayChartSettingsModalProps {
    * no reference to it. See `focusChartSettingsGear`.
    */
   onClose: () => void;
-  /** The six stored colours. Raw as persisted — this surface resolves for display. */
-  settings: Pick<AppSettings, ReplayCandleColorKey>;
+  /**
+   * The stored values both categories render — six candle colours and six canvas
+   * fields. Raw as persisted; this surface resolves each for display through the
+   * owning authority, so a malformed record shows exactly what the chart draws.
+   */
+  settings: Pick<AppSettings, ReplayCandleColorKey | ReplayCanvasSettingKey>;
   /** `useSettings().updateSettings`, threaded down. One key per control edit. */
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
 }
 
 /**
- * The implemented categories, in navigation order. UX-5A ships exactly one.
- * A list of one rather than a hardcoded heading because the SHELL is the
- * deliverable of this phase and the next category must cost a data entry.
+ * The implemented categories, in navigation order. UX-5A shipped `symbol` and
+ * UX-5C-a adds `canvas` — which cost exactly the data entry the shell was built
+ * to make cheap, plus one panel branch.
+ *
+ * Symbol stays FIRST and stays selected on open: it is the category a user
+ * reaches for, and reordering it would move a control that has already been
+ * accepted.
  */
-const CATEGORIES = [{ id: 'symbol', label: 'Symbol' }] as const;
+const CATEGORIES = [
+  { id: 'symbol', label: 'Symbol' },
+  { id: 'canvas', label: 'Canvas' },
+] as const;
 
 type CategoryId = (typeof CATEGORIES)[number]['id'];
 
@@ -77,7 +96,31 @@ const panelId = (id: CategoryId) => `replay-chart-settings-panel-${id}`;
  * someone changes something unrelated, and `htmlFor` is what makes these
  * controls accessible at all.
  */
-const inputId = (key: ReplayCandleColorKey) => `replay-chart-settings-${key}`;
+const inputId = (key: ReplayCandleColorKey | ReplayCanvasSettingKey) => `replay-chart-settings-${key}`;
+
+/**
+ * The two Canvas SURFACE colours, in presentation order. A local list rather
+ * than one exported from `replayCanvas.ts`, because unlike the candle controls —
+ * which two surfaces render — these have exactly one consumer, and a shared
+ * constant with a single reader is indirection, not an authority. The KEYS and
+ * the DEFAULTS still come from the module; only these labels live here.
+ */
+const CANVAS_SURFACE_CONTROLS: ReadonlyArray<{ key: ReplayCanvasColorKey; label: string }> = [
+  { key: 'replayCanvasBackground', label: 'Background' },
+  { key: 'replayCanvasTextColor',  label: 'Text' },
+];
+
+/**
+ * The two grids, each carrying its own colour and its own visibility. One row
+ * per grid rather than four rows, because "vertical grid lines" is one idea the
+ * user is configuring and splitting it would double the row count for nothing.
+ */
+const CANVAS_GRID_CONTROLS: ReadonlyArray<{
+  label: string; colorKey: ReplayCanvasColorKey; visibleKey: ReplayCanvasVisibleKey;
+}> = [
+  { label: 'Vertical',   colorKey: 'replayCanvasVertGridColor', visibleKey: 'replayCanvasVertGridVisible' },
+  { label: 'Horizontal', colorKey: 'replayCanvasHorzGridColor', visibleKey: 'replayCanvasHorzGridVisible' },
+];
 
 /**
  * THE PANEL, and the whole of its responsive behaviour.
@@ -169,6 +212,21 @@ const SWATCH: CSSProperties = {
   cursor: 'pointer', flexShrink: 0,
 };
 
+/**
+ * The visibility box on a grid row. A NATIVE checkbox with a real associated
+ * label, for the same reason the swatch is native: it brings the platform's
+ * keyboard behaviour and its accessible role for free. Sized to sit beside the
+ * swatch without the row growing.
+ */
+const CHECKBOX: CSSProperties = {
+  width: 15, height: 15, margin: 0, accentColor: C.blue, cursor: 'pointer', flexShrink: 0,
+};
+
+/** The colour + visibility pair on a grid row, kept together at the row's end. */
+const ROW_CONTROLS: CSSProperties = {
+  display: 'flex', alignItems: 'center', gap: 10, flexShrink: 0,
+};
+
 const FOOTER: CSSProperties = { marginTop: 4 };
 
 /** Everything inside the panel a Tab press may land on. */
@@ -256,6 +314,49 @@ export function ReplayChartSettingsModal({
 
         <div id={panelId(category)} role="tabpanel" aria-labelledby={tabId(category)}
           data-replay-chart-settings-panel={category} style={CONTENT}>
+          {category === 'canvas' ? <>
+            <div style={GROUP_LABEL}>Canvas</div>
+            {CANVAS_SURFACE_CONTROLS.map(({ key, label }) => (
+              <div key={key} style={ROW}>
+                <label htmlFor={inputId(key)} style={LABEL}>{label}</label>
+                <input id={inputId(key)} type="color" style={SWATCH}
+                  data-replay-chart-settings-input={key}
+                  // The RESOLVED value, exactly as the Symbol swatches do it, so
+                  // a malformed persisted colour shows here as the released
+                  // default the chart is actually drawing.
+                  value={resolveReplayCanvasColor(key, settings[key])}
+                  onChange={(event) => onUpdateSettings({ [key]: event.target.value })} />
+              </div>
+            ))}
+            <div style={GROUP_LABEL}>Grid</div>
+            {CANVAS_GRID_CONTROLS.map(({ label, colorKey, visibleKey }) => (
+              <div key={colorKey} style={ROW}>
+                <label htmlFor={inputId(colorKey)} style={LABEL}>{label}</label>
+                <div style={ROW_CONTROLS}>
+                  <input id={inputId(colorKey)} type="color" style={SWATCH}
+                    data-replay-chart-settings-input={colorKey}
+                    value={resolveReplayCanvasColor(colorKey, settings[colorKey])}
+                    onChange={(event) => onUpdateSettings({ [colorKey]: event.target.value })} />
+                  <input id={inputId(visibleKey)} type="checkbox" style={CHECKBOX}
+                    data-replay-chart-settings-input={visibleKey}
+                    aria-label={`${label} grid lines visible`}
+                    checked={resolveReplayCanvasVisible(visibleKey, settings[visibleKey])}
+                    onChange={(event) => onUpdateSettings({ [visibleKey]: event.target.checked })} />
+                </div>
+              </div>
+            ))}
+            {/* SCOPED to this category's own six fields, exactly as Symbol's is
+                to its six. It spreads the one `REPLAY_CANVAS_DEFAULTS`, so it
+                can never disagree with what an unsaved record resolves to, and
+                it cannot touch a candle colour, a scale mode, a label, a line or
+                any other AppSettings value. */}
+            <div style={FOOTER}>
+              <Button size="sm" variant="secondary" fullWidth
+                onClick={() => onUpdateSettings({ ...REPLAY_CANVAS_DEFAULTS })}>
+                Reset this section
+              </Button>
+            </div>
+          </> : <>
           <div style={GROUP_LABEL}>Candles</div>
           {REPLAY_CANDLE_CONTROLS.map(({ key, label }) => (
             <div key={key} style={ROW}>
@@ -282,6 +383,7 @@ export function ReplayChartSettingsModal({
               Reset this section
             </Button>
           </div>
+          </>}
         </div>
       </div>
     </div>

@@ -27,6 +27,7 @@ import { EMPTY_OVERLAY, type MarkerClass, type OverlayMarker, type ReplayOverlay
 import type { HistoricalBar } from '@apptypes/marketData.js';
 import type { ReplayCandleAppearance } from '@calculations/replayAppearance.js';
 import type { ReplayScaleDisplay } from '@calculations/replayScaleDisplay.js';
+import type { ReplayCanvas } from '@calculations/replayCanvas.js';
 
 const chartMocks = vi.hoisted(() => {
   const setData = vi.fn();
@@ -1418,5 +1419,122 @@ describe('ReplayChart — UX-5B visible-range high/low', () => {
       .map(([options]) => (options as Record<string, unknown>).title);
     expect(titles.filter((title) => title === 'AVG')).toHaveLength(0);
     expect(titles.filter((title) => title === 'STOP')).toHaveLength(0);
+  });
+});
+
+/**
+ * UX-5C-a — THE CANVAS.
+ *
+ * Four chart-level options, applied with ONE `chart.applyOptions` call whose key
+ * set nobody else owns. What matters here is not that a colour arrives — it is
+ * that it arrives WITHOUT rebuilding anything and WITHOUT touching a key that
+ * carries trading meaning.
+ */
+describe('ReplayChart — UX-5C-a canvas', () => {
+  const canvasOf = (over: Partial<ReplayCanvas> = {}): ReplayCanvas => ({
+    layout: { background: { type: 'solid' as never, color: '#111111' }, textColor: '#222222' },
+    grid: {
+      vertLines: { color: '#333333', visible: false },
+      horzLines: { color: '#444444', visible: false },
+    },
+    ...over,
+  });
+  const chartOptions = () => chartMocks.createChart.mock.calls[0][1] as Record<string, unknown>;
+
+  it('creates the chart with the supplied canvas options', async () => {
+    await render({ canvas: canvasOf() });
+    expect(chartOptions().layout).toEqual(canvasOf().layout);
+    expect(chartOptions().grid).toEqual(canvasOf().grid);
+  });
+
+  /*
+   * DEFAULT PARITY — the reason this phase can ship without changing a pixel.
+   * A caller that supplies no canvas gets the RELEASED surface: the exact
+   * background, foreground and grid colour `PALETTE` held before UX-5C-a.
+   */
+  it('falls back to the released surface when none is supplied', async () => {
+    await render();
+    expect(chartOptions().layout)
+      .toEqual({ background: { type: 'solid', color: '#0D1421' }, textColor: NEUTRAL });
+    expect(chartOptions().grid).toEqual({
+      vertLines: { color: '#1A2535', visible: true },
+      horzLines: { color: '#1A2535', visible: true },
+    });
+  });
+
+  it('applies a changed canvas to the existing chart', async () => {
+    const view = await render();
+    chartMocks.applyOptions.mockClear();
+    await view.rerender({ canvas: canvasOf() });
+    expect(chartMocks.applyOptions)
+      .toHaveBeenCalledWith({ layout: canvasOf().layout, grid: canvasOf().grid });
+  });
+
+  /* THE LIFETIME GUARANTEE. A grid colour must not cost the user their chart. */
+  it('rebuilds nothing when the canvas changes', async () => {
+    const view = await render();
+    await view.rerender({ canvas: canvasOf() });
+    expect(chartMocks.createChart).toHaveBeenCalledTimes(1);
+    expect(chartMocks.chart.addSeries).toHaveBeenCalledTimes(1);
+    expect(chartMocks.createSeriesMarkers).toHaveBeenCalledTimes(1);
+    expect(chartMocks.remove).not.toHaveBeenCalled();
+  });
+
+  it('adds no subscription when the canvas changes', async () => {
+    const view = await render();
+    const before = chartMocks.subscribeVisibleLogicalRangeChange.mock.calls.length;
+    const sizeBefore = chartMocks.subscribeSizeChange.mock.calls.length;
+    await view.rerender({ canvas: canvasOf() });
+    expect(chartMocks.subscribeVisibleLogicalRangeChange.mock.calls).toHaveLength(before);
+    expect(chartMocks.subscribeSizeChange.mock.calls).toHaveLength(sizeBefore);
+  });
+
+  /*
+   * THE DISJOINTNESS GUARANTEE, stated for the third option set. The canvas
+   * effect calls `chart.applyOptions`; the candle colours, the title, the two
+   * series display flags and the price-scale mode do not. No key is shared, so
+   * no ordering between the four effects can silently undo one of them.
+   */
+  it('touches no series option and no price-scale option', async () => {
+    const view = await render();
+    chartMocks.seriesApplyOptions.mockClear();
+    chartMocks.priceScaleApplyOptions.mockClear();
+    await view.rerender({ canvas: canvasOf() });
+    expect(chartMocks.seriesApplyOptions).not.toHaveBeenCalled();
+    expect(chartMocks.priceScaleApplyOptions).not.toHaveBeenCalled();
+  });
+
+  it('writes exactly the layout and grid keys and nothing else', async () => {
+    const view = await render();
+    chartMocks.applyOptions.mockClear();
+    await view.rerender({ canvas: canvasOf() });
+    const patch = chartMocks.applyOptions.mock.calls[0][0] as Record<string, unknown>;
+    expect(Object.keys(patch).sort()).toEqual(['grid', 'layout']);
+  });
+
+  /*
+   * COLOUR ISOLATION — the guarantee section 8 of the authorization asks for.
+   * A recoloured canvas may not repaint anything that carries a MEANING, so the
+   * overlay's own primitives keep the released palette exactly.
+   */
+  it('leaves AVG and STOP on the released palette', async () => {
+    const overlay = overlayOf([], [
+      { kind: 'basis', price: 4815.5 }, { kind: 'stop', price: 4795 },
+    ] as ReplayOverlay['lines']);
+    const view = await render({ overlay });
+    chartMocks.createPriceLine.mockClear();
+    await view.rerender({ overlay, canvas: canvasOf() });
+    // Nothing was recreated at all, which is the strongest form of "not
+    // recoloured": the two lines the overlay built are still the ones on screen.
+    expect(chartMocks.createPriceLine).not.toHaveBeenCalled();
+    expect(chartMocks.removePriceLine).not.toHaveBeenCalled();
+  });
+
+  it('leaves execution markers on the released palette', async () => {
+    const overlay = overlayOf([marker('entry_long'), marker('entry_short')]);
+    const view = await render({ overlay });
+    await view.rerender({ overlay, canvas: canvasOf() });
+    const colors = lastMarkerArray().map((m) => (m as unknown as { color: string }).color);
+    expect(colors).toEqual([LONG, SHORT]);
   });
 });

@@ -13,6 +13,7 @@ import { resolveReplayCandleAppearance } from '@calculations/replayAppearance.js
 import {
   formatReplaySeriesTitle, resolveReplayScaleDisplay,
 } from '@calculations/replayScaleDisplay.js';
+import { resolveReplayCanvas } from '@calculations/replayCanvas.js';
 import {
   isStepBackEnabled, lastRevealedClose, roundPriceToTick, selectBarTargetCursor,
 } from '@calculations/replayWorkspace.js';
@@ -366,6 +367,20 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
    */
   const scaleDisplay = useMemo(() => resolveReplayScaleDisplay(settings), [settings]);
   /*
+   * UX-5C-a — the CANVAS composition boundary, the third built this way.
+   *
+   * Same shape, same reasons: the page supplies the persisted settings, the
+   * resolver owns validation, per-field fallback and the mapping onto `layout` /
+   * `grid`, and the memo on `settings` keeps the chart's live `applyOptions`
+   * effect from firing on an unrelated re-render.
+   *
+   * There is no second settings authority anywhere in this chain. This value and
+   * the Full Settings Canvas category read the ONE `settings` object the app
+   * already threads down, and every edit leaves through the same
+   * `onUpdateSettings`.
+   */
+  const canvas = useMemo(() => resolveReplayCanvas(settings), [settings]);
+  /*
    * UX-5B targeted completion — the SERIES TITLE the chart renders.
    *
    * The page is the only place that holds both halves: the resolved preference
@@ -474,7 +489,8 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
           <ReplayChart bars={snapshot.bars} overlay={overlay} onContextRequest={workspace.openContextRequest}
             selectBarActive={workspace.selectBarActive} onSelectBar={selectRenderedBar} fillHeight={focusMode}
             onRightScaleWidthChange={setRightScaleWidthPx} appearance={appearance}
-            scaleDisplay={scaleDisplay} autoScaleRef={autoScaleRef} seriesTitle={seriesTitle} />
+            scaleDisplay={scaleDisplay} autoScaleRef={autoScaleRef} seriesTitle={seriesTitle}
+            canvas={canvas} />
           <ReplayQuickTrade sessions={sessions}
             orderQuantityText={workspace.orderQuantityText}
             onOrderQuantityTextChange={workspace.setOrderQuantityText}

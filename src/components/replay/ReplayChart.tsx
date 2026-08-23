@@ -1,6 +1,6 @@
 import { useEffect, useRef, type MutableRefObject } from 'react';
 import {
-  CandlestickSeries, ColorType, createChart, createSeriesMarkers, LineStyle,
+  CandlestickSeries, createChart, createSeriesMarkers, LineStyle,
   type IChartApi, type IPriceLine, type ISeriesApi, type ISeriesMarkersPluginApi, type LineWidth,
   type MouseEventParams, type SeriesMarker, type Time, type UTCTimestamp,
 } from 'lightweight-charts';
@@ -15,6 +15,7 @@ import {
 import {
   resolveReplayVisibleExtremes, type ReplayLogicalRange,
 } from '@calculations/replayVisibleExtremes.js';
+import { resolveReplayCanvas, type ReplayCanvas } from '@calculations/replayCanvas.js';
 import type { HistoricalBar } from '@apptypes/marketData.js';
 
 /**
@@ -47,9 +48,30 @@ import type { HistoricalBar } from '@apptypes/marketData.js';
  * the library keeps returning ABSOLUTE canonical prices from `coordinateToPrice`
  * in every mode, so the context menu, Copy Price, the clicked-price initial stop
  * and Go To This Bar are unaffected by the axis the user chose to read.
+ *
+ * ── UX-5C-a — WHAT ELSE BECAME CONFIGURABLE ────────────────────
+ * Four CHART-LEVEL options arrive as `canvas`: the plot background, the axis
+ * text colour and the two grids' colour and visibility. They reach
+ * `chart.applyOptions` under `layout` and `grid` and nowhere else, so they are
+ * disjoint from the series options above AND from the price-scale options above
+ * that — three effects, three APIs, no shared key.
+ *
+ * They cannot recolour anything with a MEANING. Execution markers, AVG, STOP and
+ * the H/L reference lines all paint from `PALETTE`, which no longer holds a
+ * canvas colour at all; the scissors cursor keeps its own fixed stroke. So a
+ * user changing the background changes the surface the data is drawn on, and
+ * nothing about what the data says.
  */
 const PALETTE = {
-  background: '#0D1421', grid: '#1A2535',
+  /*
+   * UX-5C-a — `background` and `grid` ARE NO LONGER HERE.
+   *
+   * They were the only two entries in this object that described the PLOT
+   * SURFACE rather than a trading meaning, and they are now user-configurable.
+   * Their released values moved — not copied — to `REPLAY_CANVAS_DEFAULTS`, so
+   * this object holds exactly the colours that carry semantics and that UX-5C-a
+   * therefore must not be able to change.
+   */
   /** Released candle colours, reused as the long / short-and-risk semantics. */
   long: '#22C55E', short: '#EF4444',
   /** Released chart foreground, reused as the neutral exit / basis tone. */
@@ -134,8 +156,16 @@ const LOW_STYLE: PriceLineStyle = {
  *
  * Geometry is the accepted `REPLAY_ICONS.selectBar` path scaled 16 -> 24. The
  * blades cross at (12, 11.6), which is the hotspot: the point that "cuts" is the
- * point the user is aiming with. The stroke is the released chart foreground
- * spelled literally, because the plot behind it is always PALETTE.background.
+ * point the user is aiming with.
+ *
+ * UX-5C-a — THE STROKE IS A FIXED LITERAL, AND STAYS ONE. It was chosen against
+ * the released dark plot, which a user may now recolour. Coupling it to
+ * `replayCanvasTextColor` was considered and deliberately rejected: a CSS cursor
+ * is a static encoded data URI, so tracking a live setting would mean rebuilding
+ * and re-encoding an SVG on every colour change, and the chart text colour is
+ * not a cursor colour in any case. Poor contrast against an unusual background
+ * is an accepted limitation of this minimal checkpoint; no contrast management
+ * exists anywhere in this component and none is introduced here.
  */
 const SCISSORS_SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"'
   + ' fill="none" stroke="#C8D6E8" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">'
@@ -277,6 +307,21 @@ export interface ReplayChartProps {
    * objects, so `title` stays disjoint from both.
    */
   seriesTitle?: string;
+  /**
+   * Replay UX Refresh UX-5C-a — the CANVAS options, already resolved and
+   * validated by `@calculations/replayCanvas.js`.
+   *
+   * PRESENTATION IN, exactly like `appearance` and `scaleDisplay`. This
+   * component never reads a setting, never touches storage and never validates a
+   * colour: the page owns application state and hands down one already-decided
+   * object.
+   *
+   * Optional, defaulting to the RELEASED canvas. As with its two siblings, that
+   * default is not a fallback for a missing decision — it is the same object the
+   * resolver produces from an empty record, so a caller that supplies nothing
+   * gets precisely the released chart surface.
+   */
+  canvas?: ReplayCanvas;
 }
 
 const NORMAL_CHART_HEIGHT = 520;
@@ -292,6 +337,9 @@ const RELEASED_APPEARANCE = resolveReplayCandleAppearance({});
 
 /** The released scale display, resolved ONCE at module scope — see above. */
 const RELEASED_SCALE_DISPLAY = resolveReplayScaleDisplay({});
+
+/** The released canvas, resolved ONCE at module scope — see above. */
+const RELEASED_CANVAS = resolveReplayCanvas({});
 
 /** The price scale UX-5B controls. UX-5C3 owns making this side configurable. */
 const PRICE_SCALE_ID = 'right';
@@ -348,6 +396,7 @@ export function ReplayChart({
   bars, overlay, onContextRequest, selectBarActive = false, onSelectBar, fillHeight = false,
   onRightScaleWidthChange, appearance = RELEASED_APPEARANCE,
   scaleDisplay = RELEASED_SCALE_DISPLAY, autoScaleRef, seriesTitle = '',
+  canvas = RELEASED_CANVAS,
 }: ReplayChartProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -463,6 +512,29 @@ export function ReplayChart({
     seriesRef.current?.applyOptions({ title: seriesTitle });
   }, [seriesTitle]);
   /*
+   * UX-5C-a — LIVE CANVAS, built exactly like the two effects above and for the
+   * same reasons: hold it in a ref so the mount effect can read it at creation
+   * time, then apply it in place on every later change. It is deliberately
+   * ABSENT from that effect's dependencies — adding it would destroy and rebuild
+   * the chart, the series, the marker plugin, AVG, STOP, both H/L reference
+   * lines and every subscription because a user picked a grid colour.
+   *
+   * ONE APPLY, ONE API, AND A KEY SET NOBODY ELSE OWNS. `layout` and `grid` are
+   * CHART options, so this is `chart.applyOptions` — not the series call the
+   * candle colours and the title use, and not the price-scale call the UX-5B
+   * display uses. No ordering between the four effects can matter because no two
+   * of them write the same key.
+   *
+   * The `?.` is the MOUNT case, stated once, exactly as above: on first render
+   * the chart does not exist yet and `createChart` below carries these same
+   * values, so nothing is applied twice.
+   */
+  const canvasRef = useRef(canvas);
+  useEffect(() => {
+    canvasRef.current = canvas;
+    chartRef.current?.applyOptions({ layout: canvas.layout, grid: canvas.grid });
+  }, [canvas]);
+  /*
    * UX-5B — the high/low VISIBILITY settings. The values themselves come from the
    * range subscription; this effect only republishes the two booleans and asks
    * for a redraw, so toggling a setting never touches the chart's lifetime.
@@ -490,8 +562,11 @@ export function ReplayChart({
     if (container === null) return;
     const chart: IChartApi = createChart(container, {
       height: NORMAL_CHART_HEIGHT,
-      layout: { background: { type: ColorType.Solid, color: PALETTE.background }, textColor: PALETTE.neutral },
-      grid: { vertLines: { color: PALETTE.grid }, horzLines: { color: PALETTE.grid } },
+      // UX-5C-a — the SAME resolved object the update effect applies, so first
+      // paint and every later change come from one source and cannot drift.
+      // Read from the ref because this effect must stay `[]`-dependent.
+      layout: canvasRef.current.layout,
+      grid: canvasRef.current.grid,
       // UX-5B — the SAME resolved object the update effect applies, so first
       // paint and every later change come from one source and cannot drift.
       // Read from the ref because this effect must stay `[]`-dependent.

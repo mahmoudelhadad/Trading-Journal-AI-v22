@@ -24,6 +24,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createSyncMetadata } from '@sync/record.js';
 import { REPLAY_CANDLE_DEFAULTS } from '@calculations/replayAppearance.js';
 import { REPLAY_SCALE_DEFAULTS } from '@calculations/replayScaleDisplay.js';
+import { REPLAY_CANVAS_DEFAULTS } from '@calculations/replayCanvas.js';
 
 const storageMocks = vi.hoisted(() => ({
   loadSettings: vi.fn(async (): Promise<unknown> => null),
@@ -430,5 +431,124 @@ describe('useSettings — UX-5B targeted completion updates', () => {
       replayHighLowLinesVisible: false,
       replayHighLowLabelsVisible: false,
     });
+  });
+});
+
+/**
+ * Replay UX Refresh UX-5C-a — the six CANVAS fields.
+ *
+ * Every default here reproduces what the released chart already drew, so unlike
+ * the three opt-in fields above, a pre-UX-5C-a record must gain them and look
+ * IDENTICAL. That is the whole backward-compatibility claim of this phase, and
+ * this block is where it is proven at the storage boundary.
+ */
+describe('useSettings — UX-5C-a canvas defaults', () => {
+  it('carries the released canvas in DEFAULT_SETTINGS', () => {
+    expect(DEFAULT_SETTINGS).toMatchObject(REPLAY_CANVAS_DEFAULTS);
+  });
+
+  it('keeps the candle colours and the scale display alongside them', () => {
+    expect(DEFAULT_SETTINGS).toMatchObject(REPLAY_CANDLE_DEFAULTS);
+    expect(DEFAULT_SETTINGS).toMatchObject(REPLAY_SCALE_DEFAULTS);
+  });
+
+  it('hydrates a brand-new user with every canvas field', async () => {
+    storageMocks.loadSettings.mockResolvedValue(null);
+    const hook = await mountHook();
+    expect(hook.settings()).toMatchObject(REPLAY_CANVAS_DEFAULTS);
+  });
+});
+
+describe('useSettings — old saved records (UX-5C-a backward compatibility)', () => {
+  /* THE PIXEL-EQUIVALENCE CASE. A record holding everything UX-5B knew about
+     and none of the canvas keys must hydrate to the released surface. */
+  it('gives a pre-UX-5C-a record every canvas default', async () => {
+    storageMocks.loadSettings.mockResolvedValue(storedRecord({
+      currency: '€', riskPercent: 2.5, ...REPLAY_CANDLE_DEFAULTS, ...REPLAY_SCALE_DEFAULTS,
+    }));
+    const hook = await mountHook();
+    expect(hook.settings()).toMatchObject(REPLAY_CANVAS_DEFAULTS);
+  });
+
+  it('preserves that record\'s own values while defaulting the new ones', async () => {
+    storageMocks.loadSettings.mockResolvedValue(storedRecord({
+      currency: '€', replayUpColor: '#00FF00', replayPriceScaleMode: 'logarithmic',
+    }));
+    const hook = await mountHook();
+    expect(hook.settings().currency).toBe('€');
+    expect(hook.settings().replayUpColor).toBe('#00FF00');
+    expect(hook.settings().replayPriceScaleMode).toBe('logarithmic');
+    expect(hook.settings().replayCanvasBackground).toBe(REPLAY_CANVAS_DEFAULTS.replayCanvasBackground);
+  });
+
+  it('lets a saved canvas colour override its default', async () => {
+    storageMocks.loadSettings.mockResolvedValue(storedRecord({ replayCanvasBackground: '#101010' }));
+    const hook = await mountHook();
+    expect(hook.settings().replayCanvasBackground).toBe('#101010');
+  });
+
+  it('defaults the siblings of a single saved canvas field', async () => {
+    storageMocks.loadSettings.mockResolvedValue(storedRecord({ replayCanvasVertGridVisible: false }));
+    const hook = await mountHook();
+    expect(hook.settings().replayCanvasVertGridVisible).toBe(false);
+    expect(hook.settings().replayCanvasHorzGridVisible).toBe(true);
+    expect(hook.settings().replayCanvasTextColor).toBe(REPLAY_CANVAS_DEFAULTS.replayCanvasTextColor);
+  });
+
+  /* Validation is the resolver's job, not the hook's — see the UX-4 note above. */
+  it('hydrates a malformed stored canvas colour verbatim, leaving fallback to the resolver', async () => {
+    storageMocks.loadSettings.mockResolvedValue(storedRecord({ replayCanvasBackground: 'teal' }));
+    const hook = await mountHook();
+    expect(hook.settings().replayCanvasBackground).toBe('teal');
+  });
+});
+
+describe('useSettings — one-key canvas updates', () => {
+  it('exposes a new canvas colour to consumers immediately', async () => {
+    const hook = await mountHook();
+    await hook.run((state) => state.updateSettings({ replayCanvasBackground: '#101010' }));
+    expect(hook.settings().replayCanvasBackground).toBe('#101010');
+  });
+
+  it('keeps the two grid visibilities independent', async () => {
+    const hook = await mountHook();
+    await hook.run((state) => state.updateSettings({ replayCanvasVertGridVisible: false }));
+    expect(hook.settings().replayCanvasVertGridVisible).toBe(false);
+    expect(hook.settings().replayCanvasHorzGridVisible).toBe(true);
+  });
+
+  it('leaves the candle colours and the scale display untouched', async () => {
+    const hook = await mountHook();
+    await hook.run((state) => state.updateSettings({ replayCanvasTextColor: '#101010' }));
+    expect(hook.settings()).toMatchObject(REPLAY_CANDLE_DEFAULTS);
+    expect(hook.settings()).toMatchObject(REPLAY_SCALE_DEFAULTS);
+  });
+
+  it('leaves currency and default risk % untouched', async () => {
+    const hook = await mountHook();
+    await hook.run((state) => state.updateSettings({ replayCanvasHorzGridColor: '#101010' }));
+    expect(hook.settings().currency).toBe(DEFAULT_SETTINGS.currency);
+    expect(hook.settings().riskPercent).toBe(DEFAULT_SETTINGS.riskPercent);
+  });
+
+  /* The Canvas category's Reset, at the hook: six keys in, six keys changed. */
+  it('restores exactly the canvas defaults from a section-reset patch', async () => {
+    const hook = await mountHook();
+    await hook.run((state) => state.updateSettings({
+      replayCanvasBackground: '#101010', replayCanvasVertGridVisible: false,
+      replayUpColor: '#00FF00', replayPriceScaleMode: 'logarithmic',
+    }));
+    await hook.run((state) => state.updateSettings({ ...REPLAY_CANVAS_DEFAULTS }));
+    expect(hook.settings()).toMatchObject(REPLAY_CANVAS_DEFAULTS);
+    // The unrelated values the user set survive their own category's reset.
+    expect(hook.settings().replayUpColor).toBe('#00FF00');
+    expect(hook.settings().replayPriceScaleMode).toBe('logarithmic');
+  });
+
+  it('returns the canvas to its defaults on a global reset', async () => {
+    const hook = await mountHook();
+    await hook.run((state) => state.updateSettings({ replayCanvasBackground: '#101010' }));
+    await hook.run((state) => state.resetSettings());
+    expect(hook.settings()).toMatchObject(REPLAY_CANVAS_DEFAULTS);
   });
 });

@@ -38,6 +38,7 @@ import { notifyLocalMutation } from '@sync/syncEngine.js';
 import { reportLocalPersistenceFailure } from '@services/localPersistenceEvents.js';
 import { REPLAY_CANDLE_DEFAULTS } from '@calculations/replayAppearance.js';
 import { REPLAY_SCALE_DEFAULTS, type ReplayPriceScaleMode } from '@calculations/replayScaleDisplay.js';
+import { REPLAY_CANVAS_DEFAULTS } from '@calculations/replayCanvas.js';
 
 // ─── Types ───────────────────────────────────────────────────
 
@@ -103,6 +104,30 @@ export type AppSettings = {
   replaySymbolNameLabelVisible: boolean;
   replayHighLowLinesVisible: boolean;
   replayHighLowLabelsVisible: boolean;
+  /*
+   * Replay UX Refresh UX-5C-a — the six Replay CANVAS preferences.
+   *
+   * Flat and top-level for exactly the reasons spelled out above; the shallow
+   * merge that makes that necessary has not changed. Nothing validates them here
+   * either — validation and per-field fallback live at the consumption boundary,
+   * in `@calculations/replayCanvas.js`.
+   *
+   * Every one of these describes the PLOT SURFACE — the background, the axis
+   * text and the two grids. None is read by any calculation, none transforms a
+   * bar, a fill or an execution price, and none can reach a candle colour, an
+   * execution marker, AVG, STOP or the H/L reference lines: those are series
+   * options and chart primitives painted from a separate hardcoded palette.
+   *
+   * Unlike the three UX-5B reference fields, every default here reproduces what
+   * the released chart already drew, so a stored record written before these
+   * existed renders pixel-identically.
+   */
+  replayCanvasBackground: string;
+  replayCanvasTextColor: string;
+  replayCanvasVertGridColor: string;
+  replayCanvasVertGridVisible: boolean;
+  replayCanvasHorzGridColor: string;
+  replayCanvasHorzGridVisible: boolean;
   /**
    * Future fields go here (theme, dateFormat, timezone, etc.).
    * Defined here so Phase 8+ can extend without touching storage keys.
@@ -121,6 +146,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
   // SPREAD for the same reason: UX-5B's released scale-display values have one
   // authority, and the chart and the Quick Menu both read it.
   ...REPLAY_SCALE_DEFAULTS,
+  // SPREAD for the same reason a third time: UX-5C-a's released canvas values
+  // have one authority, and the chart and the Canvas category's Reset both read
+  // it. These four colours are no longer written down inside `ReplayChart`.
+  ...REPLAY_CANVAS_DEFAULTS,
 };
 
 // ─── Hook ────────────────────────────────────────────────────

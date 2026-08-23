@@ -2,13 +2,13 @@
 /**
  * components/replay/ReplayChartSettingsModal.test.tsx
  *
- * Replay UX Refresh UX-5A — the Full Chart Settings dialog, in isolation.
+ * Replay UX Refresh UX-5A / UX-5C-a — the Full Chart Settings dialog, in isolation.
  *
  * WHAT THIS PROVES: the dialog's own contract — that it is a real dialog with a
- * real accessible name, that it presents ONE implemented category and no
- * placeholder for an unimplemented one, that each of the six controls names and
- * edits the correct existing field, that Reset is scoped to those six, that all
- * three dismissals work, and that Tab cannot leave it.
+ * real accessible name, that it presents exactly the TWO implemented categories
+ * and no placeholder for an unimplemented one, that each control names and edits
+ * the correct existing field, that each Reset is scoped to its own category's
+ * fields, that all three dismissals work, and that Tab cannot leave it.
  *
  * WHAT IT DELIBERATELY DOES NOT PROVE: how any of it looks, that the surface is
  * reachable from the gear, or what happens to Focus — those are composition
@@ -21,19 +21,45 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ReplayChartSettingsModal } from './ReplayChartSettingsModal.js';
 import { REPLAY_CANDLE_DEFAULTS, type ReplayCandleColorKey } from '@calculations/replayAppearance.js';
+import {
+  REPLAY_CANVAS_DEFAULTS, type ReplayCanvasColorKey, type ReplayCanvasSettingKey,
+  type ReplayCanvasVisibleKey,
+} from '@calculations/replayCanvas.js';
 import type { AppSettings } from '@hooks/useSettings.js';
 
 const roots: Array<{ root: Root; container: HTMLElement }> = [];
 
-/** Six distinct stored colours, none of them a default — see ReplaySettings.test. */
-const STORED: Pick<AppSettings, ReplayCandleColorKey> = {
+/**
+ * Twelve distinct stored values, none of them a default — see ReplaySettings.test.
+ * Both grids are stored HIDDEN precisely because both default to visible, so a
+ * checkbox that ignored its stored value would read `true` and pass anyway.
+ */
+const STORED: Pick<AppSettings, ReplayCandleColorKey | ReplayCanvasSettingKey> = {
   replayUpColor:         '#010101',
   replayBorderUpColor:   '#020202',
   replayWickUpColor:     '#030303',
   replayDownColor:       '#040404',
   replayBorderDownColor: '#050505',
   replayWickDownColor:   '#060606',
+  replayCanvasBackground:      '#070707',
+  replayCanvasTextColor:       '#080808',
+  replayCanvasVertGridColor:   '#090909',
+  replayCanvasVertGridVisible: false,
+  replayCanvasHorzGridColor:   '#0a0a0a',
+  replayCanvasHorzGridVisible: false,
 };
+
+/** Label -> the settings key it must own, for the two Canvas surface colours. */
+const CANVAS_SURFACE_CONTRACT: ReadonlyArray<[string, ReplayCanvasColorKey]> = [
+  ['Background', 'replayCanvasBackground'],
+  ['Text',       'replayCanvasTextColor'],
+];
+
+/** Label -> the colour and visibility keys the row must own, for the two grids. */
+const CANVAS_GRID_CONTRACT: ReadonlyArray<[string, ReplayCanvasColorKey, ReplayCanvasVisibleKey]> = [
+  ['Vertical',   'replayCanvasVertGridColor', 'replayCanvasVertGridVisible'],
+  ['Horizontal', 'replayCanvasHorzGridColor', 'replayCanvasHorzGridVisible'],
+];
 
 /** Label -> the settings key it must own. The frozen UX-4 order and names. */
 const CONTROL_CONTRACT: ReadonlyArray<[string, ReplayCandleColorKey]> = [
@@ -144,27 +170,29 @@ describe('ReplayChartSettingsModal — dialog semantics', () => {
 /**
  * THE NO-PLACEHOLDER CONTRACT.
  *
- * UX-5A implements one category. A disabled or empty tab for a later phase would
- * be a control that cannot act — a promise rendered as a feature — so the
- * navigation carries exactly what exists today and grows when a phase ships.
+ * UX-5A implemented one category and UX-5C-a implements the second. A disabled
+ * or empty tab for a later phase would be a control that cannot act — a promise
+ * rendered as a feature — so the navigation carries exactly what exists today
+ * and grows when a phase ships. Canvas left the deferred list by being BUILT.
  */
 describe('ReplayChartSettingsModal — categories', () => {
-  it('presents exactly one category', async () => {
+  it('presents exactly two categories', async () => {
     const { container } = await render();
-    expect(tabs(container)).toHaveLength(1);
+    expect(tabs(container)).toHaveLength(2);
   });
 
-  it('names it Symbol', async () => {
+  it('names them Symbol and Canvas, in that order', async () => {
     const { container } = await render();
-    expect(tabs(container)[0].textContent?.trim()).toBe('Symbol');
+    expect(tabs(container).map((tab) => tab.textContent?.trim())).toEqual(['Symbol', 'Canvas']);
   });
 
-  it('selects it', async () => {
+  it('selects Symbol on open, exactly as before', async () => {
     const { container } = await render();
     expect(tabs(container)[0].getAttribute('aria-selected')).toBe('true');
+    expect(tabs(container)[1].getAttribute('aria-selected')).toBe('false');
   });
 
-  it('gives it a panel it actually controls', async () => {
+  it('gives Symbol a panel it actually controls', async () => {
     const { container } = await render();
     const controls = tabs(container)[0].getAttribute('aria-controls')!;
     const panel = container.querySelector(`#${controls}`)!;
@@ -172,7 +200,7 @@ describe('ReplayChartSettingsModal — categories', () => {
     expect(panel.querySelectorAll('input[type="color"]')).toHaveLength(6);
   });
 
-  it.each(['Canvas', 'Scales', 'Status line', 'Trading', 'Replay', 'Timezone', 'Templates'])(
+  it.each(['Scales', 'Status line', 'Trading', 'Replay', 'Timezone', 'Templates'])(
     'renders no placeholder for %s', async (name) => {
       const { container } = await render();
       expect(container.textContent).not.toContain(name);
@@ -247,6 +275,144 @@ describe('ReplayChartSettingsModal — Reset this section', () => {
     await click(resetButton(container)!);
     expect(Object.keys(onUpdateSettings.mock.calls[0][0]).sort())
       .toEqual(Object.keys(REPLAY_CANDLE_DEFAULTS).sort());
+  });
+});
+
+/**
+ * UX-5C-a — THE CANVAS CATEGORY.
+ *
+ * Same contract as Symbol's, proven the same way: the panel switches, every
+ * control names and edits the correct existing field, a malformed stored value
+ * reads as its own released default, one edit writes one key, and Reset is
+ * scoped to this category's six and nothing else.
+ */
+async function openCanvas() {
+  const view = await render();
+  await click(tabs(view.container)[1]);
+  return view;
+}
+
+const checkboxes = (c: HTMLElement) =>
+  Array.from(c.querySelectorAll<HTMLInputElement>('input[type="checkbox"]'));
+
+describe('ReplayChartSettingsModal — Canvas category', () => {
+  it('switches the panel to Canvas and deselects Symbol', async () => {
+    const { container } = await openCanvas();
+    expect(tabs(container)[1].getAttribute('aria-selected')).toBe('true');
+    expect(tabs(container)[0].getAttribute('aria-selected')).toBe('false');
+    expect(container.querySelector('[data-replay-chart-settings-panel="canvas"]')).not.toBeNull();
+  });
+
+  it('renders exactly four colour inputs and two checkboxes', async () => {
+    const { container } = await openCanvas();
+    expect(swatches(container)).toHaveLength(4);
+    expect(checkboxes(container)).toHaveLength(2);
+  });
+
+  it('presents them in the authorized order, under the authorized names', async () => {
+    const { container } = await openCanvas();
+    expect(swatches(container).map((input) => labelTextFor(container, input)))
+      .toEqual(['Background', 'Text', 'Vertical', 'Horizontal']);
+  });
+
+  /* The Symbol category is untouched by this phase and must still be reachable. */
+  it('returns to the six candle controls when Symbol is chosen again', async () => {
+    const { container } = await openCanvas();
+    await click(tabs(container)[0]);
+    expect(swatches(container)).toHaveLength(6);
+    expect(checkboxes(container)).toHaveLength(0);
+  });
+
+  it.each(CANVAS_SURFACE_CONTRACT)('shows %s the stored value of %s', async (_label, key) => {
+    const { container } = await openCanvas();
+    expect(container.querySelector<HTMLInputElement>(`#replay-chart-settings-${key}`)!.value)
+      .toBe(STORED[key]);
+  });
+
+  it.each(CANVAS_GRID_CONTRACT)('shows %s the stored colour and stored visibility',
+    async (_label, colorKey, visibleKey) => {
+      const { container } = await openCanvas();
+      expect(container.querySelector<HTMLInputElement>(`#replay-chart-settings-${colorKey}`)!.value)
+        .toBe(STORED[colorKey]);
+      expect(container.querySelector<HTMLInputElement>(`#replay-chart-settings-${visibleKey}`)!.checked)
+        .toBe(STORED[visibleKey]);
+    });
+
+  it('shows a malformed stored canvas colour as its released default', async () => {
+    const view = await render({
+      settings: { ...STORED, replayCanvasBackground: 'not-a-colour' as string },
+    });
+    await click(tabs(view.container)[1]);
+    expect(view.container
+      .querySelector<HTMLInputElement>('#replay-chart-settings-replayCanvasBackground')!.value)
+      .toBe(REPLAY_CANVAS_DEFAULTS.replayCanvasBackground.toLowerCase());
+  });
+
+  it('shows a malformed stored visibility as its released default', async () => {
+    const view = await render({
+      settings: { ...STORED, replayCanvasVertGridVisible: 'yes' as unknown as boolean },
+    });
+    await click(tabs(view.container)[1]);
+    expect(view.container
+      .querySelector<HTMLInputElement>('#replay-chart-settings-replayCanvasVertGridVisible')!.checked)
+      .toBe(REPLAY_CANVAS_DEFAULTS.replayCanvasVertGridVisible);
+  });
+
+  it('renders no disabled control', async () => {
+    const { container } = await openCanvas();
+    expect(container.querySelectorAll('[disabled]')).toHaveLength(0);
+  });
+
+  /* The authorized scope is six controls. Nothing from a later phase leaked in. */
+  it.each(['Crosshair', 'Magnet', 'Font', 'Border', 'Status', 'Volume', 'Precision'])(
+    'exposes no %s control', async (name) => {
+      const { container } = await openCanvas();
+      expect(container.textContent).not.toContain(name);
+    });
+});
+
+describe('ReplayChartSettingsModal — Canvas writes one key per edit', () => {
+  it.each(CANVAS_SURFACE_CONTRACT)('%s writes only %s', async (_label, key) => {
+    const { container, onUpdateSettings } = await openCanvas();
+    await setColor(container.querySelector<HTMLInputElement>(`#replay-chart-settings-${key}`)!, '#0a0b0c');
+    expect(onUpdateSettings).toHaveBeenCalledTimes(1);
+    expect(onUpdateSettings).toHaveBeenCalledWith({ [key]: '#0a0b0c' });
+  });
+
+  it.each(CANVAS_GRID_CONTRACT)('%s grid colour writes only %s', async (_label, colorKey) => {
+    const { container, onUpdateSettings } = await openCanvas();
+    await setColor(container.querySelector<HTMLInputElement>(`#replay-chart-settings-${colorKey}`)!, '#0a0b0c');
+    expect(onUpdateSettings).toHaveBeenCalledTimes(1);
+    expect(onUpdateSettings).toHaveBeenCalledWith({ [colorKey]: '#0a0b0c' });
+  });
+
+  /* Stored false, so the toggle must write true — never a hardcoded value. */
+  it.each(CANVAS_GRID_CONTRACT)('%s visibility writes only %s, negated',
+    async (_label, _colorKey, visibleKey) => {
+      const { container, onUpdateSettings } = await openCanvas();
+      await click(container.querySelector<HTMLInputElement>(`#replay-chart-settings-${visibleKey}`)!);
+      expect(onUpdateSettings).toHaveBeenCalledTimes(1);
+      expect(onUpdateSettings).toHaveBeenCalledWith({ [visibleKey]: true });
+    });
+});
+
+describe('ReplayChartSettingsModal — Canvas Reset this section', () => {
+  it('restores exactly the six released canvas defaults', async () => {
+    const { container, onUpdateSettings } = await openCanvas();
+    await click(resetButton(container)!);
+    expect(onUpdateSettings).toHaveBeenCalledWith({ ...REPLAY_CANVAS_DEFAULTS });
+  });
+
+  /* Scoped: a canvas reset may not carry a candle colour, a scale mode, a label
+     or a line setting along with it. */
+  it('touches no key outside the canvas six', async () => {
+    const { container, onUpdateSettings } = await openCanvas();
+    await click(resetButton(container)!);
+    const patch = onUpdateSettings.mock.calls[0][0];
+    expect(Object.keys(patch).sort()).toEqual(Object.keys(REPLAY_CANVAS_DEFAULTS).sort());
+    for (const key of Object.keys(REPLAY_CANDLE_DEFAULTS)) {
+      expect(patch).not.toHaveProperty(key);
+    }
   });
 });
 

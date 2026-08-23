@@ -15,9 +15,10 @@ import {
 } from '@calculations/replayScaleDisplay.js';
 import { resolveReplayCanvas } from '@calculations/replayCanvas.js';
 import {
-  isStepBackEnabled, lastRevealedClose, roundPriceToTick, selectBarTargetCursor,
+  isStepBackEnabled, lastRevealedClose, roundPriceToTick, selectBarTargetCursor, tickDecimals,
 } from '@calculations/replayWorkspace.js';
 import { useReplayWorkspace, type ResolvedNavTransition } from '@hooks/useReplayWorkspace.js';
+import type { PriceFormatCustom } from 'lightweight-charts';
 import { getFuturesInstrument } from '@constants/futuresInstruments.js';
 import { normalizeExpiry } from '@services/ninjaTraderHistoricalAdapter.js';
 import { COLORS as C } from '@constants/lists.js';
@@ -381,6 +382,38 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
    */
   const canvas = useMemo(() => resolveReplayCanvas(settings), [settings]);
   /*
+   * PRICE-AXIS TICK FORMAT — the fourth composition boundary, and the one that
+   * is CORRECTNESS rather than preference.
+   *
+   * It is derived from the loaded SERIES, not from settings, because the answer
+   * is a property of the instrument and not of the user: the library's built-in
+   * `minMove` of 0.01 lets a tight visible range compute price-axis marks such as
+   * 4194.60, which no quarter-tick futures contract can trade at. There is
+   * deliberately no setting, no stored field and no menu row — a user cannot
+   * choose a wrong tick size for their own instrument.
+   *
+   * The tick size comes from the ONE released futures authority the page already
+   * uses for `roundPriceToTick`, and the decimal count from the ONE helper that
+   * authority's consumer already owns. Nothing about 0.25 is written here or in
+   * the chart.
+   *
+   * STRING REPRESENTATION ONLY, and this is the whole point of the custom format
+   * rather than the built-in one. `toFixed` writes a price with the instrument's
+   * decimals and leaves its VALUE alone, so a weighted average entry that
+   * legitimately falls between ticks — 4193.625 from one fill at 4193.50 and one
+   * at 4193.75 — still reads as 4193.63. The built-in format would round it onto
+   * the lattice and display a fill price that never happened. `roundPriceToTick`
+   * is therefore NOT called here: it answers a different question.
+   *
+   * Memoised on the root alone, so the chart's live effect fires on a contract
+   * change and on nothing else.
+   */
+  const priceFormat = useMemo((): PriceFormatCustom => {
+    const { tickSize } = getFuturesInstrument(snapshot.series.root);
+    const decimals = tickDecimals(tickSize);
+    return { type: 'custom', minMove: tickSize, formatter: (price: number) => price.toFixed(decimals) };
+  }, [snapshot.series.root]);
+  /*
    * UX-5B targeted completion — the SERIES TITLE the chart renders.
    *
    * The page is the only place that holds both halves: the resolved preference
@@ -490,7 +523,7 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
             selectBarActive={workspace.selectBarActive} onSelectBar={selectRenderedBar} fillHeight={focusMode}
             onRightScaleWidthChange={setRightScaleWidthPx} appearance={appearance}
             scaleDisplay={scaleDisplay} autoScaleRef={autoScaleRef} seriesTitle={seriesTitle}
-            canvas={canvas} />
+            canvas={canvas} priceFormat={priceFormat} />
           <ReplayQuickTrade sessions={sessions}
             orderQuantityText={workspace.orderQuantityText}
             onOrderQuantityTextChange={workspace.setOrderQuantityText}

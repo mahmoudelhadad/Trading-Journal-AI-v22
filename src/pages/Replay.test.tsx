@@ -24,6 +24,7 @@ import {
 } from '@calculations/replayWorkspace.js';
 import { formatReplayGoToTime, formatReplayStatusTime } from '@calculations/displayTime.js';
 import type { HistoricalBar } from '@apptypes/marketData.js';
+import { getFuturesInstrument } from '@constants/futuresInstruments.js';
 import type { ReplaySnapshot } from '@apptypes/replay.js';
 import type { ReplaySessionsState } from '@hooks/useReplaySessions.js';
 
@@ -2528,5 +2529,124 @@ describe('ReplayPage — UX-5C-a canvas composition', () => {
     expect(container
       .querySelector<HTMLInputElement>('#replay-chart-settings-replayCanvasBackground')!.value)
       .toBe('#0a0b0c');
+  });
+});
+
+/**
+ * PRICE-AXIS TICK FORMAT — THE COMPOSITION BOUNDARY, and the one that is
+ * CORRECTNESS rather than preference.
+ *
+ * `replayWorkspace.test.ts` proves the decimal count and `ReplayChart.test.tsx`
+ * proves the first-paint and live-apply contract. What only this file can prove
+ * is that the PAGE resolves the format from the released futures instrument
+ * authority and from the loaded series — not from a setting, and not from a tick
+ * size restated in React.
+ */
+describe('ReplayPage — instrument price-format composition', () => {
+  const seriesOptions = () => chartMocks.chart.addSeries.mock.calls[0][1] as Record<string, unknown>;
+  const format = () => seriesOptions().priceFormat as
+    { type: string; minMove: number; formatter: (price: number) => string };
+
+  /*
+   * The custom type is the whole decision. The built-in format would round a
+   * price onto the `minMove` lattice, which is right for an axis mark and wrong
+   * for a weighted average entry — so the format carries the instrument's real
+   * minimum move AND a formatter that only writes.
+   */
+  it('creates the series with the instrument\'s tick as the minimum move', async () => {
+    await render();
+    expect(format().type).toBe('custom');
+    expect(format().minMove).toBe(getFuturesInstrument('NQ').tickSize);
+  });
+
+  it('resolves the same format for the other released root', async () => {
+    await render({
+      snapshot: snapshotOf({
+        series: { root: 'ES', expiryYear: 2016, expiryMonth: 3, timeframe: '1m' },
+      }),
+    });
+    expect(format().type).toBe('custom');
+    expect(format().minMove).toBe(getFuturesInstrument('ES').tickSize);
+  });
+
+  /*
+   * THE POINT OF THE CUSTOM FORMATTER, stated as the four prices that separate
+   * it from the built-in one. On-tick prices are written exactly; 4193.625 — a
+   * weighted average of one fill at 4193.50 and one at 4193.75 — is WRITTEN to
+   * the instrument's decimals and never SNAPPED, so the label reads 4193.63 and
+   * not the 4193.75 the built-in format would show for a fill that never
+   * happened. 4230.20 keeps its off-tick value for the same reason.
+   */
+  it('writes prices to the instrument decimals without snapping them to a tick', async () => {
+    await render();
+    const { formatter } = format();
+    expect(formatter(4193.5)).toBe('4193.50');
+    expect(formatter(4193.625)).toBe('4193.63');
+    expect(formatter(4193.75)).toBe('4193.75');
+    expect(formatter(4230.2)).toBe('4230.20');
+  });
+
+  /*
+   * NOT A SETTING, and this is deliberate: the answer is a property of the
+   * instrument, so no stored field may exist for a user to get wrong. The format
+   * is identical across two unrelated settings records.
+   */
+  it('resolves the same format regardless of stored settings', async () => {
+    await render();
+    const released = format().minMove;
+    chartMocks.chart.addSeries.mockClear();
+    await render({
+      settings: {
+        ...DEFAULT_SETTINGS, replayCanvasBackground: '#0a0b0c', replayScaleMode: 'Logarithmic',
+      } as unknown as typeof DEFAULT_SETTINGS,
+    });
+    expect(format().minMove).toBe(released);
+  });
+
+  /* A settings write must not re-apply a format that did not change. */
+  it('does not apply a price format when only a setting changes', async () => {
+    const view = await render();
+    chartMocks.seriesApplyOptions.mockClear();
+    await view.rerender({ settings: { ...DEFAULT_SETTINGS, replayCanvasTextColor: '#0a0b0c' } });
+    const patches = chartMocks.seriesApplyOptions.mock.calls
+      .map(([options]) => options as Record<string, unknown>)
+      .filter((options) => 'priceFormat' in options);
+    expect(patches).toHaveLength(0);
+  });
+
+  /*
+   * THE LIVE CASE THIS BOUNDARY EXISTS FOR: the chart is built once and the
+   * series outlives a contract change, so a new root has to reach the EXISTING
+   * series — without rebuilding the chart the user is trading on.
+   */
+  it('applies the format to the existing series when the root changes', async () => {
+    const view = await render();
+    chartMocks.seriesApplyOptions.mockClear();
+    await view.rerender({
+      snapshot: snapshotOf({
+        series: { root: 'ES', expiryYear: 2016, expiryMonth: 3, timeframe: '1m' },
+      }),
+    });
+    const patch = chartMocks.seriesApplyOptions.mock.calls
+      .map(([options]) => options as Record<string, unknown>)
+      .find((options) => 'priceFormat' in options);
+    expect((patch?.priceFormat as { minMove: number }).minMove)
+      .toBe(getFuturesInstrument('ES').tickSize);
+    expect(chartMocks.createChart).toHaveBeenCalledTimes(1);
+    expect(chartMocks.chart.addSeries).toHaveBeenCalledTimes(1);
+  });
+
+  /*
+   * PRESENTATION ONLY. The format decides how a price is written; the canonical
+   * bars reach the library exactly as imported, off-tick values included.
+   */
+  it('passes canonical bar values to the library numerically unchanged', async () => {
+    const bars: HistoricalBar[] = [
+      { t: T0, o: 4230.2, h: 4230.457775189284, l: 4193.625, c: 4193.75, v: 3 },
+    ];
+    await render({ snapshot: snapshotOf({ bars }) });
+    expect(chartMocks.series.setData.mock.calls[0][0]).toEqual([
+      { time: T0 / 1000, open: 4230.2, high: 4230.457775189284, low: 4193.625, close: 4193.75 },
+    ]);
   });
 });

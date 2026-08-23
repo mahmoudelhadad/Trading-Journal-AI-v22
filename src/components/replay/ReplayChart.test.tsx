@@ -28,6 +28,7 @@ import type { HistoricalBar } from '@apptypes/marketData.js';
 import type { ReplayCandleAppearance } from '@calculations/replayAppearance.js';
 import type { ReplayScaleDisplay } from '@calculations/replayScaleDisplay.js';
 import type { ReplayCanvas } from '@calculations/replayCanvas.js';
+import type { PriceFormatCustom } from 'lightweight-charts';
 
 const chartMocks = vi.hoisted(() => {
   const setData = vi.fn();
@@ -1536,5 +1537,156 @@ describe('ReplayChart — UX-5C-a canvas', () => {
     await view.rerender({ overlay, canvas: canvasOf() });
     const colors = lastMarkerArray().map((m) => (m as unknown as { color: string }).color);
     expect(colors).toEqual([LONG, SHORT]);
+  });
+});
+
+/**
+ * PRICE-AXIS TICK FORMAT — the instrument's own price format.
+ *
+ * The library's default `minMove` of 0.01 lets a tight visible range compute
+ * axis marks a quarter-tick instrument cannot trade at. This block proves the
+ * component's HALF of the fix: it carries the page's already-resolved format
+ * into the series at creation AND into the existing series afterwards, and it
+ * does neither of those things by rebuilding anything.
+ *
+ * It deliberately proves nothing about WHICH tick size is correct — the page owns
+ * that decision and `Replay.test.tsx` proves it. Here the format is an opaque
+ * option object.
+ */
+describe('ReplayChart — instrument price format', () => {
+  const formatOf = (minMove: number, decimals: number): PriceFormatCustom =>
+    ({ type: 'custom', minMove, formatter: (price: number) => price.toFixed(decimals) });
+  const QUARTER = formatOf(0.25, 2);
+  const seriesOptionsAt = (call: number) =>
+    chartMocks.addSeries.mock.calls[call][1] as Record<string, unknown>;
+
+  /*
+   * FIRST PAINT, and why it is not merely tidier than applying it afterwards.
+   * The library derives a price range from the data as it arrives; a `minMove`
+   * supplied only after `setData` does not necessarily make it recompute a range
+   * it already has, so the very first painted axis would keep the default
+   * lattice. The option therefore has to be in the creation call itself.
+   */
+  it('creates the series with the supplied price format', async () => {
+    await render({ priceFormat: QUARTER });
+    expect(seriesOptionsAt(0).priceFormat).toBe(QUARTER);
+  });
+
+  /*
+   * DEFAULT PARITY. A caller that supplies no format gets the released chart, and
+   * the key is ABSENT rather than present-and-undefined, so nothing can read as
+   * an explicit decision nobody made.
+   */
+  it('carries no price format when none is supplied', async () => {
+    await render();
+    expect(seriesOptionsAt(0)).not.toHaveProperty('priceFormat');
+  });
+
+  /*
+   * THE LIVE PATH, required because the series OUTLIVES a contract change: the
+   * chart is built once, so a root with a different tick size would otherwise
+   * keep the previous instrument's format for the rest of the session.
+   */
+  it('applies a changed price format to the existing series', async () => {
+    const view = await render({ priceFormat: QUARTER });
+    chartMocks.seriesApplyOptions.mockClear();
+    const next = formatOf(0.01, 2);
+    await view.rerender({ priceFormat: next });
+    expect(chartMocks.seriesApplyOptions).toHaveBeenCalledWith({ priceFormat: next });
+  });
+
+  it('writes exactly the price-format key and nothing else', async () => {
+    const view = await render({ priceFormat: QUARTER });
+    chartMocks.seriesApplyOptions.mockClear();
+    await view.rerender({ priceFormat: formatOf(0.5, 1) });
+    const patch = chartMocks.seriesApplyOptions.mock.calls[0][0] as Record<string, unknown>;
+    expect(Object.keys(patch)).toEqual(['priceFormat']);
+  });
+
+  /* THE LIFETIME GUARANTEE. A tick size must not cost the user their chart. */
+  it('rebuilds nothing when the price format changes', async () => {
+    const view = await render({ priceFormat: QUARTER });
+    await view.rerender({ priceFormat: formatOf(0.5, 1) });
+    expect(chartMocks.createChart).toHaveBeenCalledTimes(1);
+    expect(chartMocks.addSeries).toHaveBeenCalledTimes(1);
+    expect(chartMocks.createSeriesMarkers).toHaveBeenCalledTimes(1);
+    expect(chartMocks.remove).not.toHaveBeenCalled();
+  });
+
+  it('adds no subscription when the price format changes', async () => {
+    const view = await render({ priceFormat: QUARTER });
+    const rangeBefore = chartMocks.subscribeVisibleLogicalRangeChange.mock.calls.length;
+    const sizeBefore = chartMocks.subscribeSizeChange.mock.calls.length;
+    const clickBefore = chartMocks.subscribeClick.mock.calls.length;
+    await view.rerender({ priceFormat: formatOf(0.5, 1) });
+    expect(chartMocks.subscribeVisibleLogicalRangeChange.mock.calls).toHaveLength(rangeBefore);
+    expect(chartMocks.subscribeSizeChange.mock.calls).toHaveLength(sizeBefore);
+    expect(chartMocks.subscribeClick.mock.calls).toHaveLength(clickBefore);
+  });
+
+  /*
+   * DISJOINTNESS, stated for the fourth option set. This effect calls
+   * `series.applyOptions` — the same API the candle colours and the title use —
+   * so what matters is that its key set overlaps neither of theirs, which the key
+   * assertion above states, and that it touches neither the chart nor the scale.
+   */
+  it('touches no chart option and no price-scale option', async () => {
+    const view = await render({ priceFormat: QUARTER });
+    chartMocks.applyOptions.mockClear();
+    chartMocks.priceScaleApplyOptions.mockClear();
+    await view.rerender({ priceFormat: formatOf(0.5, 1) });
+    expect(chartMocks.applyOptions).not.toHaveBeenCalled();
+    expect(chartMocks.priceScaleApplyOptions).not.toHaveBeenCalled();
+  });
+
+  /*
+   * PRESENTATION ONLY — the guarantee the whole change rests on. A format decides
+   * how a price is WRITTEN; it may never change what a price IS. The off-tick
+   * 4230.20 and the between-ticks 4193.625 are the two values that would betray a
+   * rounding path, so both are carried through `setData`.
+   */
+  it('passes canonical bar values to the library numerically unchanged', async () => {
+    const bars: readonly HistoricalBar[] = [
+      { t: T0, o: 4230.2, h: 4230.457775189284, l: 4193.625, c: 4193.75, v: 3 },
+    ];
+    await render({ bars, priceFormat: QUARTER });
+    expect(chartMocks.setData.mock.calls[0][0]).toEqual([
+      { time: T0 / 1000, open: 4230.2, high: 4230.457775189284, low: 4193.625, close: 4193.75 },
+    ]);
+  });
+
+  it('re-sets no data when only the format changes', async () => {
+    const bars: readonly HistoricalBar[] = [{ t: T0, o: 4230.2, h: 4231, l: 4230, c: 4230.2, v: 1 }];
+    const view = await render({ bars, priceFormat: QUARTER });
+    chartMocks.setData.mockClear();
+    await view.rerender({ bars, priceFormat: formatOf(0.5, 1) });
+    expect(chartMocks.setData).not.toHaveBeenCalled();
+  });
+
+  /*
+   * OVERLAY ISOLATION. AVG, STOP and the two H/L reference lines carry trading
+   * meaning; a price format may not recreate or move any of them.
+   */
+  it('leaves AVG and STOP untouched when the format changes', async () => {
+    const overlay = overlayOf([], [
+      { kind: 'basis', price: 4193.625 }, { kind: 'stop', price: 4193.75 },
+    ] as ReplayOverlay['lines']);
+    const view = await render({ overlay, priceFormat: QUARTER });
+    chartMocks.createPriceLine.mockClear();
+    await view.rerender({ overlay, priceFormat: formatOf(0.5, 1) });
+    expect(chartMocks.createPriceLine).not.toHaveBeenCalled();
+    expect(chartMocks.removePriceLine).not.toHaveBeenCalled();
+    // The between-ticks AVG the overlay built is still the one on screen, at its
+    // exact canonical price — never snapped onto the 0.25 lattice.
+    const avg = chartMocks.createdLines.find((line) => line.title === 'AVG');
+    expect(avg?.price).toBe(4193.625);
+  });
+
+  it('leaves execution markers untouched when the format changes', async () => {
+    const overlay = overlayOf([marker('entry_long'), marker('entry_short')]);
+    const view = await render({ overlay, priceFormat: QUARTER });
+    const before = lastMarkerArray();
+    await view.rerender({ overlay, priceFormat: formatOf(0.5, 1) });
+    expect(lastMarkerArray()).toEqual(before);
   });
 });

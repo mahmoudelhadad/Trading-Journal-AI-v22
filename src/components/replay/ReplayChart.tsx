@@ -2,7 +2,7 @@ import { useEffect, useRef, type MutableRefObject } from 'react';
 import {
   CandlestickSeries, createChart, createSeriesMarkers, LineStyle,
   type IChartApi, type IPriceLine, type ISeriesApi, type ISeriesMarkersPluginApi, type LineWidth,
-  type MouseEventParams, type SeriesMarker, type Time, type UTCTimestamp,
+  type MouseEventParams, type PriceFormatCustom, type SeriesMarker, type Time, type UTCTimestamp,
 } from 'lightweight-charts';
 import { formatReplayChartTime } from '@calculations/displayTime.js';
 import type { MarkerClass, OverlayLine, ReplayOverlay } from '@calculations/replayOverlay.js';
@@ -322,6 +322,29 @@ export interface ReplayChartProps {
    * gets precisely the released chart surface.
    */
   canvas?: ReplayCanvas;
+  /**
+   * Price-axis tick-format correctness — the instrument's PRICE FORMAT, already
+   * resolved by the page from the released futures instrument metadata.
+   *
+   * PRESENTATION IN, exactly like `appearance`, `scaleDisplay` and `canvas`, and
+   * for the same reason: this component owns no instrument table, parses no
+   * contract symbol and knows no tick size. What crosses the boundary is one
+   * already-decided library option object.
+   *
+   * It is a CORRECTNESS default, not a preference: the library's built-in
+   * `minMove` of 0.01 lets a tight visible range compute axis marks such as
+   * 4194.60, which is not a price a quarter-tick instrument can trade at. The
+   * resolved format carries the instrument's real `minMove` so the axis lattice
+   * is the instrument's own.
+   *
+   * STRING REPRESENTATION ONLY. The formatter writes a price with the decimals
+   * the tick size implies; it never snaps a value onto the lattice, so a weighted
+   * average entry that legitimately sits between ticks still reads as itself.
+   *
+   * Optional, defaulting to undefined — omitting it leaves the library's own
+   * default format exactly as released.
+   */
+  priceFormat?: PriceFormatCustom;
 }
 
 const NORMAL_CHART_HEIGHT = 520;
@@ -396,7 +419,7 @@ export function ReplayChart({
   bars, overlay, onContextRequest, selectBarActive = false, onSelectBar, fillHeight = false,
   onRightScaleWidthChange, appearance = RELEASED_APPEARANCE,
   scaleDisplay = RELEASED_SCALE_DISPLAY, autoScaleRef, seriesTitle = '',
-  canvas = RELEASED_CANVAS,
+  canvas = RELEASED_CANVAS, priceFormat,
 }: ReplayChartProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -535,6 +558,34 @@ export function ReplayChart({
     chartRef.current?.applyOptions({ layout: canvas.layout, grid: canvas.grid });
   }, [canvas]);
   /*
+   * PRICE-AXIS TICK FORMAT — LIVE, built exactly like the effects above.
+   *
+   * BOTH paths are required, and neither is redundant. The mount effect must
+   * carry the format into `addSeries` itself, because a format supplied only
+   * afterwards does not necessarily make the library recompute a price range it
+   * has already derived from the loaded data — first paint would then keep the
+   * default lattice. And this effect is required because the series OUTLIVES a
+   * contract change: the chart is built once, so a root whose tick size differs
+   * would otherwise keep the previous instrument's format forever.
+   *
+   * `priceFormat` is deliberately ABSENT from the mount effect's dependencies —
+   * adding it would destroy and rebuild the chart, the series, the marker plugin,
+   * AVG, STOP, both H/L lines and every subscription. `applyOptions` on the
+   * EXISTING series is the library's own way to change this option, and it
+   * repaints the axis already on screen.
+   *
+   * One key, owned by nobody else: not a candle colour, not a display option,
+   * not `title`, not a chart option. No ordering between these effects matters.
+   *
+   * The `?.` is the MOUNT case, stated once, exactly as above.
+   */
+  const priceFormatRef = useRef(priceFormat);
+  useEffect(() => {
+    priceFormatRef.current = priceFormat;
+    if (priceFormat === undefined) return;   // nothing decided; leave the released format alone
+    seriesRef.current?.applyOptions({ priceFormat });
+  }, [priceFormat]);
+  /*
    * UX-5B — the high/low VISIBILITY settings. The values themselves come from the
    * range subscription; this effect only republishes the two booleans and asks
    * for a redraw, so toggling a setting never touches the chart's lifetime.
@@ -579,8 +630,16 @@ export function ReplayChart({
     // ref because this effect must stay `[]`-dependent; the ref already holds the
     // current value at mount.
     chartRef.current = chart;
-    const series = chart.addSeries(CandlestickSeries,
-      { ...appearanceRef.current, ...scaleDisplayRef.current.series, title: seriesTitleRef.current });
+    // The price format is carried HERE, at creation, and not only by its update
+    // effect: the library derives a price range from the data as it arrives, and
+    // a `minMove` supplied afterwards does not necessarily make it recompute one
+    // it already has. Read from the ref because this effect must stay
+    // `[]`-dependent; spread conditionally so an absent decision stays absent
+    // rather than becoming an explicit `undefined` option.
+    const series = chart.addSeries(CandlestickSeries, {
+      ...appearanceRef.current, ...scaleDisplayRef.current.series, title: seriesTitleRef.current,
+      ...(priceFormatRef.current === undefined ? {} : { priceFormat: priceFormatRef.current }),
+    });
     seriesRef.current = series;
 
     /*

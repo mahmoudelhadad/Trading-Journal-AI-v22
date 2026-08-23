@@ -26,7 +26,8 @@ import {
   canRedoNav, canUndoNav, clampReplayToolbarPosition, deriveBottomCentreToolbarPosition,
   isStepBackEnabled,
   isTradingMutationDisabled, lastRevealedClose, parseEntryIntent, parseInitialStop,
-  parseOrderQuantity, pushNavState, redoNav, roundPriceToTick, selectBarTargetCursor, undoNav,
+  parseOrderQuantity, pushNavState, redoNav, roundPriceToTick, selectBarTargetCursor, tickDecimals,
+  undoNav,
   type NavHistory, type TradingMutationState, type WorkspaceNavState,
 } from './replayWorkspace.js';
 import { getFuturesInstrument } from '@constants/futuresInstruments.js';
@@ -320,6 +321,29 @@ describe('parseEntryIntent', () => {
     expect(parseEntryIntent('', '')).toBeNull();
     expect(parseEntryIntent('3', '-5')).toBeNull();
     expect(parseEntryIntent('3', 'abc')).toBeNull();
+  });
+});
+
+/**
+ * PRICE-AXIS TICK FORMAT — the decimal count this helper now also serves.
+ *
+ * It was already exercised indirectly through `roundPriceToTick`'s residue
+ * tests. It is exercised DIRECTLY here because the Replay page's price-axis
+ * format now depends on the same answer, and a change to it would otherwise
+ * only surface as a mis-written axis label.
+ */
+describe('tickDecimals', () => {
+  it('answers the decimals of the released futures tick sizes', () => {
+    expect(tickDecimals(getFuturesInstrument('NQ').tickSize)).toBe(2);
+    expect(tickDecimals(getFuturesInstrument('ES').tickSize)).toBe(2);
+  });
+
+  it('answers the decimals of other tick shapes without a precision framework', () => {
+    expect(tickDecimals(1)).toBe(0);
+    expect(tickDecimals(0.5)).toBe(1);
+    expect(tickDecimals(0.1)).toBe(1);
+    expect(tickDecimals(0.01)).toBe(2);
+    expect(tickDecimals(0.125)).toBe(3);
   });
 });
 

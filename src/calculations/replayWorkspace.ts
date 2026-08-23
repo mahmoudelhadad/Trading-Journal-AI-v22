@@ -326,8 +326,19 @@ export function parseEntryIntent(quantityText: string, initialStopText: string):
 
 // ─── Tick normalization ───────────────────────────────────────
 
-/** Decimal places implied by a tick size, used only to erase binary FP residue. */
-function tickDecimals(tickSize: number): number {
+/**
+ * Decimal places implied by a tick size.
+ *
+ * Used by `roundPriceToTick` below to erase binary FP residue, and EXPORTED for
+ * the Replay page's price-axis format, which needs the same count to decide how
+ * many decimals a price of this instrument is written with. One algorithm, two
+ * consumers — a second decimal-count rule elsewhere could disagree with this one.
+ *
+ * Sharing the decimal count is NOT sharing tick snapping: display precision and
+ * the tick lattice are related but distinct concerns, and only `roundPriceToTick`
+ * moves a price onto the lattice.
+ */
+export function tickDecimals(tickSize: number): number {
   const text = String(tickSize);
   if (text.includes('e') || text.includes('E')) return 12;
   const dot = text.indexOf('.');

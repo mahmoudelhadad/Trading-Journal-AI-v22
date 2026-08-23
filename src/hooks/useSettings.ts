@@ -39,6 +39,7 @@ import { reportLocalPersistenceFailure } from '@services/localPersistenceEvents.
 import { REPLAY_CANDLE_DEFAULTS } from '@calculations/replayAppearance.js';
 import { REPLAY_SCALE_DEFAULTS, type ReplayPriceScaleMode } from '@calculations/replayScaleDisplay.js';
 import { REPLAY_CANVAS_DEFAULTS } from '@calculations/replayCanvas.js';
+import { REPLAY_STATUS_DEFAULTS } from '@calculations/replayStatusLine.js';
 
 // ─── Types ───────────────────────────────────────────────────
 
@@ -128,6 +129,23 @@ export type AppSettings = {
   replayCanvasVertGridVisible: boolean;
   replayCanvasHorzGridColor: string;
   replayCanvasHorzGridVisible: boolean;
+  /*
+   * Replay UX Refresh UX-5C-b — the one Replay STATUS LINE preference.
+   *
+   * Flat and top-level for exactly the reasons spelled out above, and validated
+   * nowhere here: per-field fallback lives at the consumption boundary, in
+   * `@calculations/replayStatusLine.js`.
+   *
+   * It governs one thing — whether the chart status row carries the OHLC of the
+   * bar already on screen. It reads no bar, transforms no price and cannot reach
+   * an execution: the values it shows are advisory chart-bar text.
+   *
+   * Unlike the six Canvas fields, its default does NOT reproduce the released
+   * chart. The released status row carried only the Replay time, so a record
+   * written before this field gains the OHLC group — which is the decision this
+   * phase made, not a side effect of the default.
+   */
+  replayStatusOhlcVisible: boolean;
   /**
    * Future fields go here (theme, dateFormat, timezone, etc.).
    * Defined here so Phase 8+ can extend without touching storage keys.
@@ -150,6 +168,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   // have one authority, and the chart and the Canvas category's Reset both read
   // it. These four colours are no longer written down inside `ReplayChart`.
   ...REPLAY_CANVAS_DEFAULTS,
+  // SPREAD for the same reason a fourth time: UX-5C-b’s one status-line value
+  // has one authority, and the Status line category’s Reset reads the same one.
+  ...REPLAY_STATUS_DEFAULTS,
 };
 
 // ─── Hook ────────────────────────────────────────────────────

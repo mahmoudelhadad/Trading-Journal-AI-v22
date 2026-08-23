@@ -24,6 +24,7 @@ import {
 } from '@calculations/replayWorkspace.js';
 import { formatReplayGoToTime, formatReplayStatusTime } from '@calculations/displayTime.js';
 import type { HistoricalBar } from '@apptypes/marketData.js';
+import type { ReplayPriceScaleMode } from '@calculations/replayScaleDisplay.js';
 import { getFuturesInstrument } from '@constants/futuresInstruments.js';
 import type { ReplaySnapshot } from '@apptypes/replay.js';
 import type { ReplaySessionsState } from '@hooks/useReplaySessions.js';
@@ -2037,13 +2038,14 @@ describe('ReplayPage — Full Chart Settings', () => {
     expect(container.querySelector(`#${id}`)?.textContent?.trim()).toBe('Chart settings');
   });
 
-  /* UX-5C-a — Canvas joined Symbol. The rail carries implemented categories
-     only, so this list grows exactly when a phase ships one. */
-  it('presents Symbol and Canvas as the categories', async () => {
+  /* UX-5C-a — Canvas joined Symbol, and UX-5C-b adds Status line. The rail
+     carries implemented categories only, so this list grows exactly when a
+     phase ships one. */
+  it('presents Symbol, Canvas and Status line as the categories', async () => {
     const { container } = await render();
     await openFullSettings(container);
     const tabs = Array.from(dialog(container)!.querySelectorAll<HTMLElement>('[role="tab"]'));
-    expect(tabs.map((tab) => tab.textContent?.trim())).toEqual(['Symbol', 'Canvas']);
+    expect(tabs.map((tab) => tab.textContent?.trim())).toEqual(['Symbol', 'Canvas', 'Status line']);
   });
 
   it('shows the supplied settings in the dialog controls', async () => {
@@ -2648,5 +2650,186 @@ describe('ReplayPage — instrument price-format composition', () => {
     expect(chartMocks.series.setData.mock.calls[0][0]).toEqual([
       { time: T0 / 1000, open: 4230.2, high: 4230.457775189284, low: 4193.625, close: 4193.75 },
     ]);
+  });
+});
+
+/**
+ * UX-5C-b — THE STATUS LINE COMPOSITION BOUNDARY.
+ *
+ * `replayStatusLine.test.ts` proves the resolver and
+ * `ReplayChartSettingsModal.test.tsx` proves the category. What only this file
+ * can prove is that the PAGE is where the two meet: that the values come from
+ * the same `snapshot.bars` it hands the chart, that the released Replay time
+ * keeps its place beside them, and that the chart itself learns nothing about
+ * any of it.
+ */
+describe('ReplayPage — UX-5C-b status line', () => {
+  const statusRow = (container: HTMLElement) =>
+    container.querySelector<HTMLElement>('[data-replay-chart-status]');
+  const ohlcGroup = (container: HTMLElement) =>
+    container.querySelector<HTMLElement>('[data-replay-chart-status-ohlc]');
+  const value = (container: HTMLElement, key: 'O' | 'H' | 'L' | 'C') =>
+    container.querySelector<HTMLElement>(`[data-replay-chart-status-value="${key}"]`)?.textContent;
+  const ohlcBars = (): HistoricalBar[] => [
+    { t: T0, o: 4100, h: 4101, l: 4099, c: 4100.5, v: 3 },
+    { t: T0 + MINUTE, o: 4194.25, h: 4196, l: 4193.75, c: 4195.5, v: 4 },
+  ];
+
+  it('renders the OHLC of the last revealed bar inside the existing status row', async () => {
+    const { container } = await render({ snapshot: snapshotOf({ bars: ohlcBars() }) });
+    expect(ohlcGroup(container)).not.toBeNull();
+    expect(statusRow(container)!.contains(ohlcGroup(container))).toBe(true);
+    expect(value(container, 'O')).toBe('4194.25');
+    expect(value(container, 'H')).toBe('4196.00');
+    expect(value(container, 'L')).toBe('4193.75');
+    expect(value(container, 'C')).toBe('4195.50');
+  });
+
+  /* THE ONE BAR AUTHORITY: the values describe the same array the chart is
+     handed, so the readout can never disagree with the candles on screen. */
+  it('reads the same bars the chart is given', async () => {
+    const bars = ohlcBars();
+    await render({ snapshot: snapshotOf({ bars }) });
+    const drawn = chartMocks.series.setData.mock.calls[0][0] as Array<{ close: number }>;
+    expect(drawn[drawn.length - 1].close).toBe(4195.5);
+    expect(value(document.body as HTMLElement, 'C')).toBe('4195.50');
+  });
+
+  it('shows em dashes, not zeros, when no bar is revealed yet', async () => {
+    const { container } = await render({ snapshot: snapshotOf({ bars: [] }) });
+    expect(ohlcGroup(container)).not.toBeNull();
+    for (const key of ['O', 'H', 'L', 'C'] as const) expect(value(container, key)).toBe('—');
+  });
+
+  /*
+   * ABSOLUTE IN EVERY MODE. The axis may relabel itself as a percentage or an
+   * index; these four values are canonical instrument prices regardless.
+   *
+   * The modes are the STORED values from `ReplayPriceScaleMode`, not the labels
+   * the menu shows. A display string here would be a malformed setting, would
+   * resolve to Normal, and the case would silently pass without ever putting the
+   * scale into the mode it claims to test — so the array is typed rather than
+   * cast, and a wrong value fails to compile instead of failing to prove.
+   */
+  const MODE_ENUM: Record<ReplayPriceScaleMode, number> =
+    { normal: 0, logarithmic: 1, percentage: 2, indexedTo100: 3 };
+
+  it.each<ReplayPriceScaleMode>(['normal', 'logarithmic', 'percentage', 'indexedTo100'])(
+    'keeps OHLC absolute while the stored scale mode is %s', async (mode) => {
+      const { container } = await render({
+        snapshot: snapshotOf({ bars: ohlcBars() }),
+        settings: { ...DEFAULT_SETTINGS, replayPriceScaleMode: mode },
+      });
+      // The chart REALLY is in that mode — otherwise this case would prove
+      // nothing about a relative axis, which is the whole point of it.
+      const options = chartMocks.createChart.mock.calls[0][1] as Record<string, unknown>;
+      expect(options.rightPriceScale).toMatchObject({ mode: MODE_ENUM[mode] });
+      // ...and the readout is still canonical absolute prices regardless.
+      expect(value(container, 'O')).toBe('4194.25');
+      expect(value(container, 'C')).toBe('4195.50');
+    });
+
+  /* Tick-aware, from the same futures authority the price axis uses — and an
+     off-tick bar value is WRITTEN to those decimals, never snapped to a tick. */
+  it('writes an off-tick bar value without snapping it', async () => {
+    const bars: HistoricalBar[] = [{ t: T0, o: 4193.625, h: 4230.2, l: 4193.5, c: 4193.75, v: 1 }];
+    const { container } = await render({ snapshot: snapshotOf({ bars }) });
+    expect(value(container, 'O')).toBe('4193.63');
+    expect(value(container, 'H')).toBe('4230.20');
+    expect(value(container, 'C')).toBe('4193.75');
+  });
+
+  /* A derived higher-timeframe bucket is displayed exactly as supplied — this
+     page completes no bucket and waits for none. */
+  it('displays a timeframe-derived bar as supplied', async () => {
+    const bars: HistoricalBar[] = [{ t: T0, o: 4194.25, h: 4195, l: 4194, c: 4194.75, v: 9 }];
+    const { container } = await render({
+      snapshot: snapshotOf({ bars, timeframe: '5m', series: {
+        root: 'NQ', expiryYear: 2016, expiryMonth: 3, timeframe: '1m',
+      } }),
+    });
+    expect(value(container, 'O')).toBe('4194.25');
+    expect(value(container, 'H')).toBe('4195.00');
+  });
+
+  it('follows the bars when the runtime publishes a newer one', async () => {
+    const view = await render({ snapshot: snapshotOf({ bars: ohlcBars() }) });
+    expect(value(view.container, 'C')).toBe('4195.50');
+    await view.rerender({ snapshot: snapshotOf({ bars: [
+      ...ohlcBars(), { t: T0 + 2 * MINUTE, o: 4195.5, h: 4198.25, l: 4195.25, c: 4198, v: 5 },
+    ] }) });
+    expect(value(view.container, 'H')).toBe('4198.25');
+    expect(value(view.container, 'C')).toBe('4198.00');
+  });
+
+  /* THE TOGGLE. Off removes the OHLC group and nothing else: the status row and
+     the released time readout both survive. */
+  it('removes only the OHLC group when the preference is off', async () => {
+    const { container } = await render({
+      snapshot: snapshotOf({ bars: ohlcBars() }),
+      settings: { ...DEFAULT_SETTINGS, replayStatusOhlcVisible: false },
+    });
+    expect(ohlcGroup(container)).toBeNull();
+    expect(statusRow(container)).not.toBeNull();
+    expect(container.querySelectorAll('time')).toHaveLength(1);
+  });
+
+  it('shows the OHLC group for a record written before the field existed', async () => {
+    const legacy: Record<string, unknown> = { ...DEFAULT_SETTINGS };
+    delete legacy.replayStatusOhlcVisible;
+    const { container } = await render({
+      snapshot: snapshotOf({ bars: ohlcBars() }),
+      settings: legacy as unknown as typeof DEFAULT_SETTINGS,
+    });
+    expect(ohlcGroup(container)).not.toBeNull();
+  });
+
+  it('resolves a malformed stored value to visible', async () => {
+    const { container } = await render({
+      snapshot: snapshotOf({ bars: ohlcBars() }),
+      settings: {
+        ...DEFAULT_SETTINGS, replayStatusOhlcVisible: 'yes' as unknown as boolean,
+      },
+    });
+    expect(ohlcGroup(container)).not.toBeNull();
+  });
+
+  /* REPLAY TIME REMAINS ONE AUTHORITY — not duplicated, not reimplemented, and
+     not displaced by the group that now shares its row. */
+  it('keeps exactly one Replay time readout beside the OHLC', async () => {
+    const { container } = await render({ snapshot: snapshotOf({ bars: ohlcBars() }) });
+    const times = container.querySelectorAll('time');
+    expect(times).toHaveLength(1);
+    expect(statusRow(container)!.contains(times[0])).toBe(true);
+    expect(times[0].textContent).toBe(formatReplayStatusTime(T0 + 10 * MINUTE));
+  });
+
+  /* THE CHART LEARNS NOTHING. The status line is a second reader of an array the
+     page already owns, so no prop, option or subscription reaches the chart. */
+  it('passes no status-line prop and adds no chart subscription', async () => {
+    await render({ snapshot: snapshotOf({ bars: ohlcBars() }) });
+    const seriesOptions = chartMocks.chart.addSeries.mock.calls[0][1] as Record<string, unknown>;
+    for (const key of Object.keys(seriesOptions)) expect(key.toLowerCase()).not.toContain('status');
+    const chartOptions = chartMocks.createChart.mock.calls[0][1] as Record<string, unknown>;
+    for (const key of Object.keys(chartOptions)) expect(key.toLowerCase()).not.toContain('status');
+    expect(chartMocks.chart.subscribeCrosshairMove).not.toHaveBeenCalled();
+  });
+
+  it('rebuilds nothing when the preference changes', async () => {
+    const view = await render({ snapshot: snapshotOf({ bars: ohlcBars() }) });
+    await view.rerender({
+      settings: { ...DEFAULT_SETTINGS, replayStatusOhlcVisible: false },
+    });
+    expect(chartMocks.createChart).toHaveBeenCalledTimes(1);
+    expect(chartMocks.chart.addSeries).toHaveBeenCalledTimes(1);
+    expect(chartMocks.createSeriesMarkers).toHaveBeenCalledTimes(1);
+  });
+
+  /* The Quick Trade close is deliberately untouched by this phase, so both
+     readouts coexist. Stated as a test so a later consolidation is a DECISION
+     rather than an accident. */
+  it('leaves the Quick Trade last-revealed-close readout in place', async () => {
+    const { container } = await render({ snapshot: snapshotOf({ bars: ohlcBars() }) });
+    expect(container.textContent).toContain('Last revealed close');
   });
 });

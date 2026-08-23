@@ -5,7 +5,7 @@
  * Replay UX Refresh UX-5A / UX-5C-a — the Full Chart Settings dialog, in isolation.
  *
  * WHAT THIS PROVES: the dialog's own contract — that it is a real dialog with a
- * real accessible name, that it presents exactly the TWO implemented categories
+ * real accessible name, that it presents exactly the THREE implemented categories
  * and no placeholder for an unimplemented one, that each control names and edits
  * the correct existing field, that each Reset is scoped to its own category's
  * fields, that all three dismissals work, and that Tab cannot leave it.
@@ -25,6 +25,9 @@ import {
   REPLAY_CANVAS_DEFAULTS, type ReplayCanvasColorKey, type ReplayCanvasSettingKey,
   type ReplayCanvasVisibleKey,
 } from '@calculations/replayCanvas.js';
+import {
+  REPLAY_STATUS_DEFAULTS, type ReplayStatusSettingKey,
+} from '@calculations/replayStatusLine.js';
 import type { AppSettings } from '@hooks/useSettings.js';
 
 const roots: Array<{ root: Root; container: HTMLElement }> = [];
@@ -34,7 +37,7 @@ const roots: Array<{ root: Root; container: HTMLElement }> = [];
  * Both grids are stored HIDDEN precisely because both default to visible, so a
  * checkbox that ignored its stored value would read `true` and pass anyway.
  */
-const STORED: Pick<AppSettings, ReplayCandleColorKey | ReplayCanvasSettingKey> = {
+const STORED: Pick<AppSettings, ReplayCandleColorKey | ReplayCanvasSettingKey | ReplayStatusSettingKey> = {
   replayUpColor:         '#010101',
   replayBorderUpColor:   '#020202',
   replayWickUpColor:     '#030303',
@@ -47,6 +50,9 @@ const STORED: Pick<AppSettings, ReplayCandleColorKey | ReplayCanvasSettingKey> =
   replayCanvasVertGridVisible: false,
   replayCanvasHorzGridColor:   '#0a0a0a',
   replayCanvasHorzGridVisible: false,
+  // UX-5C-b — deliberately the NON-default value, like its Canvas siblings
+  // above, so a control rendering the default would fail rather than pass.
+  replayStatusOhlcVisible: false,
 };
 
 /** Label -> the settings key it must own, for the two Canvas surface colours. */
@@ -170,20 +176,22 @@ describe('ReplayChartSettingsModal — dialog semantics', () => {
 /**
  * THE NO-PLACEHOLDER CONTRACT.
  *
- * UX-5A implemented one category and UX-5C-a implements the second. A disabled
- * or empty tab for a later phase would be a control that cannot act — a promise
- * rendered as a feature — so the navigation carries exactly what exists today
- * and grows when a phase ships. Canvas left the deferred list by being BUILT.
+ * UX-5A implemented one category, UX-5C-a the second and UX-5C-b the third. A
+ * disabled or empty tab for a later phase would be a control that cannot act — a
+ * promise rendered as a feature — so the navigation carries exactly what exists
+ * today and grows when a phase ships. Canvas left the deferred list by being
+ * BUILT, and Status line has now left it the same way.
  */
 describe('ReplayChartSettingsModal — categories', () => {
-  it('presents exactly two categories', async () => {
+  it('presents exactly three categories', async () => {
     const { container } = await render();
-    expect(tabs(container)).toHaveLength(2);
+    expect(tabs(container)).toHaveLength(3);
   });
 
-  it('names them Symbol and Canvas, in that order', async () => {
+  it('names them Symbol, Canvas and Status line, in that order', async () => {
     const { container } = await render();
-    expect(tabs(container).map((tab) => tab.textContent?.trim())).toEqual(['Symbol', 'Canvas']);
+    expect(tabs(container).map((tab) => tab.textContent?.trim()))
+      .toEqual(['Symbol', 'Canvas', 'Status line']);
   });
 
   it('selects Symbol on open, exactly as before', async () => {
@@ -200,7 +208,7 @@ describe('ReplayChartSettingsModal — categories', () => {
     expect(panel.querySelectorAll('input[type="color"]')).toHaveLength(6);
   });
 
-  it.each(['Scales', 'Status line', 'Trading', 'Replay', 'Timezone', 'Templates'])(
+  it.each(['Scales', 'Trading', 'Replay', 'Timezone', 'Templates'])(
     'renders no placeholder for %s', async (name) => {
       const { container } = await render();
       expect(container.textContent).not.toContain(name);
@@ -363,11 +371,15 @@ describe('ReplayChartSettingsModal — Canvas category', () => {
     expect(container.querySelectorAll('[disabled]')).toHaveLength(0);
   });
 
-  /* The authorized scope is six controls. Nothing from a later phase leaked in. */
+  /* The authorized scope is six controls. Nothing from a later phase leaked in.
+     Scoped to the PANEL rather than the dialog: the subject is what the Canvas
+     category renders, and the tab rail beside it legitimately names the sibling
+     categories a phase has since shipped. */
   it.each(['Crosshair', 'Magnet', 'Font', 'Border', 'Status', 'Volume', 'Precision'])(
     'exposes no %s control', async (name) => {
       const { container } = await openCanvas();
-      expect(container.textContent).not.toContain(name);
+      const panel = container.querySelector('[data-replay-chart-settings-panel]')!;
+      expect(panel.textContent).not.toContain(name);
     });
 });
 
@@ -497,4 +509,100 @@ describe('ReplayChartSettingsModal — focus containment', () => {
     await pressKey('a');
     expect(document.activeElement).toBe(items[2]);
   });
+});
+
+/**
+ * UX-5C-b — THE STATUS LINE CATEGORY.
+ *
+ * One control, because the phase implements one. What matters here is not that a
+ * checkbox exists — it is that the category is REAL: the control names and edits
+ * the field the status row actually reads, its Reset touches that field and
+ * nothing else, and none of the values this phase deferred appear beside it.
+ */
+describe('ReplayChartSettingsModal — Status line category', () => {
+  const openStatus = async (overrides: Parameters<typeof render>[0] = {}) => {
+    const view = await render(overrides);
+    const tab = tabs(view.container).find((t) => t.textContent?.trim() === 'Status line')!;
+    await click(tab);
+    return view;
+  };
+  const checkbox = (container: HTMLElement) =>
+    container.querySelector<HTMLInputElement>('#replay-chart-settings-replayStatusOhlcVisible');
+
+  it('opens a real tabpanel for the category', async () => {
+    const { container } = await openStatus();
+    const tab = tabs(container).find((t) => t.textContent?.trim() === 'Status line')!;
+    expect(tab.getAttribute('aria-selected')).toBe('true');
+    const panel = container.querySelector(`#${tab.getAttribute('aria-controls')}`)!;
+    expect(panel.getAttribute('role')).toBe('tabpanel');
+  });
+
+  it('renders exactly one control', async () => {
+    const { container } = await openStatus();
+    const panel = container.querySelector('[data-replay-chart-settings-panel]')!;
+    expect(panel.querySelectorAll('input')).toHaveLength(1);
+    expect(checkbox(container)).not.toBeNull();
+  });
+
+  it('gives the control a real associated label', async () => {
+    const { container } = await openStatus();
+    const label = container.querySelector<HTMLLabelElement>(
+      'label[for="replay-chart-settings-replayStatusOhlcVisible"]');
+    expect(label?.textContent?.trim()).toBe('OHLC');
+  });
+
+  /* The dialog renders the value it is handed — `STORED` deliberately carries
+     the NON-default `false`, so a control showing the default would fail here. */
+  it('shows the stored value', async () => {
+    const { container } = await openStatus();
+    expect(checkbox(container)!.checked).toBe(false);
+  });
+
+  it('shows a malformed stored value as its released default', async () => {
+    const { container } = await openStatus({
+      settings: { ...STORED, replayStatusOhlcVisible: 'yes' as unknown as boolean },
+    });
+    expect(checkbox(container)!.checked).toBe(REPLAY_STATUS_DEFAULTS.replayStatusOhlcVisible);
+  });
+
+  it('writes only its own key when toggled', async () => {
+    const { container, onUpdateSettings } = await openStatus();
+    await click(checkbox(container)!);
+    expect(onUpdateSettings).toHaveBeenCalledWith({ replayStatusOhlcVisible: true });
+    const patch = onUpdateSettings.mock.calls[0][0] as Record<string, unknown>;
+    expect(Object.keys(patch)).toEqual(['replayStatusOhlcVisible']);
+  });
+
+  /* SCOPED RESET, exactly as the two sibling categories prove for theirs. */
+  it('resets only the Status line defaults', async () => {
+    const { container, onUpdateSettings } = await openStatus();
+    const reset = Array.from(container.querySelectorAll('button'))
+      .find((b) => b.textContent?.trim() === 'Reset this section')!;
+    await click(reset);
+    expect(onUpdateSettings).toHaveBeenCalledWith({ ...REPLAY_STATUS_DEFAULTS });
+    const patch = onUpdateSettings.mock.calls[0][0] as Record<string, unknown>;
+    expect(Object.keys(patch)).toEqual(Object.keys(REPLAY_STATUS_DEFAULTS));
+    for (const key of [...Object.keys(REPLAY_CANDLE_DEFAULTS), ...Object.keys(REPLAY_CANVAS_DEFAULTS)]) {
+      expect(patch).not.toHaveProperty(key);
+    }
+  });
+
+  it('renders no disabled control', async () => {
+    const { container } = await openStatus();
+    expect(container.querySelectorAll('[disabled]')).toHaveLength(0);
+  });
+
+  /*
+   * THE DEFERRED VALUES, named individually. UX-5C-b ships OHLC alone; Symbol,
+   * Timeframe, Change, Change % and Volume were each deliberately excluded, and
+   * a placeholder for any of them would be the "control that cannot act" this
+   * dialog refuses. Scoped to the panel: the tab rail beside it legitimately
+   * names the sibling categories.
+   */
+  it.each(['Symbol name', 'Timeframe', 'Change', 'Volume', 'Countdown', 'Previous day'])(
+    'exposes no %s control', async (name) => {
+      const { container } = await openStatus();
+      const panel = container.querySelector('[data-replay-chart-settings-panel]')!;
+      expect(panel.textContent).not.toContain(name);
+    });
 });

@@ -9,6 +9,9 @@ import {
   REPLAY_CANVAS_DEFAULTS, resolveReplayCanvasColor, resolveReplayCanvasVisible,
   type ReplayCanvasColorKey, type ReplayCanvasSettingKey, type ReplayCanvasVisibleKey,
 } from '@calculations/replayCanvas.js';
+import {
+  REPLAY_STATUS_DEFAULTS, resolveReplayStatusOhlcVisible, type ReplayStatusSettingKey,
+} from '@calculations/replayStatusLine.js';
 import { COLORS as C } from '@constants/lists.js';
 import type { AppSettings } from '@hooks/useSettings.js';
 
@@ -27,15 +30,17 @@ import type { AppSettings } from '@hooks/useSettings.js';
  *
  * ── ONLY IMPLEMENTED CATEGORIES, EVER ──────────────────────────
  * The navigation is a real tablist rather than a heading, so a phase adds a tab
- * by adding an entry to `CATEGORIES` and a branch to the panel. UX-5C-a is the
- * first phase to spend that: Canvas joins Symbol, and Symbol is untouched.
+ * by adding an entry to `CATEGORIES` and a branch to the panel. UX-5C-a was the
+ * first phase to spend that — Canvas joined Symbol — and UX-5C-b the second, with
+ * Status line. Neither earlier category was touched by a later one.
  *
  * What this still deliberately does NOT contain is a disabled or placeholder tab
- * for Scales, Status line, Trading, Replay, Timezone or Templates. A control
- * that cannot act is not a preview of a feature, it is a lie about one, so those
- * tabs appear when their phase implements them and not one commit earlier. For
- * the same reason the Canvas panel carries exactly the six controls UX-5C-a
- * implements — no crosshair, no font, no border, no status line.
+ * for Scales, Trading, Replay, Timezone or Templates. A control that cannot act
+ * is not a preview of a feature, it is a lie about one, so those tabs appear when
+ * their phase implements them and not one commit earlier. For the same reason
+ * each panel carries exactly what its phase implemented: Canvas has the six
+ * UX-5C-a controls and no crosshair, font or border, and Status line has the one
+ * UX-5C-b control and no Symbol, Timeframe, Change, Change % or Volume.
  *
  * ── LIVE, LIKE EVERY OTHER SETTING IN THIS APPLICATION ─────────
  * Immediate-save. No OK, no Apply, no Cancel, no preview state, no
@@ -61,11 +66,12 @@ export interface ReplayChartSettingsModalProps {
    */
   onClose: () => void;
   /**
-   * The stored values both categories render — six candle colours and six canvas
-   * fields. Raw as persisted; this surface resolves each for display through the
-   * owning authority, so a malformed record shows exactly what the chart draws.
+   * The stored values the three categories render — six candle colours, six
+   * canvas fields and the one status-line flag. Raw as persisted; this surface
+   * resolves each for display through the owning authority, so a malformed record
+   * shows exactly what the chart draws.
    */
-  settings: Pick<AppSettings, ReplayCandleColorKey | ReplayCanvasSettingKey>;
+  settings: Pick<AppSettings, ReplayCandleColorKey | ReplayCanvasSettingKey | ReplayStatusSettingKey>;
   /** `useSettings().updateSettings`, threaded down. One key per control edit. */
   onUpdateSettings: (patch: Partial<AppSettings>) => void;
 }
@@ -82,6 +88,7 @@ export interface ReplayChartSettingsModalProps {
 const CATEGORIES = [
   { id: 'symbol', label: 'Symbol' },
   { id: 'canvas', label: 'Canvas' },
+  { id: 'status', label: 'Status line' },
 ] as const;
 
 type CategoryId = (typeof CATEGORIES)[number]['id'];
@@ -96,7 +103,8 @@ const panelId = (id: CategoryId) => `replay-chart-settings-panel-${id}`;
  * someone changes something unrelated, and `htmlFor` is what makes these
  * controls accessible at all.
  */
-const inputId = (key: ReplayCandleColorKey | ReplayCanvasSettingKey) => `replay-chart-settings-${key}`;
+const inputId = (key: ReplayCandleColorKey | ReplayCanvasSettingKey | ReplayStatusSettingKey) =>
+  `replay-chart-settings-${key}`;
 
 /**
  * The two Canvas SURFACE colours, in presentation order. A local list rather
@@ -353,6 +361,32 @@ export function ReplayChartSettingsModal({
             <div style={FOOTER}>
               <Button size="sm" variant="secondary" fullWidth
                 onClick={() => onUpdateSettings({ ...REPLAY_CANVAS_DEFAULTS })}>
+                Reset this section
+              </Button>
+            </div>
+          </> : category === 'status' ? <>
+            {/* ONE CONTROL, because UX-5C-b implements exactly one. Symbol,
+                Timeframe, Change, Change % and Volume are deliberately absent
+                rather than disabled: the rule stated at the top of this file is
+                that a control which cannot act is a lie about a feature, and it
+                applies inside a category exactly as it does to the tab strip. */}
+            <div style={GROUP_LABEL}>Status line</div>
+            <div style={ROW}>
+              <label htmlFor={inputId('replayStatusOhlcVisible')} style={LABEL}>OHLC</label>
+              <input id={inputId('replayStatusOhlcVisible')} type="checkbox" style={CHECKBOX}
+                data-replay-chart-settings-input="replayStatusOhlcVisible"
+                // The RESOLVED value, exactly as the Canvas controls do it, so a
+                // malformed persisted value shows here as the released default
+                // the status row is actually rendering.
+                checked={resolveReplayStatusOhlcVisible(settings.replayStatusOhlcVisible)}
+                onChange={(event) => onUpdateSettings({ replayStatusOhlcVisible: event.target.checked })} />
+            </div>
+            {/* SCOPED to this category's own field, exactly as its two siblings
+                are: one spread of the one authority, so Reset and the default
+                can never disagree and no other AppSettings value is touched. */}
+            <div style={FOOTER}>
+              <Button size="sm" variant="secondary" fullWidth
+                onClick={() => onUpdateSettings({ ...REPLAY_STATUS_DEFAULTS })}>
                 Reset this section
               </Button>
             </div>

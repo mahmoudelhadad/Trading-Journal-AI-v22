@@ -15,6 +15,9 @@ import {
 } from '@calculations/replayScaleDisplay.js';
 import { resolveReplayCanvas } from '@calculations/replayCanvas.js';
 import {
+  resolveReplayStatusOhlc, resolveReplayStatusOhlcVisible,
+} from '@calculations/replayStatusLine.js';
+import {
   isStepBackEnabled, lastRevealedClose, roundPriceToTick, selectBarTargetCursor, tickDecimals,
 } from '@calculations/replayWorkspace.js';
 import { useReplayWorkspace, type ResolvedNavTransition } from '@hooks/useReplayWorkspace.js';
@@ -112,7 +115,30 @@ const NORMAL_CHART_REGION = { position: 'relative' as const };
 const CHART_STATUS_ROW = {
   display: 'flex', justifyContent: 'flex-end', alignItems: 'center',
   padding: '3px 8px 5px', flexShrink: 0,
+  // UX-5C-b — the row now carries two groups, so it wraps rather than crushing
+  // either. A gap and `wrap` only; no breakpoint, no `matchMedia` and no
+  // viewport listener, exactly as the settings dialog's rail does it.
+  flexWrap: 'wrap', gap: '2px 12px',
 } as const;
+
+/**
+ * UX-5C-b — the OHLC group, pushed to the row's left edge.
+ *
+ * `marginRight: auto` rather than switching the row to `space-between`, and the
+ * difference matters: with the group hidden the row has ONE child again, and
+ * `space-between` would left-align the Replay time — silently relocating a
+ * released element on a toggle. An auto margin on the group moves only the
+ * group, so turning OHLC off restores exactly the released right-aligned row.
+ */
+const CHART_STATUS_OHLC = {
+  display: 'flex', alignItems: 'center', gap: 10, marginRight: 'auto',
+  minWidth: 0, flexWrap: 'wrap',
+} as const;
+
+/** One `O 4194.25` pair: a dim key against the readable value it names. */
+const CHART_STATUS_PAIR = { display: 'inline-flex', gap: 4, whiteSpace: 'nowrap' } as const;
+const CHART_STATUS_KEY = { color: C.dim, fontSize: 10 } as const;
+const CHART_STATUS_VALUE = { color: C.text, fontSize: 10, fontVariantNumeric: 'tabular-nums' } as const;
 
 export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSettings }: ReplayPageProps) {
   const selectSeries = (root: HistoricalRoot, expiryText: string) => {
@@ -382,6 +408,31 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
    */
   const canvas = useMemo(() => resolveReplayCanvas(settings), [settings]);
   /*
+   * UX-5C-b — the STATUS LINE composition boundary, the fifth built this way.
+   *
+   * TWO SEPARATE MEMOS, because the two values change for different reasons. The
+   * visibility follows `settings`; the four strings follow the BARS and the
+   * loaded root. Combining them would recompute the readout on every unrelated
+   * settings write.
+   *
+   * `snapshot.bars` is the ONE bar authority here, and it is the same array this
+   * page hands the chart on the next line down. The runtime has already put it
+   * through `revealClosedBars` and the timeframe derivation, so what the status
+   * line describes is by construction a bar the user can already see: this page
+   * never reaches the runtime's retained buffer, the day cache or storage, and
+   * no reveal or higher-timeframe rule is restated here.
+   *
+   * The tick size comes from the same released futures authority the price-axis
+   * format below uses, so the two agree about how a price of this instrument is
+   * written without either restating the other's decimals.
+   */
+  const statusOhlcVisible = useMemo(
+    () => resolveReplayStatusOhlcVisible(settings.replayStatusOhlcVisible),
+    [settings.replayStatusOhlcVisible]);
+  const statusOhlc = useMemo(
+    () => resolveReplayStatusOhlc(snapshot.bars, getFuturesInstrument(snapshot.series.root).tickSize),
+    [snapshot.bars, snapshot.series.root]);
+  /*
    * PRICE-AXIS TICK FORMAT — the fourth composition boundary, and the one that
    * is CORRECTNESS rather than preference.
    *
@@ -571,6 +622,21 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
             candles: flow content below the time scale cannot overlap anything
             the chart draws. */}
         <div data-replay-chart-status="" style={CHART_STATUS_ROW}>
+          {/* UX-5C-b — the OHLC of the bar already drawn. Absent entirely when
+              the preference is off, rather than rendered empty, so the row
+              returns to exactly the released single-value line. When it is on
+              but no bar is revealed yet the four keys stay and their values read
+              as em dashes: an honest "nothing to describe" rather than a
+              silently vanishing readout or a zero that would look like a price. */}
+          {statusOhlcVisible && <div data-replay-chart-status-ohlc="" style={CHART_STATUS_OHLC}>
+            {([['O', statusOhlc.o], ['H', statusOhlc.h], ['L', statusOhlc.l], ['C', statusOhlc.c]] as const)
+              .map(([key, value]) => (
+                <span key={key} style={CHART_STATUS_PAIR}>
+                  <span style={CHART_STATUS_KEY}>{key}</span>
+                  <span style={CHART_STATUS_VALUE} data-replay-chart-status-value={key}>{value}</span>
+                </span>
+              ))}
+          </div>}
           <ReplayTimeReadout nowUtcMs={snapshot.nowUtcMs} />
         </div></Card>}
       tradingPanel={<Card><ReplayTradingPanel sessions={sessions}

@@ -1,12 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
-  appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated, calculateClosedTrade,
-  canonicalActionEqual, createBacktestSession, projectBacktestSession, upgradeLegacyBacktestSession,
-  validateBacktestAction, validateBacktestSession, validateExecutionFill, validateLegacyBacktestSessionV1,
-  type PendingOrderPlacement,
+  appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated, appendPendingOrderFill,
+  calculateClosedTrade, canonicalActionEqual, createBacktestSession, projectBacktestSession,
+  upgradeLegacyBacktestSession, validateBacktestAction, validateBacktestSession, validateExecutionFill,
+  validateLegacyBacktestSessionV1, workingPendingOrders,
+  type PendingOrderFill, type PendingOrderPlacement,
 } from './backtestSession.js';
 import type { BacktestAction, BacktestEntryAction, BacktestSession } from '@apptypes/backtestSession.js';
-import type { PendingOrderEvent } from '@apptypes/pendingOrder.js';
+import type { HistoricalBar } from '@apptypes/marketData.js';
+import type { PendingOrderEvent, PendingOrderType } from '@apptypes/pendingOrder.js';
 
 const SESSION_ID = '11111111-1111-4111-8111-111111111111';
 const ENTRY_ID = '22222222-2222-4222-8222-222222222222';
@@ -1499,5 +1501,221 @@ describe('B2e-b2 Market command coupling', () => {
     expect(appendBacktestAction(open, entry({ actionId: EXIT_ID, sequence: 2 }), progress(), ISO).actions)
       .toHaveLength(2);
     expect(() => appendBacktestAction(session(), exit(), progress(), ISO)).toThrow('invalid');
+  });
+});
+
+// ─── B2e-b3 — atomic pending fill ─────────────────────────────
+
+const FILL_ACTION_ID = '5e000000-0000-4000-8000-00000000a001';
+const FILL_TRADE_ID = '5e000000-0000-4000-8000-00000000a002';
+const FILL_BAR_START = T0 + 60_000;
+const FILL_BAR_CLOSE = FILL_BAR_START + 60_000;
+
+const fillBar = (overrides: Partial<HistoricalBar> = {}): HistoricalBar =>
+  ({ t: FILL_BAR_START, o: 100, h: 101, l: 99.5, c: 100.75, v: 500, ...overrides });
+const fillCommand = (overrides: Partial<PendingOrderFill> = {}): PendingOrderFill => ({
+  orderId: PLACE_ORDER_ID, bar: fillBar(), actionId: FILL_ACTION_ID, tradeId: FILL_TRADE_ID,
+  clientCreatedAt: ISO, displayTimeframe: '1m', speed: 1, ...overrides,
+});
+/** Narrows the union so a produced Entry's own fields can be asserted. */
+const entryAt = (filled: BacktestSession, index = 0): BacktestEntryAction => {
+  const action = filled.actions[index];
+  if (action.kind !== 'entry') throw new Error('expected a pending Entry');
+  return action;
+};
+/** An active session holding exactly one working pending order created at T0. */
+const workingFor = (overrides: Partial<PendingOrderPlacement> = {}) =>
+  appendPendingOrderCreated(session(), placement(overrides), progress(), ISO);
+
+describe('B2e-b3 atomic pending fill', () => {
+  it('appends one FILLED event and one Entry in a single valid next session', () => {
+    const before = workingFor();
+    const filled = appendPendingOrderFill(before, fillCommand(), '2026-08-14T12:07:00.000Z');
+    expect(filled.actions).toEqual([{
+      actionVersion: 1, actionId: FILL_ACTION_ID, tradeId: FILL_TRADE_ID, sessionId: SESSION_ID,
+      sequence: 1, kind: 'entry', side: 'long', quantity: 2, initialStopPrice: null,
+      fill: {
+        decisionUtcMs: FILL_BAR_CLOSE, sourceBarStartUtcMs: FILL_BAR_START,
+        sourceBarCloseUtcMs: FILL_BAR_CLOSE, price: 100.25,
+        basis: 'pending_order_trigger', orderId: PLACE_ORDER_ID,
+      },
+      clientCreatedAt: ISO,
+    }]);
+    expect(filled.orderEvents).toEqual([
+      { kind: 'created', orderId: PLACE_ORDER_ID, eventUtcMs: T0, type: 'buy_stop', price: 100.25, quantity: 2 },
+      { kind: 'filled', orderId: PLACE_ORDER_ID, eventUtcMs: FILL_BAR_CLOSE, actionId: FILL_ACTION_ID },
+    ]);
+    // Exactly one action sequence is consumed; order events consume none.
+    expect(filled.actions).toHaveLength(before.actions.length + 1);
+    expect(filled.orderEvents).toHaveLength(before.orderEvents.length + 1);
+    expect(filled.revision).toBe(before.revision + 1);
+    expect(filled.updatedAt).toBe('2026-08-14T12:07:00.000Z');
+    // The CREATED event is never edited, and the input session is never mutated.
+    expect(filled.orderEvents[0]).toEqual(before.orderEvents[0]);
+    expect(before.actions).toEqual([]);
+    expect(before.orderEvents).toHaveLength(1);
+    expect(validateBacktestSession(filled)).toBe(true);
+  });
+
+  it('derives the progress cursor from the decision and keeps only the caller view settings', () => {
+    const filled = appendPendingOrderFill(workingFor(), fillCommand({ displayTimeframe: '15m', speed: 5 }), ISO);
+    // Permanently equal by construction: the command accepts no cursor at all.
+    expect(filled.cursorUtcMs).toBe(FILL_BAR_CLOSE);
+    expect(filled.actions[0].fill.decisionUtcMs).toBe(filled.cursorUtcMs);
+    expect(filled.orderEvents[1].eventUtcMs).toBe(filled.cursorUtcMs);
+    expect(filled.actions[0].fill.sourceBarCloseUtcMs).toBe(filled.cursorUtcMs);
+    expect(filled).toMatchObject({ displayTimeframe: '15m', speed: 5 });
+  });
+
+  it('resolves the order, leaves it non-working, and opens a new INITIAL position', () => {
+    const filled = appendPendingOrderFill(workingFor(), fillCommand(), ISO);
+    expect(workingPendingOrders(filled)).toEqual([]);
+    expect(projectBacktestSession(filled).openAggregate).toMatchObject({
+      tradeId: FILL_TRADE_ID, side: 'long', totalEntryQuantity: 2, remainingQuantity: 2,
+      weightedAverageEntryPrice: 100.25, initialStopPrice: null, anchoredRisk: null,
+    });
+    expect(projectBacktestSession(filled).openAggregate?.entries).toHaveLength(1);
+  });
+
+  it('never routes through appendBacktestAction, whose released pending guard still rejects the same Entry', () => {
+    const working = workingFor();
+    const produced = appendPendingOrderFill(working, fillCommand(), ISO).actions[0];
+    // The b2 rule is untouched and carries no bypass: the very Entry the
+    // compound transform produced is still refused by the generic append.
+    expect(() => appendBacktestAction(working, produced, progress(FILL_BAR_CLOSE), ISO)).toThrow('invalid_transition');
+  });
+
+  it('derives side, quantity, stop, price and every instant, ignoring any smuggled override', () => {
+    const smuggled = {
+      ...fillCommand(), side: 'short', quantity: 99, initialStopPrice: 50, price: 1,
+      basis: 'revealed_1m_close', decisionUtcMs: 1, cursorUtcMs: 1, sourceBarCloseUtcMs: 1,
+    } as unknown as PendingOrderFill;
+    const filled = appendPendingOrderFill(workingFor(), smuggled, ISO);
+    expect(filled.actions[0]).toMatchObject({ side: 'long', quantity: 2, initialStopPrice: null });
+    expect(filled.actions[0].fill).toMatchObject({ price: 100.25, basis: 'pending_order_trigger', decisionUtcMs: FILL_BAR_CLOSE });
+    expect(filled.cursorUtcMs).toBe(FILL_BAR_CLOSE);
+  });
+
+  it('produces the correct side, price, basis and linkage for all four order types', () => {
+    const bar = fillBar({ o: 100.25, h: 101, l: 99.5, c: 100 });
+    const expected: Record<PendingOrderType, 'long' | 'short'> = {
+      buy_stop: 'long', sell_stop: 'short', buy_limit: 'long', sell_limit: 'short',
+    };
+    for (const [type, side] of Object.entries(expected) as [PendingOrderType, 'long' | 'short'][]) {
+      const filled = appendPendingOrderFill(workingFor({ type }), fillCommand({ bar }), ISO);
+      expect([type, entryAt(filled).side]).toEqual([type, side]);
+      expect(filled.actions[0].fill).toEqual({
+        decisionUtcMs: FILL_BAR_CLOSE, sourceBarStartUtcMs: FILL_BAR_START, sourceBarCloseUtcMs: FILL_BAR_CLOSE,
+        price: 100.25, basis: 'pending_order_trigger', orderId: PLACE_ORDER_ID,
+      });
+      expect(validateBacktestSession(filled)).toBe(true);
+    }
+  });
+
+  it('persists a gapped stop fill at the imported off-tick bar open, unrounded', () => {
+    // Buy Stop 4200.00 gapped through: the bar opened at 4203.13, which is not
+    // tick-aligned and is neither snapped nor rejected.
+    const gapped = appendPendingOrderFill(
+      workingFor({ price: 4200 }),
+      fillCommand({ bar: fillBar({ o: 4203.13, h: 4203.5, l: 4203, c: 4203.25 }) }),
+      ISO,
+    );
+    expect(gapped.actions[0].fill.price).toBe(4203.13);
+    expect(gapped.orderEvents[0]).toMatchObject({ price: 4200 });
+    expect(validateBacktestSession(gapped)).toBe(true);
+  });
+
+  it('gives a triggered limit no price improvement in either direction', () => {
+    const buy = appendPendingOrderFill(
+      workingFor({ type: 'buy_limit', price: 4200 }),
+      fillCommand({ bar: fillBar({ o: 4199, h: 4199.5, l: 4198, c: 4198.5 }) }), ISO,
+    );
+    expect(buy.actions[0].fill.price).toBe(4200);
+    const sell = appendPendingOrderFill(
+      workingFor({ type: 'sell_limit', price: 4200 }),
+      fillCommand({ bar: fillBar({ o: 4201, h: 4202, l: 4200.5, c: 4201.5 }) }), ISO,
+    );
+    expect(sell.actions[0].fill.price).toBe(4200);
+    expect([entryAt(buy).side, entryAt(sell).side]).toEqual(['long', 'short']);
+  });
+
+  it('rejects a bar that does not satisfy the frozen trigger predicate', () => {
+    const working = workingFor();
+    // Buy Stop 100.25 never reached: this bar's high stops short of it.
+    expect(() => appendPendingOrderFill(working, fillCommand({ bar: fillBar({ h: 100, c: 100 }) }), ISO))
+      .toThrow('pending_trigger_mismatch');
+    // A limit is not filled by exact touch, only by strict penetration.
+    const touched = fillBar({ o: 100.5, h: 101, l: 100.25, c: 100.75 });
+    expect(() => appendPendingOrderFill(workingFor({ type: 'buy_limit' }),
+      fillCommand({ bar: touched }), ISO)).toThrow('pending_trigger_mismatch');
+    expect(appendPendingOrderFill(workingFor({ type: 'buy_limit' }),
+      fillCommand({ bar: { ...touched, l: 100.24 } }), ISO).actions[0].fill.price).toBe(100.25);
+  });
+
+  it('rejects the creation bar and every earlier bar, permanently', () => {
+    const working = workingFor();
+    // The order was created at T0, which is this bar's own close.
+    expect(() => appendPendingOrderFill(working, fillCommand({ bar: fillBar({ t: T0 - 60_000 }) }), ISO))
+      .toThrow('pending_trigger_mismatch');
+    // One minute later the same bar shape triggers, so exclusion is temporal.
+    expect(appendPendingOrderFill(working, fillCommand({ bar: fillBar({ t: T0 }) }), ISO)
+      .actions[0].fill.sourceBarCloseUtcMs).toBe(FILL_BAR_START);
+  });
+
+  it('refuses terminal, unknown and non-working orders without resurrection', () => {
+    const cancelled = appendPendingOrderCancelled(workingFor(), PLACE_ORDER_ID, progress(), ISO);
+    expect(() => appendPendingOrderFill(cancelled, fillCommand(), ISO)).toThrow('invalid_order');
+    expect(() => appendPendingOrderFill(workingFor(), fillCommand({ orderId: OTHER_ORDER_ID }), ISO)).toThrow('invalid_order');
+    expect(() => appendPendingOrderFill(session(), fillCommand(), ISO)).toThrow('invalid_order');
+    const filled = appendPendingOrderFill(workingFor(), fillCommand(), ISO);
+    expect(() => appendPendingOrderFill(filled, fillCommand({
+      actionId: OTHER_ORDER_ID, tradeId: PENDING_TRADE_ID,
+    }), ISO)).toThrow('invalid_order');
+  });
+
+  it('rejects a completed session, malformed identity, metadata and market data', () => {
+    const working = workingFor();
+    expect(() => appendPendingOrderFill({ ...working, status: 'completed' }, fillCommand(), ISO)).toThrow('completed');
+    expect(() => appendPendingOrderFill(working, fillCommand({ actionId: 'nope' }), ISO)).toThrow('invalid_action');
+    expect(() => appendPendingOrderFill(working, fillCommand({ tradeId: 'nope' }), ISO)).toThrow('invalid_action');
+    expect(() => appendPendingOrderFill(working, fillCommand({ clientCreatedAt: 'nope' }), ISO)).toThrow('invalid_action');
+    expect(() => appendPendingOrderFill(working, fillCommand({ orderId: 'nope' }), ISO)).toThrow('invalid_order');
+    expect(() => appendPendingOrderFill(working, fillCommand(), 'nope')).toThrow('invalid_order');
+    expect(() => appendPendingOrderFill(working, fillCommand({ speed: 3 as never }), ISO)).toThrow('invalid_order');
+    expect(() => appendPendingOrderFill(working, fillCommand({ displayTimeframe: '4h' as never }), ISO)).toThrow('invalid_order');
+    for (const bar of [fillBar({ t: -1 }), fillBar({ o: 0 }), fillBar({ h: Number.NaN }), fillBar({ h: 99 }), fillBar({ l: 100.5 })]) {
+      expect(() => appendPendingOrderFill(working, fillCommand({ bar }), ISO), JSON.stringify(bar)).toThrow('invalid_order');
+    }
+  });
+
+  it('refuses to reuse an actionId or a tradeId this session has already traded', () => {
+    const traded = appendBacktestAction(
+      appendBacktestAction(session(), entry(), progress(), ISO), exit(), progress(T0 + 60_000), ISO,
+    );
+    const working = appendPendingOrderCreated(traded, placement(), progress(T0 + 60_000), ISO);
+    const bar = fillBar({ t: T0 + 120_000 });
+    expect(() => appendPendingOrderFill(working, fillCommand({ bar, tradeId: TRADE_ID }), ISO)).toThrow('invalid_transition');
+    expect(() => appendPendingOrderFill(working, fillCommand({ bar, actionId: ENTRY_ID }), ISO)).toThrow('invalid_transition');
+    expect(appendPendingOrderFill(working, fillCommand({ bar }), ISO).actions).toHaveLength(3);
+  });
+
+  it('numbers the pending Entry by action sequence alone, never by event count', () => {
+    const traded = appendBacktestAction(
+      appendBacktestAction(session(), entry(), progress(), ISO), exit(), progress(T0 + 60_000), ISO,
+    );
+    const working = appendPendingOrderCreated(traded, placement(), progress(T0 + 60_000), ISO);
+    const filled = appendPendingOrderFill(working, fillCommand({ bar: fillBar({ t: T0 + 120_000 }) }), ISO);
+    expect(filled.actions.map((action) => action.sequence)).toEqual([1, 2, 3]);
+    expect(filled.orderEvents).toHaveLength(2);
+  });
+
+  it('cannot fire its defence-in-depth high-water guard for a genuinely working order', () => {
+    // The combined mark equals the order's own CREATED instant, and B2e-a
+    // requires a strictly later bar close, so no backward append is reachable.
+    const working = workingFor();
+    expect(projectBacktestSession(working).highWaterMarkUtcMs).toBe(T0);
+    const filled = appendPendingOrderFill(working, fillCommand(), ISO);
+    expect(filled.actions[0].fill.decisionUtcMs).toBeGreaterThan(T0);
+    expect(projectBacktestSession(filled).rewound).toBe(false);
   });
 });

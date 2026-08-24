@@ -2,8 +2,9 @@ import { describe, expect, it } from 'vitest';
 import {
   appendBacktestAction, createBacktestSession, projectBacktestSession,
   validateBacktestAction, validateBacktestSession, validateLegacyBacktestSessionV1,
-  type PendingOrderPlacement,
+  type PendingOrderFill, type PendingOrderPlacement,
 } from '@calculations/backtestSession.js';
+import type { HistoricalBar } from '@apptypes/marketData.js';
 import { USER_STORAGE_LOGICAL_KEYS, createUserStorageScope, type RawStorage } from './storageNamespace.js';
 import { BACKTEST_SESSIONS_LOCK_NAME, BACKTEST_SESSIONS_STORAGE_KEY, createBacktestSessionRepository } from './backtestSessionRepository.js';
 import type { BacktestAction, BacktestEntryAction, BacktestSession } from '@apptypes/backtestSession.js';
@@ -1398,5 +1399,347 @@ describe('B2e-b2 — Market commands and completion under a working order', () =
     expect(storedSession(h).cursorUtcMs).toBe(T0 - 60_000);
     expect(projectBacktestSession(storedSession(h)).rewound).toBe(true);
     expect(storedSession(h).orderEvents).toEqual([]);
+  });
+});
+
+// ─── B2e-b3 — atomic pending fill ─────────────────────────────
+
+const FAID = '5e000000-0000-4000-8000-00000000a001';
+const FTID = '5e000000-0000-4000-8000-00000000a002';
+const FXID = '5e000000-0000-4000-8000-00000000a003';
+const FILL_BAR_START = T0 + 60_000;
+const FILL_BAR_CLOSE = FILL_BAR_START + 60_000;
+const EXIT_AT = FILL_BAR_CLOSE + 60_000;
+
+const fillBar = (overrides: Partial<HistoricalBar> = {}): HistoricalBar =>
+  ({ t: FILL_BAR_START, o: 100, h: 101, l: 99.5, c: 100.75, v: 500, ...overrides });
+const fill = (overrides: Partial<PendingOrderFill> = {}): PendingOrderFill => ({
+  orderId: OID, bar: fillBar(), actionId: FAID, tradeId: FTID, clientCreatedAt: ISO,
+  displayTimeframe: '1m', speed: 1, ...overrides,
+});
+/** The canonical Entry the command above must produce, byte for byte. */
+const expectedPendingEntry = {
+  actionVersion: 1, actionId: FAID, tradeId: FTID, sessionId: SID, sequence: 1,
+  kind: 'entry', side: 'long', quantity: 2, initialStopPrice: null,
+  fill: {
+    decisionUtcMs: FILL_BAR_CLOSE, sourceBarStartUtcMs: FILL_BAR_START, sourceBarCloseUtcMs: FILL_BAR_CLOSE,
+    price: 100.25, basis: 'pending_order_trigger', orderId: OID,
+  },
+  clientCreatedAt: ISO,
+};
+/** A legal Market Exit that closes the position the pending fill opened. */
+const closingExit = {
+  actionVersion: 1 as const, actionId: FXID, tradeId: FTID, sessionId: SID, sequence: 2,
+  kind: 'exit' as const, quantity: 2,
+  fill: {
+    decisionUtcMs: EXIT_AT, sourceBarStartUtcMs: FILL_BAR_CLOSE,
+    sourceBarCloseUtcMs: EXIT_AT, price: 101, basis: 'revealed_1m_close' as const,
+  },
+  clientCreatedAt: ISO,
+};
+
+describe('B2e-b3 — repository pending fill command', () => {
+  it('stores both halves of the fill in ONE verified write, with one revision and a derived cursor', async () => {
+    const h = await withWorkingOrder(setup());
+    const writes = h.storage.writes;
+    const filled = await h.repository.appendPendingFill(SID, 2, fill(), '2026-08-14T12:07:00.000Z');
+    expect(filled.ok && filled.value.revision).toBe(3);
+    expect(h.storage.writes).toBe(writes + 1);
+    const stored = storedSession(h);
+    expect(stored.actions).toEqual([expectedPendingEntry]);
+    expect(stored.orderEvents).toEqual([
+      { kind: 'created', orderId: OID, eventUtcMs: T0, type: 'buy_stop', price: 100.25, quantity: 2 },
+      { kind: 'filled', orderId: OID, eventUtcMs: FILL_BAR_CLOSE, actionId: FAID },
+    ]);
+    // The cursor is derived from the trigger, never supplied by the caller.
+    expect(stored).toMatchObject({ cursorUtcMs: FILL_BAR_CLOSE, updatedAt: '2026-08-14T12:07:00.000Z' });
+    expect(validateBacktestSession(stored)).toBe(true);
+    expect(projectBacktestSession(stored).openAggregate).toMatchObject({ tradeId: FTID, remainingQuantity: 2 });
+  });
+
+  it('persists a gapped stop fill at the imported off-tick bar open, unrounded, in the stored bytes', async () => {
+    const h = setup();
+    await h.repository.createSession(makeSession());
+    expect((await h.repository.placePendingOrder(SID, 1, order({ price: 4200 }), progress(), ISO)).ok).toBe(true);
+    const gapped = fill({ bar: fillBar({ o: 4203.13, h: 4203.5, l: 4203, c: 4203.25 }) });
+    expect((await h.repository.appendPendingFill(SID, 2, gapped, ISO)).ok).toBe(true);
+    // The raw bytes, not just the parsed view: nothing snapped it to 4203.00 or 4203.25.
+    expect(h.storage.values.get(h.key)).toContain('"price":4203.13');
+    expect(storedSession(h).actions[0].fill).toEqual({
+      decisionUtcMs: FILL_BAR_CLOSE, sourceBarStartUtcMs: FILL_BAR_START, sourceBarCloseUtcMs: FILL_BAR_CLOSE,
+      price: 4203.13, basis: 'pending_order_trigger', orderId: OID,
+    });
+    expect(storedSession(h).orderEvents[0]).toMatchObject({ price: 4200 });
+    expect(validateBacktestSession(storedSession(h))).toBe(true);
+  });
+
+  it('recovers an outcome_unknown fill retry idempotently, leaving exactly one durable pair', async () => {
+    const h = await withWorkingOrder(setup());
+    const original = h.storage.getItem.bind(h.storage);
+    let reads = 0;
+    h.storage.getItem = (key: string) => { reads += 1; if (reads === 2) throw new Error('read'); return original(key); };
+    expect(await h.repository.appendPendingFill(SID, 2, fill(), ISO))
+      .toMatchObject({ ok: false, code: 'outcome_unknown' });
+    h.storage.getItem = original;
+    // The write really landed: one Entry, one FILLED, one revision increment.
+    expect(storedSession(h).revision).toBe(3);
+    expect(storedSession(h).actions).toEqual([expectedPendingEntry]);
+    expect(storedSession(h).orderEvents).toHaveLength(2);
+    const writes = h.storage.writes;
+
+    // The caller still believes revision 2, so recovery must precede the
+    // revision check or the retry would falsely report stale_revision.
+    expect(await h.repository.appendPendingFill(SID, 2, fill(), ISO)).toMatchObject({ ok: true, idempotent: true });
+    expect(h.storage.writes).toBe(writes);
+    expect(storedSession(h).revision).toBe(3);
+    expect(storedSession(h).actions).toHaveLength(1);
+    expect(storedSession(h).orderEvents).toHaveLength(2);
+  });
+
+  it('recovers exactly after LATER actions, using the stored sequence rather than actions.length', async () => {
+    const h = await withWorkingOrder(setup());
+    expect((await h.repository.appendPendingFill(SID, 2, fill(), ISO)).ok).toBe(true);
+    expect((await h.repository.appendAction(SID, 3, closingExit, progress(EXIT_AT), ISO)).ok).toBe(true);
+    // The stored pending Entry keeps sequence 1 while actions.length is now 2:
+    // a probe that recomputed the sequence would build sequence 3 and report a
+    // spurious id_collision instead of recovering.
+    expect(storedSession(h).actions.map((a) => a.sequence)).toEqual([1, 2]);
+    expect(storedSession(h).actions.length).toBeGreaterThan(storedSession(h).actions[0].sequence);
+    const writes = h.storage.writes;
+    const retry = await h.repository.appendPendingFill(SID, 2, fill(), ISO);
+    expect(retry).toMatchObject({ ok: true, idempotent: true });
+    expect(h.storage.writes).toBe(writes);
+    expect(storedSession(h).revision).toBe(4);
+    expect(storedSession(h).actions).toHaveLength(2);
+  });
+
+  it('honours an exact recovery after the session has legally completed', async () => {
+    const h = await withWorkingOrder(setup());
+    expect((await h.repository.appendPendingFill(SID, 2, fill(), ISO)).ok).toBe(true);
+    expect((await h.repository.appendAction(SID, 3, closingExit, progress(EXIT_AT), ISO)).ok).toBe(true);
+    expect((await h.repository.completeSession(SID, 4, progress(EXIT_AT), ISO)).ok).toBe(true);
+    const before = h.storage.values.get(h.key)!;
+    const writes = h.storage.writes;
+    // The command being replayed really did land; saying so writes nothing and
+    // never reopens the session.
+    expect(await h.repository.appendPendingFill(SID, 2, fill(), ISO)).toMatchObject({ ok: true, idempotent: true });
+    expect(h.storage.values.get(h.key)).toBe(before);
+    expect(h.storage.writes).toBe(writes);
+    expect(storedSession(h).status).toBe('completed');
+  });
+
+  it('separates a wrong recovery bar from divergent caller identity', async () => {
+    const h = await withWorkingOrder(setup());
+    expect((await h.repository.appendPendingFill(SID, 2, fill(), ISO)).ok).toBe(true);
+    const writes = h.storage.writes;
+    // Right actionId, a bar that triggers nothing: never idempotent success.
+    expect(await h.repository.appendPendingFill(SID, 3, fill({ bar: fillBar({ h: 100, c: 100 }) }), ISO))
+      .toMatchObject({ ok: false, code: 'pending_trigger_mismatch' });
+    // Right actionId, a bar that triggers at a DIFFERENT instant.
+    expect(await h.repository.appendPendingFill(SID, 3, fill({ bar: fillBar({ t: FILL_BAR_CLOSE }) }), ISO))
+      .toMatchObject({ ok: false, code: 'pending_trigger_mismatch' });
+    // The stored bar reproduces the fill exactly, but the identity differs.
+    expect(await h.repository.appendPendingFill(SID, 3, fill({ tradeId: TID }), ISO))
+      .toMatchObject({ ok: false, code: 'id_collision' });
+    expect(await h.repository.appendPendingFill(SID, 3, fill({ clientCreatedAt: '2026-08-14T12:00:01.000Z' }), ISO))
+      .toMatchObject({ ok: false, code: 'id_collision' });
+    expect(h.storage.writes).toBe(writes);
+    expect(storedSession(h).actions).toHaveLength(1);
+  });
+
+  it('reports a legitimate non-trigger bar as pending_trigger_mismatch without touching bytes', async () => {
+    const h = await withWorkingOrder(setup());
+    const before = h.storage.values.get(h.key)!;
+    const writes = h.storage.writes;
+    expect(await h.repository.appendPendingFill(SID, 2, fill({ bar: fillBar({ h: 100, c: 100 }) }), ISO))
+      .toMatchObject({ ok: false, code: 'pending_trigger_mismatch' });
+    // Creation-bar exclusion is temporal, and is the same code.
+    expect(await h.repository.appendPendingFill(SID, 2, fill({ bar: fillBar({ t: T0 - 60_000 }) }), ISO))
+      .toMatchObject({ ok: false, code: 'pending_trigger_mismatch' });
+    expect(h.storage.values.get(h.key)).toBe(before);
+    expect(h.storage.writes).toBe(writes);
+    expect(storedSession(h).revision).toBe(2);
+  });
+
+  it('rejects a reused actionId or tradeId BEFORE the revision check', async () => {
+    const h = setup();
+    await h.repository.createSession(makeSession());
+    expect((await h.repository.appendAction(SID, 1, action({ quantity: 2 }), progress(), ISO)).ok).toBe(true);
+    const marketExit = {
+      ...closingExit, actionId: '44444444-4444-4444-8444-444444444444', tradeId: TID,
+      fill: { ...closingExit.fill, decisionUtcMs: T0 + 60_000, sourceBarStartUtcMs: T0, sourceBarCloseUtcMs: T0 + 60_000 },
+    };
+    expect((await h.repository.appendAction(SID, 2, marketExit, progress(T0 + 60_000), ISO)).ok).toBe(true);
+    expect((await h.repository.placePendingOrder(SID, 3, order(), progress(T0 + 60_000), ISO)).ok).toBe(true);
+    const writes = h.storage.writes;
+    // Stored revision is 4 and the caller believes 1: revision-first ordering
+    // would hide both identity conflicts behind stale_revision.
+    expect(await h.repository.appendPendingFill(SID, 1, fill({ actionId: AID }), ISO))
+      .toMatchObject({ ok: false, code: 'id_collision' });
+    expect(await h.repository.appendPendingFill(SID, 1, fill({ tradeId: TID }), ISO))
+      .toMatchObject({ ok: false, code: 'id_collision' });
+    expect(h.storage.writes).toBe(writes);
+    expect(storedSession(h).actions).toHaveLength(2);
+  });
+
+  it('refuses cancelled, unknown and foreign-identity filled orders without resurrecting them', async () => {
+    const cancelled = await withWorkingOrder(setup());
+    // The cancel race: a scanner saw the order working, another writer cancelled
+    // it, and the re-read inside the lock is what decides.
+    expect((await cancelled.repository.cancelPendingOrder(SID, 2, OID, progress(), ISO)).ok).toBe(true);
+    const before = cancelled.storage.values.get(cancelled.key)!;
+    const writes = cancelled.storage.writes;
+    expect(await cancelled.repository.appendPendingFill(SID, 2, fill(), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_order' });
+    expect(await cancelled.repository.appendPendingFill(SID, 3, fill({ orderId: OID_2 }), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_order' });
+    expect(cancelled.storage.values.get(cancelled.key)).toBe(before);
+    expect(cancelled.storage.writes).toBe(writes);
+
+    // The concurrent-fill race: the same order already filled under ANOTHER
+    // action identity is a different outcome, never this caller's success.
+    const raced = await withWorkingOrder(setup());
+    expect((await raced.repository.appendPendingFill(SID, 2, fill(), ISO)).ok).toBe(true);
+    const racedWrites = raced.storage.writes;
+    expect(await raced.repository.appendPendingFill(SID, 3, fill({
+      actionId: '5e000000-0000-4000-8000-00000000b001', tradeId: '5e000000-0000-4000-8000-00000000b002',
+    }), ISO)).toMatchObject({ ok: false, code: 'invalid_order' });
+    expect(raced.storage.writes).toBe(racedWrites);
+    expect(raced.storage.values.get(raced.key)).toContain('"kind":"filled"');
+    expect(storedSession(raced).actions).toHaveLength(1);
+  });
+
+  it('rejects a stale revision once no exact pair exists, including after saveProgress', async () => {
+    const h = await withWorkingOrder(setup());
+    expect((await h.repository.saveProgress(SID, 2, progress(T0), ISO)).ok).toBe(true);
+    const writes = h.storage.writes;
+    expect(await h.repository.appendPendingFill(SID, 2, fill(), ISO))
+      .toMatchObject({ ok: false, code: 'stale_revision' });
+    expect(h.storage.writes).toBe(writes);
+    expect(storedSession(h).actions).toEqual([]);
+    // The very same command at the current revision succeeds: nothing about the
+    // bar or the order was the reason.
+    expect((await h.repository.appendPendingFill(SID, 3, fill(), ISO)).ok).toBe(true);
+    expect(storedSession(h).actions).toHaveLength(1);
+  });
+
+  it('reports not_found and malformed caller identity or metadata without touching bytes', async () => {
+    const h = await withWorkingOrder(setup());
+    const before = h.storage.values.get(h.key)!;
+    const writes = h.storage.writes;
+    expect(await h.repository.appendPendingFill('11111111-1111-4111-8111-11111111ffff', 2, fill(), ISO))
+      .toMatchObject({ ok: false, code: 'not_found' });
+    expect(await h.repository.appendPendingFill(SID, 2, fill({ orderId: 'nope' }), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_order' });
+    for (const candidate of [fill({ actionId: 'nope' }), fill({ tradeId: 'nope' })]) {
+      expect(await h.repository.appendPendingFill(SID, 2, candidate, ISO))
+        .toMatchObject({ ok: false, code: 'invalid_action' });
+    }
+    for (const candidate of [fill({ clientCreatedAt: 'nope' }), fill({ speed: 3 as never }),
+      fill({ displayTimeframe: '4h' as never }), fill({ bar: fillBar({ o: 0 }) })]) {
+      expect(await h.repository.appendPendingFill(SID, 2, candidate, ISO))
+        .toMatchObject({ ok: false, code: 'invalid_order' });
+    }
+    expect(h.storage.values.get(h.key)).toBe(before);
+    expect(h.storage.writes).toBe(writes);
+  });
+
+  it('fails closed on half-state stored bytes and never repairs them', async () => {
+    const h = await withWorkingOrder(setup());
+    const orphaned = {
+      ...storedSession(h),
+      orderEvents: [...storedSession(h).orderEvents, { kind: 'filled', orderId: OID, eventUtcMs: FILL_BAR_CLOSE, actionId: FAID }],
+    };
+    // A FILLED event with no Entry cannot be a valid session at all.
+    expect(validateBacktestSession(orphaned)).toBe(false);
+    const raw = JSON.stringify({ schemaVersion: 2, ownerUserId: OWNER, sessions: { [SID]: orphaned } });
+    h.storage.values.set(h.key, raw);
+    const writes = h.storage.writes;
+    expect(await h.repository.appendPendingFill(SID, 2, fill(), ISO)).toMatchObject({ ok: false, code: 'corrupt' });
+    expect(h.storage.values.get(h.key)).toBe(raw);
+    expect(h.storage.writes).toBe(writes);
+  });
+
+  it('preserves the original bytes when the write or its verification fails', async () => {
+    const quota = await withWorkingOrder(setup());
+    const before = quota.storage.values.get(quota.key)!;
+    quota.storage.failWrite = new DOMException('full', 'QuotaExceededError');
+    expect(await quota.repository.appendPendingFill(SID, 2, fill(), ISO))
+      .toMatchObject({ ok: false, code: 'quota_exceeded' });
+    expect(quota.storage.values.get(quota.key)).toBe(before);
+
+    const dropped = await withWorkingOrder(setup());
+    const droppedBefore = dropped.storage.values.get(dropped.key)!;
+    dropped.storage.dropWrite = true;
+    expect(await dropped.repository.appendPendingFill(SID, 2, fill(), ISO))
+      .toMatchObject({ ok: false, code: 'verification_failed' });
+    expect(dropped.storage.values.get(dropped.key)).toBe(droppedBefore);
+  });
+
+  it('decides on bytes re-read INSIDE the lock, so a cancel that lands while it waits wins', async () => {
+    const storage = new MemoryStorage();
+    const scope = createUserStorageScope(OWNER, storage);
+    const key = scope.physicalKey(BACKTEST_SESSIONS_STORAGE_KEY);
+    const other = createBacktestSessionRepository(scope, { runExclusive: immediate });
+    expect((await other.createSession(makeSession())).ok).toBe(true);
+    expect((await other.placePendingOrder(SID, 1, order(), progress(), ISO)).ok).toBe(true);
+    // The competing cancel lands AFTER this command was issued against a working
+    // order at revision 2, and before its own task body runs. Only a read taken
+    // inside the lock can see it.
+    const contended = createBacktestSessionRepository(scope, {
+      runExclusive: async <T>(_name: string, task: () => Promise<T>): Promise<T> => {
+        expect((await other.cancelPendingOrder(SID, 2, OID, progress(), ISO)).ok).toBe(true);
+        return task();
+      },
+    });
+    const writes = storage.writes;
+    expect(await contended.appendPendingFill(SID, 2, fill(), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_order' });
+    // Exactly the competing cancel's single write; this command adds none,
+    // so nothing is resurrected or overwritten and no FILLED or Entry appears.
+    expect(storage.writes).toBe(writes + 1);
+    const stored = JSON.parse(storage.values.get(key)!).sessions[SID] as BacktestSession;
+    expect(stored.actions).toEqual([]);
+    expect(stored.orderEvents.map((event) => event.kind)).toEqual(['created', 'cancelled']);
+    expect(stored.revision).toBe(3);
+  });
+
+  it('recovers when another writer lands the exact same pair while the lock is contended', async () => {
+    const storage = new MemoryStorage();
+    const scope = createUserStorageScope(OWNER, storage);
+    const key = scope.physicalKey(BACKTEST_SESSIONS_STORAGE_KEY);
+    const other = createBacktestSessionRepository(scope, { runExclusive: immediate });
+    expect((await other.createSession(makeSession())).ok).toBe(true);
+    expect((await other.placePendingOrder(SID, 1, order(), progress(), ISO)).ok).toBe(true);
+    const contended = createBacktestSessionRepository(scope, {
+      runExclusive: async <T>(_name: string, task: () => Promise<T>): Promise<T> => {
+        expect((await other.appendPendingFill(SID, 2, fill(), ISO)).ok).toBe(true);
+        return task();
+      },
+    });
+    const writes = storage.writes;
+    expect(await contended.appendPendingFill(SID, 2, fill(), ISO)).toMatchObject({ ok: true, idempotent: true });
+    // Exactly the competing writer's single write; this command adds none.
+    expect(storage.writes).toBe(writes + 1);
+    const stored = JSON.parse(storage.values.get(key)!).sessions[SID] as BacktestSession;
+    expect(stored.revision).toBe(3);
+    expect(stored.actions).toHaveLength(1);
+    expect(stored.orderEvents.filter((event) => event.kind === 'filled')).toHaveLength(1);
+  });
+
+  it('leaves the released Market command coupling and its guard untouched', async () => {
+    const h = await withWorkingOrder(setup());
+    // The b2 rule still holds: a working order owns the next Entry, and the
+    // pending fill is not a way around it.
+    expect(await h.repository.appendAction(SID, 2, action(), progress(), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_action' });
+    expect((await h.repository.appendPendingFill(SID, 2, fill(), ISO)).ok).toBe(true);
+    // A position is now open, so a Market Entry is refused for the released
+    // B2c reason instead, and the filled order is never reusable.
+    expect(await h.repository.placePendingOrder(SID, 3, order({ orderId: OID_2 }), progress(FILL_BAR_CLOSE), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_order' });
+    expect(await h.repository.completeSession(SID, 3, progress(FILL_BAR_CLOSE), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_session' });
+    expect(storedSession(h).revision).toBe(3);
   });
 });

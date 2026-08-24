@@ -1,11 +1,14 @@
 import { getFuturesInstrument } from '@constants/futuresInstruments.js';
-import { pendingOrderSide, validatePendingOrderEvents, workingPendingOrdersAt } from '@calculations/pendingOrder.js';
-import { MINUTE_MS } from '@apptypes/marketData.js';
+import {
+  pendingOrderSide, resolvePendingOrderTrigger, validatePendingOrderEvents, workingPendingOrdersAt,
+} from '@calculations/pendingOrder.js';
+import { MINUTE_MS, type HistoricalBar } from '@apptypes/marketData.js';
 import {
   PENDING_ORDER_TYPES,
-  type PendingOrderCreatedEvent, type PendingOrderEvent, type PendingOrderType, type ProjectedPendingOrder,
+  type PendingOrderCreatedEvent, type PendingOrderEvent, type PendingOrderFilledEvent,
+  type PendingOrderTerms, type PendingOrderTriggerDecision, type PendingOrderType, type ProjectedPendingOrder,
 } from '@apptypes/pendingOrder.js';
-import { REPLAY_SPEEDS, type ReplayTimeframe } from '@apptypes/replay.js';
+import { REPLAY_SPEEDS, type ReplaySpeed, type ReplayTimeframe } from '@apptypes/replay.js';
 import {
   BACKTEST_ACTION_VERSION, BACKTEST_FILL_BASIS, BACKTEST_SESSION_SCHEMA_VERSION,
   BACKTEST_SESSION_SCHEMA_VERSION_V1, PENDING_ORDER_FILL_BASIS,
@@ -33,7 +36,7 @@ const FILLED_EVENT_KEYS = ['kind', 'orderId', 'eventUtcMs', 'actionId'] as const
 
 export type BacktestDomainFailure =
   | 'invalid_session' | 'invalid_action' | 'invalid_order' | 'invalid_transition' | 'series_mismatch'
-  | 'rewound' | 'completed' | 'position_open';
+  | 'rewound' | 'completed' | 'position_open' | 'pending_trigger_mismatch';
 
 /**
  * The cursor at which the COMPLETE canonical history is visible. Command
@@ -51,6 +54,30 @@ export interface PendingOrderPlacement {
   type: PendingOrderType;
   price: number;
   quantity: number;
+}
+
+/**
+ * The canonical terms a pending-FILL command supplies.
+ *
+ * Everything about the execution itself is deliberately ABSENT and derived: no
+ * fill price, basis, side, quantity, bar instant or cursor is ever accepted from
+ * the caller. One canonical 1m bar is the sole market-data input, and B2e-a
+ * alone turns it into a decision.
+ *
+ * `actionId` and `tradeId` are minted ONCE by the caller and replayed verbatim,
+ * which is what makes an interrupted fill recoverable. The progress fields are
+ * the caller's current NON-TIME view settings only — the cursor is derived from
+ * the trigger bar, never supplied, so no navigation target can reach this far.
+ */
+export interface PendingOrderFill {
+  orderId: string;
+  /** Exactly ONE canonical 1m bar: no history, look-ahead or series identity. */
+  bar: HistoricalBar;
+  actionId: string;
+  tradeId: string;
+  clientCreatedAt: string;
+  displayTimeframe: ReplayTimeframe;
+  speed: ReplaySpeed;
 }
 
 export function isUuid(value: unknown): value is string {
@@ -858,6 +885,167 @@ export function appendPendingOrderCancelled(
   const next: BacktestSession = {
     ...session, ...progress, updatedAt, revision: session.revision + 1,
     orderEvents: [...session.orderEvents, { kind: 'cancelled', orderId, eventUtcMs: progress.cursorUtcMs }],
+  };
+  if (!validateBacktestSession(next)) throw new Error('invalid_session');
+  return next;
+}
+
+/**
+ * The market-data trust boundary for a pending fill.
+ *
+ * Only the bar's OWN shape is provable here. A canonical bar carries no series
+ * identity, so nothing in this module can tell whether it belongs to the
+ * session's contract; sourcing the right bar from `session.series` is the
+ * caller's responsibility and arrives in B2e-c. No history is read, no bar set
+ * is reachable, and nothing looks ahead.
+ *
+ * Only the fields that can reach a trigger decision or the persisted fill are
+ * proven. Volume is not among them — B2e-a never reads it and it is never
+ * stored — so it is deliberately not a validity criterion here.
+ */
+function isCanonicalMinuteBar(value: unknown): value is HistoricalBar {
+  if (!value || typeof value !== 'object') return false;
+  const bar = value as HistoricalBar;
+  return isUtcMs(bar.t)
+    && [bar.o, bar.h, bar.l, bar.c].every((price) => Number.isFinite(price) && price > 0)
+    && bar.h >= Math.max(bar.o, bar.c) && bar.l <= Math.min(bar.o, bar.c);
+}
+
+function pendingOrderTermsOf(created: PendingOrderCreatedEvent): PendingOrderTerms {
+  return {
+    orderId: created.orderId, type: created.type, price: created.price,
+    quantity: created.quantity, createdAtUtcMs: created.eventUtcMs,
+  };
+}
+
+/**
+ * The SINGLE trigger/fill authority over a stored CREATED event and one bar.
+ *
+ * It contributes no arithmetic: B2e-a's `resolvePendingOrderTrigger` owns the
+ * frozen predicate, the fill price and the creation-bar exclusion alike. It
+ * exists so the compound transform and the repository's recovery probe reach
+ * that one resolver through one mapping of the persisted event to its terms.
+ *
+ * A bar that is not canonical yields no decision at all — a caller who cannot
+ * present a well-formed bar has not proven which fill is being commanded.
+ */
+export function resolvePendingFillDecision(
+  created: PendingOrderCreatedEvent, bar: HistoricalBar,
+): PendingOrderTriggerDecision | null {
+  return isCanonicalMinuteBar(bar) ? resolvePendingOrderTrigger(pendingOrderTermsOf(created), bar) : null;
+}
+
+/**
+ * The deterministic Pending Entry produced by one CREATED order and one trigger
+ * decision. Side, quantity and every fill field are DERIVED; the caller
+ * contributes identity and metadata only, and there is no bypass flag.
+ *
+ * `sequence` is an explicit parameter and is never derived here. The compound
+ * transform passes the next free sequence; the repository's recovery probe
+ * passes the STORED duplicate's own sequence, because a later legal action may
+ * have advanced `actions.length` since the fill landed while the stored Entry's
+ * sequence is fixed — and `canonicalActionEqual` compares sequence.
+ *
+ * It builds and returns. It mutates nothing, validates no session, appends
+ * nothing, persists nothing and touches no revision.
+ */
+export function buildPendingFillEntryAction(
+  created: PendingOrderCreatedEvent,
+  command: PendingOrderFill,
+  sessionId: string,
+  decision: PendingOrderTriggerDecision,
+  sequence: number,
+): BacktestEntryAction {
+  return {
+    actionVersion: BACKTEST_ACTION_VERSION,
+    actionId: command.actionId,
+    tradeId: command.tradeId,
+    sessionId,
+    sequence,
+    kind: 'entry',
+    side: pendingOrderSide(created.type) === 'buy' ? 'long' : 'short',
+    quantity: created.quantity,
+    // A pending Entry never carries a stop: the fill price is unknown when the
+    // order is placed, and a gap can trade through the intended stop first.
+    initialStopPrice: null,
+    fill: {
+      decisionUtcMs:       decision.decisionUtcMs,
+      sourceBarStartUtcMs: decision.sourceBarStartUtcMs,
+      sourceBarCloseUtcMs: decision.sourceBarCloseUtcMs,
+      price:               decision.price,
+      basis:               PENDING_ORDER_FILL_BASIS,
+      orderId:             created.orderId,
+    },
+    clientCreatedAt: command.clientCreatedAt,
+  };
+}
+
+/**
+ * Fills one working pending order ATOMICALLY.
+ *
+ * A pending fill is ONE transform producing ONE complete next session that
+ * already holds both halves — the FILLED event and the Entry action it points
+ * at. It is never composed from two appends, and `appendBacktestAction` is not
+ * called: the b2 rule that a working pending order rejects every Entry-kind
+ * action stays exactly as released, with no bypass option added to it.
+ * The postcondition therefore proves ONE finished pair: as in every released
+ * command, the input session is validated first and the next session
+ * afterwards, with no third validation of a half-built state in between. No
+ * state holding only one half is ever constructed, validated or persisted.
+ *
+ * The Replay cursor is DERIVED — `progress.cursorUtcMs` is the decision instant
+ * — so this command knows nothing of any later navigation target, and
+ * `fill.decisionUtcMs === progress.cursorUtcMs` holds by construction.
+ *
+ * A valid working pending entry order cannot coexist with an open position, so
+ * this always opens a NEW trade and can never be a Scale In.
+ */
+export function appendPendingOrderFill(
+  session: BacktestSession, command: PendingOrderFill, updatedAt: string,
+): BacktestSession {
+  if (session.status === 'completed') throw new Error('completed');
+  if (!validateBacktestSession(session)) throw new Error('invalid_session');
+  if (!isUuid(command.actionId) || !isUuid(command.tradeId)
+    || !isIsoUtc(command.clientCreatedAt)) throw new Error('invalid_action');
+  if (!isUuid(command.orderId) || !isIsoUtc(updatedAt) || !isCanonicalMinuteBar(command.bar)
+    || !TIMEFRAMES.includes(command.displayTimeframe)
+    || !(REPLAY_SPEEDS as readonly number[]).includes(command.speed)) throw new Error('invalid_order');
+  // Terminal and unknown orders alike simply are not working; nothing here can
+  // resurrect one, because no mutable status exists to rewrite.
+  if (!workingPendingOrders(session).some((order) => order.orderId === command.orderId)) throw new Error('invalid_order');
+  const created = session.orderEvents.find(
+    (event): event is PendingOrderCreatedEvent => event.kind === 'created' && event.orderId === command.orderId,
+  );
+  if (created === undefined) throw new Error('invalid_order');
+  const decision = resolvePendingFillDecision(created, command.bar);
+  // Predicate unmet, or a bar that had already closed when the order was placed.
+  if (decision === null) throw new Error('pending_trigger_mismatch');
+  const progress: SessionProgress = {
+    cursorUtcMs: decision.decisionUtcMs,
+    displayTimeframe: command.displayTimeframe,
+    speed: command.speed,
+  };
+  // Defence in depth over the same combined authority every other command uses.
+  // For a genuinely working order it is redundant by valid-state proof — the
+  // high-water mark equals that order's CREATED instant, and B2e-a requires a
+  // strictly later bar close — so it is symmetry, not an independent guard.
+  const existingHighWater = canonicalHighWaterMarkUtcMs(session);
+  if (existingHighWater !== null && decision.decisionUtcMs < existingHighWater) throw new Error('rewound');
+  // A pending fill always opens a new trade, so neither identity may be reused.
+  if (session.actions.some((action) => action.tradeId === command.tradeId
+    || action.actionId === command.actionId)) throw new Error('invalid_transition');
+  const entry = buildPendingFillEntryAction(
+    created, command, session.sessionId, decision, session.actions.length + 1,
+  );
+  // Linkage and lifecycle only: the Entry action owns the fill truth, so no
+  // price, bar instant, quantity or side is duplicated onto the event.
+  const filled: PendingOrderFilledEvent = {
+    kind: 'filled', orderId: created.orderId, eventUtcMs: decision.decisionUtcMs, actionId: command.actionId,
+  };
+  const next: BacktestSession = {
+    ...session, ...progress, updatedAt, revision: session.revision + 1,
+    actions: [...session.actions, entry],
+    orderEvents: [...session.orderEvents, filled],
   };
   if (!validateBacktestSession(next)) throw new Error('invalid_session');
   return next;

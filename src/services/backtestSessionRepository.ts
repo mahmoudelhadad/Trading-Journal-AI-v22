@@ -1,11 +1,13 @@
 import type { UserStorageScope } from './storageNamespace.js';
 import {
-  appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated, canonicalActionEqual,
-  isUuid, projectBacktestSession, upgradeLegacyBacktestSession, validateBacktestAction,
+  appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated, appendPendingOrderFill,
+  buildPendingFillEntryAction, canonicalActionEqual, isUuid, projectBacktestSession,
+  resolvePendingFillDecision, upgradeLegacyBacktestSession, validateBacktestAction,
   validateBacktestSession, validateLegacyBacktestSessionV1, workingPendingOrders,
-  type PendingOrderPlacement,
+  type PendingOrderFill, type PendingOrderPlacement,
 } from '@calculations/backtestSession.js';
-import type { BacktestAction, BacktestSession, SessionProgress } from '@apptypes/backtestSession.js';
+import { PENDING_ORDER_FILL_BASIS, type BacktestAction, type BacktestSession, type SessionProgress } from '@apptypes/backtestSession.js';
+import type { PendingOrderCreatedEvent } from '@apptypes/pendingOrder.js';
 
 export const BACKTEST_SESSIONS_STORAGE_KEY = 'fxj_v4_backtest_sessions' as const;
 /**
@@ -47,6 +49,21 @@ export type BacktestPendingOrderFailureCode = BacktestRepositoryFailureCode | 'i
 export type BacktestPendingOrderResult = { ok: true; value: BacktestSession; idempotent?: boolean }
   | { ok: false; code: BacktestPendingOrderFailureCode; message: string };
 
+/**
+ * 'pending_trigger_mismatch' is the ONLY fill-specific code, and it is confined
+ * to this one command. It says exactly one thing: the supplied bar does not
+ * produce a valid B2e-a trigger decision for the target order — predicate
+ * unmet, bar already closed when the order was placed, or, on a recovery retry,
+ * a bar that cannot reproduce the stored fill. None of those is damaged storage
+ * or a malformed order, so 'corrupt', 'invalid_session' and 'invalid_order' all
+ * stay untruthful for it. Like 'invalid_order' before it, this widens the
+ * released union rather than joining it.
+ */
+export type BacktestPendingFillFailureCode = BacktestPendingOrderFailureCode | 'pending_trigger_mismatch';
+
+export type BacktestPendingFillResult = { ok: true; value: BacktestSession; idempotent?: boolean }
+  | { ok: false; code: BacktestPendingFillFailureCode; message: string };
+
 export interface BacktestSessionRepository {
   listSessions(): Promise<BacktestRepositoryResult<BacktestSession[]>>;
   createSession(session: BacktestSession): Promise<BacktestRepositoryResult<BacktestSession>>;
@@ -64,6 +81,13 @@ export interface BacktestSessionRepository {
 export interface BacktestPendingOrderCommands {
   placePendingOrder(sessionId: string, expectedRevision: number, order: PendingOrderPlacement, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingOrderResult>;
   cancelPendingOrder(sessionId: string, expectedRevision: number, orderId: string, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingOrderResult>;
+  /**
+   * Everything this command needs is on `command` plus the session identity and
+   * the caller's `updatedAt` metadata. No reader, availability manifest,
+   * runtime, snapshot or navigation target is an input, and no cursor is
+   * accepted: the trigger bar's close IS the cursor.
+   */
+  appendPendingFill(sessionId: string, expectedRevision: number, command: PendingOrderFill, updatedAt: string): Promise<BacktestPendingFillResult>;
 }
 
 export interface BacktestRepositoryDependencies {
@@ -75,6 +99,10 @@ function fail<T>(code: BacktestRepositoryFailureCode, message: string = code): B
 }
 
 function failOrder(code: BacktestPendingOrderFailureCode, message: string = code): BacktestPendingOrderResult {
+  return { ok: false, code, message };
+}
+
+function failFill(code: BacktestPendingFillFailureCode, message: string = code): BacktestPendingFillResult {
   return { ok: false, code, message };
 }
 
@@ -165,6 +193,12 @@ export function createBacktestSessionRepository(
   async function lockedOrder(task: () => Promise<BacktestPendingOrderResult>): Promise<BacktestPendingOrderResult> {
     try { return await runExclusive(BACKTEST_SESSIONS_LOCK_NAME, task); }
     catch { return failOrder('lock_unavailable', 'Exclusive Replay-session storage is unavailable.'); }
+  }
+
+  /** The same exclusive lock again, over the wider pending-FILL result union. */
+  async function lockedFill(task: () => Promise<BacktestPendingFillResult>): Promise<BacktestPendingFillResult> {
+    try { return await runExclusive(BACKTEST_SESSIONS_LOCK_NAME, task); }
+    catch { return failFill('lock_unavailable', 'Exclusive Replay-session storage is unavailable.'); }
   }
 
   function verifiedWrite(envelope: BacktestSessionsEnvelope): BacktestRepositoryResult<BacktestSessionsEnvelope> {
@@ -307,6 +341,86 @@ export function createBacktestSessionRepository(
         let next: BacktestSession;
         try { next = appendPendingOrderCancelled(persisted, orderId, progress, updatedAt); }
         catch { return failOrder('invalid_order'); }
+        const nextEnvelope = { ...envelope, sessions: { ...envelope.sessions, [sessionId]: next } };
+        const write = verifiedWrite(nextEnvelope);
+        return write.ok ? { ok: true, value: cloneSession(write.value.sessions[sessionId]) } : write;
+      });
+    },
+
+    /**
+     * Fills one working pending order as ONE logical mutation.
+     *
+     * The read happens INSIDE the shared lock, so every classification below —
+     * cancelled, filled, unknown, stale — reflects the bytes as they stand at
+     * this moment, not as a scanner saw them before the lock was granted. The
+     * whole envelope is written exactly once, carrying both halves of the fill
+     * together; no state holding only one half is ever emitted.
+     *
+     * Ordering is load-bearing and is pinned by tests: exact-pair recovery is
+     * decided BEFORE identity collisions, terminal-order classification, the
+     * active-session requirement and the revision check alike, because a write
+     * that landed but reported 'outcome_unknown' has already advanced the
+     * revision and may since have been followed by other legal history.
+     */
+    appendPendingFill(sessionId: string, expectedRevision: number, command: PendingOrderFill, updatedAt: string): Promise<BacktestPendingFillResult> {
+      return lockedFill(async () => {
+        const read = readExisting();
+        if (!read.ok) return read;
+        const envelope = read.value;
+        if (envelope === null || envelope.sessions[sessionId] === undefined) return failFill('not_found');
+        const persisted = envelope.sessions[sessionId];
+        // Caller identity is proven before anything is probed, so a malformed id
+        // can never be mistaken for a duplicate or a collision.
+        if (!isUuid(command.orderId)) return failFill('invalid_order');
+        if (!isUuid(command.actionId) || !isUuid(command.tradeId)) return failFill('invalid_action');
+        const created = persisted.orderEvents.find(
+          (event): event is PendingOrderCreatedEvent => event.kind === 'created' && event.orderId === command.orderId,
+        );
+        const terminal = persisted.orderEvents.find((event) => event.kind !== 'created' && event.orderId === command.orderId);
+        if (terminal !== undefined && terminal.kind === 'filled' && terminal.actionId === command.actionId) {
+          if (created === undefined) return failFill('corrupt', 'Stored Replay sessions failed validation.');
+          const stored = persisted.actions.find((candidate) => candidate.actionId === command.actionId);
+          // A FILLED event without its Entry is a half-state, which the reader
+          // already rejects as corrupt; the command never repairs stored bytes.
+          if (stored === undefined) return failFill('corrupt', 'Stored Replay sessions failed validation.');
+          const decision = resolvePendingFillDecision(created, command.bar);
+          if (decision === null) return failFill('pending_trigger_mismatch');
+          // The STORED sequence, never a recomputed one: later legal actions may
+          // have advanced actions.length since this fill landed.
+          const expected = buildPendingFillEntryAction(created, command, sessionId, decision, stored.sequence);
+          if (canonicalActionEqual(stored, expected)) return { ok: true, value: cloneSession(persisted), idempotent: true };
+          // The caller holds the right actionId but cannot reproduce the stored
+          // fill. A divergent decision means the wrong bar; an identical one
+          // means divergent caller identity or metadata.
+          return stored.fill.basis === PENDING_ORDER_FILL_BASIS
+            && stored.fill.price === decision.price
+            && stored.fill.sourceBarStartUtcMs === decision.sourceBarStartUtcMs
+            && stored.fill.sourceBarCloseUtcMs === decision.sourceBarCloseUtcMs
+            && stored.fill.decisionUtcMs === decision.decisionUtcMs
+            ? failFill('id_collision') : failFill('pending_trigger_mismatch');
+        }
+        // Not the exact pair, so every remaining use of this actionId is a
+        // conflict. Action identity outranks terminal-order classification.
+        if (persisted.actions.some((candidate) => candidate.actionId === command.actionId)
+          || persisted.orderEvents.some((event) => event.kind === 'filled' && event.actionId === command.actionId)) {
+          return failFill('id_collision');
+        }
+        // A new pending fill opens a new trade, so it may never reuse a tradeId
+        // this session has already traded.
+        if (persisted.actions.some((candidate) => candidate.tradeId === command.tradeId)) return failFill('id_collision');
+        // Unknown, cancelled, or filled under another identity: never resurrected.
+        if (created === undefined || terminal !== undefined) return failFill('invalid_order');
+        // Defence in depth. Valid storage cannot hold a completed session with a
+        // working order, so this is unreachable through the reader; the pure
+        // transform is where the status precondition is proven.
+        if (persisted.status !== 'active') return failFill('invalid_order');
+        if (persisted.revision !== expectedRevision) return failFill('stale_revision');
+        let next: BacktestSession;
+        try { next = appendPendingOrderFill(persisted, command, updatedAt); }
+        catch (error) {
+          return failFill(error instanceof Error && error.message === 'pending_trigger_mismatch'
+            ? 'pending_trigger_mismatch' : 'invalid_order');
+        }
         const nextEnvelope = { ...envelope, sessions: { ...envelope.sessions, [sessionId]: next } };
         const write = verifiedWrite(nextEnvelope);
         return write.ok ? { ok: true, value: cloneSession(write.value.sessions[sessionId]) } : write;

@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   appendBacktestAction, calculateClosedTrade, canonicalActionEqual, createBacktestSession,
-  projectBacktestSession, validateBacktestAction, validateBacktestSession,
+  projectBacktestSession, upgradeLegacyBacktestSession, validateBacktestAction, validateBacktestSession,
+  validateExecutionFill, validateLegacyBacktestSessionV1,
 } from './backtestSession.js';
 import type { BacktestAction, BacktestEntryAction, BacktestSession } from '@apptypes/backtestSession.js';
 
@@ -31,7 +32,7 @@ const exit = (overrides: Partial<Extract<BacktestAction, { kind: 'exit' }>> = {}
 
 describe('Backtest session domain', () => {
   it('creates an explicit active session with immutable 1m series facts', () => {
-    expect(session()).toEqual(expect.objectContaining({ schemaVersion: 1, sessionId: SESSION_ID, status: 'active', revision: 1, actions: [], startedAtReplayUtcMs: T0 }));
+    expect(session()).toEqual(expect.objectContaining({ schemaVersion: 2, orderEvents: [], sessionId: SESSION_ID, status: 'active', revision: 1, actions: [], startedAtReplayUtcMs: T0 }));
     expect(session().series).toEqual({ root: 'NQ', expiryYear: 2026, expiryMonth: 9, timeframe: '1m' });
   });
 
@@ -354,7 +355,7 @@ const scaledSession = (
   initialStopPrice: number | null = null,
   decisionStepMs = 60_000,
 ): BacktestSession => ({
-  schemaVersion: 1, sessionId: SCALE_SESSION_ID,
+  schemaVersion: 2, sessionId: SCALE_SESSION_ID,
   series: { root, expiryYear: 2026, expiryMonth: 9, timeframe: '1m' },
   status: 'active', createdAt: SCALE_ISO, updatedAt: SCALE_ISO,
   startedAtReplayUtcMs: SCALE_T0, cursorUtcMs: SCALE_T0 + legs.length * 60_000,
@@ -376,6 +377,7 @@ const scaledSession = (
       ? { ...base, kind: 'entry' as const, side, initialStopPrice }
       : { ...base, kind: 'exit' as const };
   }),
+  orderEvents: [],
 });
 const atLeg = (session: BacktestSession, index: number) => projectBacktestSession(session, SCALE_T0 + index * 60_000);
 
@@ -944,5 +946,300 @@ describe('B2c Phase 2 — rejected transitions', () => {
     expect(validateBacktestSession({
       ...scaled, actions: [scaled.actions[0], { ...scaled.actions[0], sequence: 2 }],
     })).toBe(false);
+  });
+});
+
+// ─── B2e-b1 — v2 byte language ────────────────────────────────
+
+const ORDER_A = '5e000000-0000-4000-8000-0000000000a1';
+const ORDER_B = '5e000000-0000-4000-8000-0000000000b2';
+const PENDING_ACTION_ID = '5e000000-0000-4000-8000-0000000000c3';
+const PENDING_TRADE_ID = '5e000000-0000-4000-8000-0000000000d4';
+const CREATED_AT_MS = T0;
+const BAR_START = T0 + 60_000;
+const BAR_CLOSE = BAR_START + 60_000;
+
+const marketFill = (overrides: Record<string, unknown> = {}) => ({
+  decisionUtcMs: T0, sourceBarStartUtcMs: T0 - 60_000, sourceBarCloseUtcMs: T0,
+  price: 100, basis: 'revealed_1m_close', ...overrides,
+});
+
+const pendingFill = (overrides: Record<string, unknown> = {}) => ({
+  decisionUtcMs: BAR_CLOSE, sourceBarStartUtcMs: BAR_START, sourceBarCloseUtcMs: BAR_CLOSE,
+  price: 100.25, basis: 'pending_order_trigger', orderId: ORDER_A, ...overrides,
+});
+
+const createdEvent = (overrides: Record<string, unknown> = {}) => ({
+  kind: 'created', orderId: ORDER_A, eventUtcMs: CREATED_AT_MS,
+  type: 'buy_stop', price: 100.25, quantity: 2, ...overrides,
+});
+
+const pendingEntry = (overrides: Record<string, unknown> = {}) => ({
+  actionVersion: 1, actionId: PENDING_ACTION_ID, tradeId: PENDING_TRADE_ID, sessionId: SESSION_ID,
+  sequence: 1, kind: 'entry', side: 'long', quantity: 2, initialStopPrice: null,
+  fill: pendingFill(), clientCreatedAt: ISO, ...overrides,
+});
+
+/** A canonical v2 session whose single pending order created, then filled. */
+const pendingSession = (overrides: Record<string, unknown> = {}): unknown => ({
+  schemaVersion: 2, sessionId: SESSION_ID,
+  series: { root: 'NQ', expiryYear: 2026, expiryMonth: 9, timeframe: '1m' },
+  status: 'active', createdAt: ISO, updatedAt: ISO,
+  startedAtReplayUtcMs: T0, cursorUtcMs: BAR_CLOSE, displayTimeframe: '1m', speed: 1,
+  revision: 3, actions: [pendingEntry()],
+  orderEvents: [createdEvent(), { kind: 'filled', orderId: ORDER_A, eventUtcMs: BAR_CLOSE, actionId: PENDING_ACTION_ID }],
+  ...overrides,
+});
+
+describe('B2e-b1 execution-fill union', () => {
+  it('accepts the released Market fill and rejects an orderId smuggled onto it', () => {
+    expect(validateExecutionFill(marketFill())).toBe(true);
+    expect(validateExecutionFill({ ...marketFill(), orderId: ORDER_A })).toBe(false);
+    // The released decision window is unchanged: at close, and within the minute.
+    expect(validateExecutionFill(marketFill({ decisionUtcMs: T0 + 59_999 }))).toBe(true);
+    expect(validateExecutionFill(marketFill({ decisionUtcMs: T0 + 60_000 }))).toBe(false);
+    expect(validateExecutionFill(marketFill({ decisionUtcMs: T0 - 1 }))).toBe(false);
+  });
+
+  it('accepts a well-formed pending fill and rejects malformed variants', () => {
+    expect(validateExecutionFill(pendingFill())).toBe(true);
+    // An off-tick gap fill is legal: the imported bar open is taken verbatim.
+    expect(validateExecutionFill(pendingFill({ price: 100.123456789 }))).toBe(true);
+    expect(validateExecutionFill(pendingFill({ price: 0 }))).toBe(false);
+    expect(validateExecutionFill(pendingFill({ price: -1 }))).toBe(false);
+    // The decision instant is pinned to the trigger bar close, never after it.
+    expect(validateExecutionFill(pendingFill({ decisionUtcMs: BAR_CLOSE + 1 }))).toBe(false);
+    expect(validateExecutionFill(pendingFill({ sourceBarCloseUtcMs: BAR_START + 30_000 }))).toBe(false);
+    const withoutOrderId: Record<string, unknown> = { ...pendingFill() };
+    delete withoutOrderId.orderId;
+    expect(validateExecutionFill(withoutOrderId)).toBe(false);
+    expect(validateExecutionFill({ ...pendingFill(), extra: true })).toBe(false);
+    expect(validateExecutionFill(pendingFill({ orderId: 'not-a-uuid' }))).toBe(false);
+  });
+
+  it('admits no third basis', () => {
+    expect(validateExecutionFill(marketFill({ basis: 'broker_report' }))).toBe(false);
+  });
+
+  it('refuses a pending fill on an Exit action', () => {
+    const exitAction = {
+      actionVersion: 1, actionId: EXIT_ID, tradeId: PENDING_TRADE_ID, sessionId: SESSION_ID,
+      sequence: 1, kind: 'exit', quantity: 2, fill: pendingFill(), clientCreatedAt: ISO,
+    };
+    expect(validateBacktestAction(exitAction, 'NQ')).toBe(false);
+  });
+
+  it('requires a pending Entry to carry no initial stop', () => {
+    expect(validateBacktestAction(pendingEntry(), 'NQ')).toBe(true);
+    expect(validateBacktestAction(pendingEntry({ initialStopPrice: 99 }), 'NQ')).toBe(false);
+  });
+});
+
+describe('B2e-b1 canonical action equality', () => {
+  it('separates two pending fills that differ only by originating order', () => {
+    const first = pendingEntry() as BacktestAction;
+    const second = pendingEntry({ fill: pendingFill({ orderId: ORDER_B }) }) as BacktestAction;
+    expect(canonicalActionEqual(first, first)).toBe(true);
+    // Same actionId, different order: never idempotent.
+    expect(canonicalActionEqual(first, second)).toBe(false);
+  });
+});
+
+describe('B2e-b1 order-event byte language', () => {
+  it('accepts a created-then-filled history cross-referenced to its Entry', () => {
+    expect(validateBacktestSession(pendingSession())).toBe(true);
+  });
+
+  it('accepts a working order, a cancellation, and same-instant create/cancel', () => {
+    const working = pendingSession({ actions: [], orderEvents: [createdEvent()], revision: 2 });
+    expect(validateBacktestSession(working)).toBe(true);
+    expect(validateBacktestSession(pendingSession({
+      actions: [], revision: 2,
+      orderEvents: [createdEvent(), { kind: 'cancelled', orderId: ORDER_A, eventUtcMs: BAR_CLOSE }],
+    }))).toBe(true);
+    // A same-instant CREATED then CANCELLED projects as cancelled at that instant.
+    expect(validateBacktestSession(pendingSession({
+      actions: [], revision: 2,
+      orderEvents: [
+        createdEvent(), { kind: 'cancelled', orderId: ORDER_A, eventUtcMs: CREATED_AT_MS },
+        createdEvent({ orderId: ORDER_B }),
+      ],
+    }))).toBe(true);
+  });
+
+  it('rejects structurally malformed events', () => {
+    for (const events of [
+      [createdEvent({ orderId: 'nope' })],
+      [createdEvent({ type: 'buy_market' })],
+      [createdEvent({ price: 0 })],
+      [createdEvent({ quantity: 0 })],
+      [createdEvent({ quantity: 1.5 })],
+      [createdEvent({ eventUtcMs: -1 })],
+      [{ kind: 'created', orderId: ORDER_A, eventUtcMs: CREATED_AT_MS, type: 'buy_stop', price: 100.25 }],
+      [{ ...createdEvent(), extra: true }],
+      [{ kind: 'expired', orderId: ORDER_A, eventUtcMs: CREATED_AT_MS }],
+      [createdEvent(), { kind: 'filled', orderId: ORDER_A, eventUtcMs: BAR_CLOSE }],
+    ]) {
+      expect(validateBacktestSession(pendingSession({ actions: [], orderEvents: events })), JSON.stringify(events)).toBe(false);
+    }
+  });
+
+  it('rejects an off-tick order price that no legal command could mint', () => {
+    expect(validateBacktestSession(pendingSession({
+      actions: [], revision: 2, orderEvents: [createdEvent({ price: 100.1 })],
+    }))).toBe(false);
+  });
+
+  it('rejects lifecycle-invalid histories', () => {
+    for (const events of [
+      [createdEvent(), createdEvent()],
+      [{ kind: 'cancelled', orderId: ORDER_A, eventUtcMs: CREATED_AT_MS }],
+      [createdEvent(), { kind: 'cancelled', orderId: ORDER_A, eventUtcMs: CREATED_AT_MS - 1 }],
+      [createdEvent(), { kind: 'cancelled', orderId: ORDER_A, eventUtcMs: BAR_CLOSE },
+        { kind: 'cancelled', orderId: ORDER_A, eventUtcMs: BAR_CLOSE }],
+    ]) {
+      expect(validateBacktestSession(pendingSession({ actions: [], orderEvents: events })), JSON.stringify(events)).toBe(false);
+    }
+  });
+
+  it('rejects two orders working at the same instant', () => {
+    expect(validateBacktestSession(pendingSession({
+      actions: [], revision: 2, orderEvents: [createdEvent(), createdEvent({ orderId: ORDER_B })],
+    }))).toBe(false);
+  });
+
+  it('rejects a completed session that still has a working order', () => {
+    expect(validateBacktestSession(pendingSession({
+      actions: [], revision: 2, status: 'completed', orderEvents: [createdEvent()],
+    }))).toBe(false);
+    // A completed session may of course record resolved order history.
+    expect(validateBacktestSession(pendingSession({
+      actions: [], revision: 2, status: 'completed',
+      orderEvents: [createdEvent(), { kind: 'cancelled', orderId: ORDER_A, eventUtcMs: BAR_CLOSE }],
+    }))).toBe(true);
+  });
+
+  it('rejects a working order coexisting with an open position', () => {
+    const openEntry = { ...entry(), tradeId: PENDING_TRADE_ID, fill: marketFill() };
+    expect(validateBacktestSession(pendingSession({
+      actions: [openEntry], revision: 2,
+      // Created after the Market Entry, while that position is still open.
+      orderEvents: [createdEvent({ eventUtcMs: BAR_CLOSE })],
+    }))).toBe(false);
+  });
+
+  it('does not impose global event-time monotonicity across unrelated orders', () => {
+    // ORDER_B is created and resolved entirely before ORDER_A's own history,
+    // yet appears later in the array. Per-order chronology is what matters.
+    expect(validateBacktestSession(pendingSession({
+      actions: [], revision: 2,
+      orderEvents: [
+        createdEvent({ orderId: ORDER_B, eventUtcMs: T0 - 120_000 }),
+        { kind: 'cancelled', orderId: ORDER_B, eventUtcMs: T0 - 60_000 },
+        createdEvent(),
+      ],
+    }))).toBe(true);
+  });
+});
+
+describe('B2e-b1 FILLED to Entry cross-reference', () => {
+  const withFill = (overrides: Record<string, unknown>) => pendingSession(overrides);
+
+  it('rejects each broken half or mismatched link', () => {
+    const filled = (extra: Record<string, unknown> = {}) => ({
+      kind: 'filled', orderId: ORDER_A, eventUtcMs: BAR_CLOSE, actionId: PENDING_ACTION_ID, ...extra,
+    });
+    for (const [label, session] of [
+      ['FILLED without its Entry', withFill({ actions: [] })],
+      ['pending Entry whose order only ever worked', withFill({ orderEvents: [createdEvent()] })],
+      // Cancelled, so nothing is working and no position/order overlap arises:
+      // only the reverse cross-reference can reject this Entry.
+      ['pending Entry whose order was cancelled, never filled', withFill({
+        orderEvents: [createdEvent(), { kind: 'cancelled', orderId: ORDER_A, eventUtcMs: BAR_CLOSE }],
+      })],
+      ['FILLED naming an unknown action', withFill({ orderEvents: [createdEvent(), filled({ actionId: EXIT_ID })] })],
+      ['fill.orderId disagreeing with the event', withFill({
+        actions: [pendingEntry({ fill: pendingFill({ orderId: ORDER_B }) })],
+      })],
+      ['event instant off the fill decision', withFill({
+        orderEvents: [createdEvent(), filled({ eventUtcMs: BAR_CLOSE + 60_000 })],
+      })],
+      ['quantity disagreeing with the order', withFill({ actions: [pendingEntry({ quantity: 1 })] })],
+      ['side disagreeing with the order type', withFill({
+        actions: [pendingEntry({ side: 'short' })],
+      })],
+      ['a fill from the creation bar itself', withFill({
+        orderEvents: [createdEvent({ eventUtcMs: BAR_CLOSE }), filled()],
+      })],
+      ['a Market Entry linked to an order', withFill({
+        actions: [pendingEntry({ fill: marketFill(), initialStopPrice: null })],
+      })],
+    ] as const) {
+      expect(validateBacktestSession(session), label).toBe(false);
+    }
+  });
+
+  it('enforces the permanently provable price relationship', () => {
+    // A buy stop fills at the worse of its price and the bar open.
+    expect(validateBacktestSession(withFill({ actions: [pendingEntry({ fill: pendingFill({ price: 105 }) })] }))).toBe(true);
+    expect(validateBacktestSession(withFill({ actions: [pendingEntry({ fill: pendingFill({ price: 100 }) })] }))).toBe(false);
+    // A sell stop is the mirror image.
+    const sellStop = (price: number) => withFill({
+      orderEvents: [createdEvent({ type: 'sell_stop' }),
+        { kind: 'filled', orderId: ORDER_A, eventUtcMs: BAR_CLOSE, actionId: PENDING_ACTION_ID }],
+      actions: [pendingEntry({ side: 'short', fill: pendingFill({ price }) })],
+    });
+    expect(validateBacktestSession(sellStop(95))).toBe(true);
+    expect(validateBacktestSession(sellStop(105))).toBe(false);
+    // A limit receives no improvement, so its fill price is pinned exactly.
+    const buyLimit = (price: number) => withFill({
+      orderEvents: [createdEvent({ type: 'buy_limit' }),
+        { kind: 'filled', orderId: ORDER_A, eventUtcMs: BAR_CLOSE, actionId: PENDING_ACTION_ID }],
+      actions: [pendingEntry({ fill: pendingFill({ price }) })],
+    });
+    expect(validateBacktestSession(buyLimit(100.25))).toBe(true);
+    expect(validateBacktestSession(buyLimit(100))).toBe(false);
+    expect(validateBacktestSession(buyLimit(100.5))).toBe(false);
+  });
+});
+
+describe('B2e-b1 legacy v1 upgrade', () => {
+  const legacy = (overrides: Record<string, unknown> = {}) => ({
+    schemaVersion: 1, sessionId: SESSION_ID,
+    series: { root: 'NQ', expiryYear: 2026, expiryMonth: 9, timeframe: '1m' },
+    status: 'active', createdAt: ISO, updatedAt: ISO,
+    startedAtReplayUtcMs: T0, cursorUtcMs: T0, displayTimeframe: '1m', speed: 1,
+    revision: 2, actions: [entry()], ...overrides,
+  });
+
+  it('validates the frozen v1 language and refuses v2-only shapes', () => {
+    expect(validateLegacyBacktestSessionV1(legacy())).toBe(true);
+    expect(validateLegacyBacktestSessionV1(legacy({ orderEvents: [] }))).toBe(false);
+    expect(validateLegacyBacktestSessionV1(legacy({ schemaVersion: 2 }))).toBe(false);
+    // A v1 record is not a v2 record, and must never be judged as one.
+    expect(validateBacktestSession(legacy())).toBe(false);
+  });
+
+  it('changes representation only, preserving every derived trade result', () => {
+    const closed = legacy({ actions: [entry(), exit()], status: 'completed', revision: 3 });
+    expect(validateLegacyBacktestSessionV1(closed)).toBe(true);
+    const upgraded = upgradeLegacyBacktestSession(closed as never);
+    expect(validateBacktestSession(upgraded)).toBe(true);
+    expect(upgraded.schemaVersion).toBe(2);
+    expect(upgraded.orderEvents).toEqual([]);
+    expect(upgraded.revision).toBe(3);
+    expect(upgraded.actions).toEqual(closed.actions);
+    // No order id is fabricated onto released Market actions.
+    for (const action of upgraded.actions) expect(action.fill).not.toHaveProperty('orderId');
+    const before = projectBacktestSession(closed as never, Number.MAX_SAFE_INTEGER);
+    expect(projectBacktestSession(upgraded, Number.MAX_SAFE_INTEGER)).toEqual(before);
+  });
+
+  it('preserves non-tick IEEE-754 fill prices exactly', () => {
+    const odd = 100.123456789;
+    const oddSession = legacy({ actions: [entry({ initialStopPrice: null, fill: { ...entry().fill, price: odd } })] });
+    const upgraded = upgradeLegacyBacktestSession(oddSession as never);
+    expect(upgraded.actions[0].fill.price).toBe(odd);
+    expect(Object.is(upgraded.actions[0].fill.price, odd)).toBe(true);
   });
 });

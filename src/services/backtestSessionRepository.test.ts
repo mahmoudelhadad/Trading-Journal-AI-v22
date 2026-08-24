@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   appendBacktestAction, createBacktestSession, projectBacktestSession,
-  validateBacktestAction, validateBacktestSession,
+  validateBacktestAction, validateBacktestSession, validateLegacyBacktestSessionV1,
 } from '@calculations/backtestSession.js';
 import { USER_STORAGE_LOGICAL_KEYS, createUserStorageScope, type RawStorage } from './storageNamespace.js';
 import { BACKTEST_SESSIONS_LOCK_NAME, BACKTEST_SESSIONS_STORAGE_KEY, createBacktestSessionRepository } from './backtestSessionRepository.js';
@@ -25,8 +25,10 @@ class MemoryStorage implements RawStorage {
   values = new Map<string, string>();
   writes = 0;
   failRead = false; failWrite: Error | null = null; dropWrite = false;
+  /** Stores these bytes instead of the supplied ones, to model a divergent readback. */
+  substituteWrite: string | null = null;
   getItem(key: string) { if (this.failRead) throw new Error('read'); return this.values.get(key) ?? null; }
-  setItem(key: string, value: string) { this.writes += 1; if (this.failWrite) throw this.failWrite; if (!this.dropWrite) this.values.set(key, value); }
+  setItem(key: string, value: string) { this.writes += 1; if (this.failWrite) throw this.failWrite; if (!this.dropWrite) this.values.set(key, this.substituteWrite ?? value); }
   removeItem(key: string) { this.values.delete(key); }
 }
 const immediate = async <T>(_name: string, task: () => Promise<T>) => task();
@@ -205,7 +207,7 @@ describe('BacktestSessionRepository', () => {
   it('preserves and reports malformed, unknown-schema, and owner-mismatched raw bytes', async () => {
     for (const [raw, code] of [
       ['{broken', 'corrupt'],
-      [JSON.stringify({ schemaVersion: 2, ownerUserId: OWNER, sessions: {} }), 'unsupported_schema'],
+      [JSON.stringify({ schemaVersion: 3, ownerUserId: OWNER, sessions: {} }), 'unsupported_schema'],
       [JSON.stringify({ schemaVersion: 1, ownerUserId: OTHER, sessions: {} }), 'owner_mismatch'],
     ] as const) {
       const h = setup(); h.storage.values.set(h.key, raw);
@@ -458,8 +460,9 @@ describe('Released v1.8.0 repository characterization (B2c Phase 0)', () => {
       expect(stillPersisted.updatedAt).toBe(V18_FROZEN_UPDATED_AT);
       expect(stillPersisted.actions).toEqual(JSON.parse(JSON.stringify(history)));
 
-      // The current B2c validator intentionally diverges and accepts them.
-      expect(validateBacktestSession(persistedSession)).toBe(true);
+      // The current B2c validator intentionally diverges and accepts them, under
+      // the frozen v1 byte language these bytes were written in.
+      expect(validateLegacyBacktestSessionV1(persistedSession)).toBe(true);
     }
   });
 
@@ -484,7 +487,8 @@ describe('Released v1.8.0 repository characterization (B2c Phase 0)', () => {
     expect(listed.ok).toBe(true);
     if (!listed.ok) return;
     const reloaded = listed.value[0];
-    expect(reloaded.schemaVersion).toBe(1);
+    expect(reloaded.schemaVersion).toBe(2);
+    expect(reloaded.orderEvents).toEqual([]);
     expect(reloaded.actions.map((entry) => entry.actionVersion)).toEqual([1, 1]);
     expect(reloaded.actions).toEqual(JSON.parse(JSON.stringify(scaleIn)));
     expect(projectBacktestSession(reloaded, Number.MAX_SAFE_INTEGER).openAggregate).toMatchObject({
@@ -546,7 +550,7 @@ describe('B2c Phase 2 — repository accepts legal scaled histories unchanged', 
     if (!listed.ok) return;
     expect(listed.value[0]).toEqual(final.value);
     const envelope = JSON.parse(h.storage.values.get(h.key)!);
-    expect(envelope.schemaVersion).toBe(1);
+    expect(envelope.schemaVersion).toBe(2);
     expect(Object.keys(envelope).sort()).toEqual(['ownerUserId', 'schemaVersion', 'sessions']);
     expect(envelope.sessions[SID].actions.map((entry: BacktestAction) => entry.actionVersion)).toEqual([1, 1, 1, 1]);
 
@@ -913,5 +917,200 @@ describe('B2c Phase 5 — scaled workflows touch only B2b-owned bytes', () => {
     for (const [key, raw] of protectedBefore) expect(storage.values.get(key), key).toBe(raw);
     expect([...storage.values.keys()].filter((key) => !protectedBefore.has(key))).toEqual([b2bKey]);
     expect([...storage.values.keys()].sort()).toEqual([...protectedBefore.keys(), b2bKey].sort());
+  });
+});
+
+// ─── B2e-b1 — versioned persistence reader ────────────────────
+
+const OTHER_SID = '1a111111-1111-4111-8111-111111111111';
+const V1_UPDATED_AT = '2026-08-14T12:09:00.000Z';
+const B1_ORDER_A = '9c000000-0000-4000-8000-0000000000a1';
+
+/** Raw released v1 envelope bytes, exactly as a pre-B2e-b1 bundle wrote them. */
+const legacyV1Envelope = (
+  sessions: Readonly<Record<string, unknown>>, schemaVersion: unknown = 1,
+) => JSON.stringify({ schemaVersion, ownerUserId: OWNER, sessions });
+
+const legacyV1Session = (overrides: Record<string, unknown> = {}) => ({
+  schemaVersion: 1, sessionId: SID,
+  series: { root: 'NQ', expiryYear: 2026, expiryMonth: 9, timeframe: '1m' },
+  status: 'active', createdAt: ISO, updatedAt: V1_UPDATED_AT,
+  startedAtReplayUtcMs: T0, cursorUtcMs: T0, displayTimeframe: '1m', speed: 1,
+  revision: 2, actions: [action()], ...overrides,
+});
+
+describe('B2e-b1 — versioned reader', () => {
+  it('upgrades a valid v1 envelope in memory without writing a single byte', async () => {
+    const h = setup();
+    const raw = legacyV1Envelope({ [SID]: legacyV1Session() });
+    h.storage.values.set(h.key, raw);
+
+    const listed = await h.repository.listSessions();
+    expect(listed.ok).toBe(true);
+    if (!listed.ok) return;
+    expect(listed.value[0].schemaVersion).toBe(2);
+    expect(listed.value[0].orderEvents).toEqual([]);
+    // Representation only: every released trading fact survives untouched.
+    expect(listed.value[0].revision).toBe(2);
+    expect(listed.value[0].updatedAt).toBe(V1_UPDATED_AT);
+    expect(listed.value[0].actions).toEqual(JSON.parse(JSON.stringify([action()])));
+    // The stored bytes are still v1: reading never rewrites.
+    expect(h.storage.writes).toBe(0);
+    expect(h.storage.values.get(h.key)).toBe(raw);
+  });
+
+  it('reports a malformed v1 session as corrupt rather than upgrading it into validity', async () => {
+    for (const broken of [
+      { revision: 0 }, { sessionId: 'not-a-uuid' }, { status: 'archived' },
+      { actions: [{ ...action(), sequence: 2 }] },
+      // orderEvents does not exist in the frozen v1 language.
+      { orderEvents: [] },
+    ]) {
+      const h = setup();
+      const raw = legacyV1Envelope({ [SID]: legacyV1Session(broken) });
+      h.storage.values.set(h.key, raw);
+      expect(await h.repository.listSessions(), JSON.stringify(broken)).toMatchObject({ ok: false, code: 'corrupt' });
+      expect(h.storage.values.get(h.key)).toBe(raw);
+      expect(h.storage.writes).toBe(0);
+    }
+  });
+
+  it('rejects a v1 session carrying a pending fill, which that language cannot express', async () => {
+    const h = setup();
+    const pendingEntry = {
+      ...action(),
+      initialStopPrice: null,
+      fill: {
+        decisionUtcMs: T0, sourceBarStartUtcMs: T0 - 60_000, sourceBarCloseUtcMs: T0,
+        price: 100, basis: 'pending_order_trigger', orderId: B1_ORDER_A,
+      },
+    };
+    const raw = legacyV1Envelope({ [SID]: legacyV1Session({ actions: [pendingEntry] }) });
+    h.storage.values.set(h.key, raw);
+    expect(await h.repository.listSessions()).toMatchObject({ ok: false, code: 'corrupt' });
+    expect(h.storage.writes).toBe(0);
+  });
+
+  it('treats a null session value as corrupt instead of throwing', async () => {
+    const h = setup();
+    const raw = legacyV1Envelope({ [SID]: null });
+    h.storage.values.set(h.key, raw);
+    await expect(h.repository.listSessions()).resolves.toMatchObject({ ok: false, code: 'corrupt' });
+    expect(await h.repository.saveProgress(SID, 2, progress(T0 + 60_000), ISO))
+      .toMatchObject({ ok: false, code: 'corrupt' });
+    expect(h.storage.writes).toBe(0);
+    expect(h.storage.values.get(h.key)).toBe(raw);
+  });
+
+  it('classifies an unknown version as unsupported and a versionless root as corrupt', async () => {
+    for (const [schemaVersion, code] of [[3, 'unsupported_schema'], [0, 'unsupported_schema'],
+      ['2', 'corrupt'], [undefined, 'corrupt']] as const) {
+      const h = setup();
+      // An unknown version is reported before its key set is judged, so a future
+      // schema is never mistaken for corruption.
+      const raw = JSON.stringify({ schemaVersion, ownerUserId: OWNER, sessions: {}, future: true });
+      h.storage.values.set(h.key, raw);
+      expect(await h.repository.listSessions(), String(schemaVersion)).toMatchObject({ ok: false, code });
+      expect(h.storage.values.get(h.key)).toBe(raw);
+      expect(h.storage.writes).toBe(0);
+    }
+  });
+
+  it('rejects a v2 envelope holding a v1-shaped session, and the reverse', async () => {
+    const v2WithV1Session = setup();
+    v2WithV1Session.storage.values.set(v2WithV1Session.key,
+      JSON.stringify({ schemaVersion: 2, ownerUserId: OWNER, sessions: { [SID]: legacyV1Session() } }));
+    expect(await v2WithV1Session.repository.listSessions()).toMatchObject({ ok: false, code: 'corrupt' });
+
+    const v1WithV2Session = setup();
+    v1WithV2Session.storage.values.set(v1WithV2Session.key,
+      legacyV1Envelope({ [SID]: { ...legacyV1Session(), schemaVersion: 2, orderEvents: [] } }));
+    expect(await v1WithV2Session.repository.listSessions()).toMatchObject({ ok: false, code: 'corrupt' });
+  });
+});
+
+describe('B2e-b1 — first mutation upgrades the whole envelope', () => {
+  it('rewrites every stored session as v2 on an ordinary progress checkpoint', async () => {
+    const h = setup();
+    const raw = legacyV1Envelope({
+      [SID]: legacyV1Session(),
+      [OTHER_SID]: legacyV1Session({ sessionId: OTHER_SID, revision: 7, actions: [] }),
+    });
+    h.storage.values.set(h.key, raw);
+    expect(h.storage.writes).toBe(0);
+
+    // The user never placed an order; a normal checkpoint is the first mutation.
+    const saved = await h.repository.saveProgress(SID, 2, progress(T0 + 60_000), '2026-08-14T12:10:00.000Z');
+    expect(saved.ok).toBe(true);
+
+    const envelope = JSON.parse(h.storage.values.get(h.key)!);
+    expect(envelope.schemaVersion).toBe(2);
+    expect(Object.keys(envelope).sort()).toEqual(['ownerUserId', 'schemaVersion', 'sessions']);
+    for (const stored of Object.values<Record<string, unknown>>(envelope.sessions)) {
+      expect(stored.schemaVersion).toBe(2);
+      expect(stored.orderEvents).toEqual([]);
+    }
+    // Only the mutated session advances; representation upgrade is not a change.
+    expect(envelope.sessions[SID].revision).toBe(3);
+    expect(envelope.sessions[OTHER_SID].revision).toBe(7);
+    expect(envelope.sessions[OTHER_SID].updatedAt).toBe(V1_UPDATED_AT);
+  });
+
+  it('writes a v2 envelope when creating the very first session', async () => {
+    const h = setup();
+    expect((await h.repository.createSession(makeSession())).ok).toBe(true);
+    const envelope = JSON.parse(h.storage.values.get(h.key)!);
+    expect(envelope.schemaVersion).toBe(2);
+    expect(envelope.sessions[SID].orderEvents).toEqual([]);
+  });
+
+  it('merges a new session into legacy storage as one all-v2 envelope', async () => {
+    const h = setup();
+    h.storage.values.set(h.key, legacyV1Envelope({ [OTHER_SID]: legacyV1Session({ sessionId: OTHER_SID, actions: [] }) }));
+    expect((await h.repository.createSession(makeSession())).ok).toBe(true);
+    const envelope = JSON.parse(h.storage.values.get(h.key)!);
+    expect(envelope.schemaVersion).toBe(2);
+    expect(Object.keys(envelope.sessions).sort()).toEqual([SID, OTHER_SID].sort());
+    for (const stored of Object.values<Record<string, unknown>>(envelope.sessions)) expect(stored.schemaVersion).toBe(2);
+  });
+});
+
+describe('B2e-b1 — strict v2 write verification', () => {
+  it('refuses to accept a v1 readback as proof that the intended v2 was stored', async () => {
+    const h = setup();
+    expect((await h.repository.createSession(makeSession())).ok).toBe(true);
+    // The general reader would happily upgrade these bytes into a valid-looking
+    // envelope. This asserts the contract; in practice the byte comparison in
+    // verifiedWrite rejects them first, and the strict-v2 parse stands behind it.
+    const substituted = legacyV1Envelope({ [SID]: legacyV1Session() });
+    h.storage.substituteWrite = substituted;
+    expect(await h.repository.saveProgress(SID, 1, progress(T0 + 60_000), '2026-08-14T12:11:00.000Z'))
+      .toMatchObject({ ok: false, code: 'verification_failed' });
+  });
+
+  it('preserves the original v1 bytes when the upgrading write hits quota', async () => {
+    const h = setup();
+    const raw = legacyV1Envelope({ [SID]: legacyV1Session() });
+    h.storage.values.set(h.key, raw);
+    h.storage.failWrite = new DOMException('full', 'QuotaExceededError');
+    expect(await h.repository.saveProgress(SID, 2, progress(T0 + 60_000), '2026-08-14T12:12:00.000Z'))
+      .toMatchObject({ ok: false, code: 'quota_exceeded' });
+    expect(h.storage.values.get(h.key)).toBe(raw);
+  });
+});
+
+describe('B2e-b1 — cross-bundle storage contract', () => {
+  it('keeps the shared lock name byte-identical across the schema change', () => {
+    expect(BACKTEST_SESSIONS_LOCK_NAME).toBe('trading-journal-ai-backtest-sessions:mutation:v1');
+  });
+
+  it('stamps envelope schemaVersion 2 so a v1-only bundle fails closed on it', async () => {
+    const h = setup();
+    expect((await h.repository.createSession(makeSession())).ok).toBe(true);
+    const stored = JSON.parse(h.storage.values.get(h.key)!);
+    // A released v1 bundle rejects any envelope whose version is not 1, before
+    // it inspects a session and before it can write.
+    expect(stored.schemaVersion).not.toBe(1);
+    expect(stored.schemaVersion).toBe(2);
   });
 });

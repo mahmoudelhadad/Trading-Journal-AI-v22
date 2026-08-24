@@ -1,21 +1,32 @@
 import { getFuturesInstrument } from '@constants/futuresInstruments.js';
+import { pendingOrderSide, validatePendingOrderEvents, workingPendingOrdersAt } from '@calculations/pendingOrder.js';
+import { MINUTE_MS } from '@apptypes/marketData.js';
+import { PENDING_ORDER_TYPES, type PendingOrderEvent } from '@apptypes/pendingOrder.js';
 import { REPLAY_SPEEDS, type ReplayTimeframe } from '@apptypes/replay.js';
 import {
   BACKTEST_ACTION_VERSION, BACKTEST_FILL_BASIS, BACKTEST_SESSION_SCHEMA_VERSION,
+  BACKTEST_SESSION_SCHEMA_VERSION_V1, PENDING_ORDER_FILL_BASIS,
   type BacktestAction, type BacktestClosedTrade, type BacktestEntryAction, type BacktestExitAction,
   type BacktestOpenPosition, type BacktestSession, type BacktestSessionProjection,
-  type BacktestSessionSeries, type ExecutionFill, type SessionProgress,
+  type BacktestSessionSeries, type ExecutionFill, type MarketExecutionFill,
+  type PendingExecutionFill, type SessionProgress, type StoredBacktestSessionV1,
 } from '@apptypes/backtestSession.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const TIMEFRAMES: ReplayTimeframe[] = ['1m', '5m', '15m', '1h'];
-const SESSION_KEYS = ['schemaVersion', 'sessionId', 'series', 'status', 'createdAt', 'updatedAt', 'startedAtReplayUtcMs', 'cursorUtcMs', 'displayTimeframe', 'speed', 'revision', 'actions'] as const;
+/** The FROZEN released v1 session key set. Decode-only; never extended. */
+const V1_SESSION_KEYS = ['schemaVersion', 'sessionId', 'series', 'status', 'createdAt', 'updatedAt', 'startedAtReplayUtcMs', 'cursorUtcMs', 'displayTimeframe', 'speed', 'revision', 'actions'] as const;
+const SESSION_KEYS = [...V1_SESSION_KEYS, 'orderEvents'] as const;
 const SERIES_KEYS = ['root', 'expiryYear', 'expiryMonth', 'timeframe'] as const;
 const PROGRESS_KEYS = ['cursorUtcMs', 'displayTimeframe', 'speed'] as const;
-const FILL_KEYS = ['decisionUtcMs', 'sourceBarStartUtcMs', 'sourceBarCloseUtcMs', 'price', 'basis'] as const;
+const MARKET_FILL_KEYS = ['decisionUtcMs', 'sourceBarStartUtcMs', 'sourceBarCloseUtcMs', 'price', 'basis'] as const;
+const PENDING_FILL_KEYS = [...MARKET_FILL_KEYS, 'orderId'] as const;
 const ACTION_BASE_KEYS = ['actionVersion', 'actionId', 'tradeId', 'sessionId', 'sequence', 'quantity', 'fill', 'clientCreatedAt', 'kind'] as const;
 const ENTRY_ACTION_KEYS = [...ACTION_BASE_KEYS, 'side', 'initialStopPrice'] as const;
 const EXIT_ACTION_KEYS = ACTION_BASE_KEYS;
+const CREATED_EVENT_KEYS = ['kind', 'orderId', 'eventUtcMs', 'type', 'price', 'quantity'] as const;
+const CANCELLED_EVENT_KEYS = ['kind', 'orderId', 'eventUtcMs'] as const;
+const FILLED_EVENT_KEYS = ['kind', 'orderId', 'eventUtcMs', 'actionId'] as const;
 
 export type BacktestDomainFailure =
   | 'invalid_session' | 'invalid_action' | 'invalid_transition' | 'series_mismatch'
@@ -68,28 +79,74 @@ function isTickAligned(price: number, tickSize: number): boolean {
   return Number.isSafeInteger(ticks);
 }
 
-export function validateExecutionFill(value: unknown): value is ExecutionFill {
+/**
+ * The RELEASED Market fill rule, unchanged. A Market command decides at or after
+ * its source bar's close and strictly within the following minute, so the
+ * decision window stays the half-open span `[close, close + 1m)`.
+ */
+function validateMarketExecutionFill(value: unknown): value is MarketExecutionFill {
   if (!value || typeof value !== 'object') return false;
-  const f = value as ExecutionFill;
-  return hasExactKeys(value, FILL_KEYS) && isUtcMs(f.decisionUtcMs) && isUtcMs(f.sourceBarStartUtcMs)
+  const f = value as MarketExecutionFill;
+  return hasExactKeys(value, MARKET_FILL_KEYS) && isUtcMs(f.decisionUtcMs) && isUtcMs(f.sourceBarStartUtcMs)
     && f.sourceBarCloseUtcMs === f.sourceBarStartUtcMs + 60_000
     && f.sourceBarCloseUtcMs <= f.decisionUtcMs
     && f.decisionUtcMs - f.sourceBarCloseUtcMs < 60_000
     && Number.isFinite(f.price) && f.price > 0 && f.basis === BACKTEST_FILL_BASIS;
 }
 
-export function validateBacktestAction(value: unknown, root?: 'NQ' | 'ES'): value is BacktestAction {
+/**
+ * The pending-order fill rule. Stricter than Market on time — B2e-a fixes the
+ * canonical decision instant AT the trigger bar's close, never after it — and
+ * deliberately weaker on price: the realized fill is neither compared to the
+ * bar close nor required to be tick-aligned, because a stop that gaps fills at
+ * the imported bar open exactly as stored.
+ *
+ * Whether the bar actually satisfied the frozen trigger predicate, and whether a
+ * gapped stop's price equals the true bar open, are NOT provable from these
+ * bytes: no OHLC is persisted. Those remain command-boundary authority.
+ */
+function validatePendingExecutionFill(value: unknown): value is PendingExecutionFill {
+  if (!value || typeof value !== 'object') return false;
+  const f = value as PendingExecutionFill;
+  return hasExactKeys(value, PENDING_FILL_KEYS) && isUtcMs(f.decisionUtcMs) && isUtcMs(f.sourceBarStartUtcMs)
+    && f.sourceBarCloseUtcMs === f.sourceBarStartUtcMs + MINUTE_MS
+    && f.decisionUtcMs === f.sourceBarCloseUtcMs
+    && Number.isFinite(f.price) && f.price > 0
+    && f.basis === PENDING_ORDER_FILL_BASIS && isUuid(f.orderId);
+}
+
+export function validateExecutionFill(value: unknown): value is ExecutionFill {
+  if (!value || typeof value !== 'object') return false;
+  const basis = (value as ExecutionFill).basis;
+  if (basis === BACKTEST_FILL_BASIS) return validateMarketExecutionFill(value);
+  return basis === PENDING_ORDER_FILL_BASIS && validatePendingExecutionFill(value);
+}
+
+/**
+ * `allowPendingFill` is the byte-language switch: the frozen v1 language admits
+ * Market fills only, so a stored v1 action carrying a pending fill is corrupt
+ * rather than silently upgraded.
+ */
+export function validateBacktestAction(
+  value: unknown, root?: 'NQ' | 'ES', allowPendingFill = true,
+): value is BacktestAction {
   if (!value || typeof value !== 'object') return false;
   const a = value as BacktestAction;
   if (a.actionVersion !== BACKTEST_ACTION_VERSION || !isUuid(a.actionId) || !isUuid(a.tradeId)
     || !isUuid(a.sessionId) || !Number.isSafeInteger(a.sequence) || a.sequence < 1
     || !Number.isSafeInteger(a.quantity) || a.quantity < 1 || !validateExecutionFill(a.fill)
     || !isIsoUtc(a.clientCreatedAt) || (a.kind !== 'entry' && a.kind !== 'exit')) return false;
+  const pendingFill = a.fill.basis === PENDING_ORDER_FILL_BASIS;
+  if (pendingFill && !allowPendingFill) return false;
   if (a.kind === 'exit') {
-    return hasExactKeys(value, EXIT_ACTION_KEYS);
+    // A pending order produces an Entry and never an Exit.
+    return !pendingFill && hasExactKeys(value, EXIT_ACTION_KEYS);
   }
   if (!hasExactKeys(value, ENTRY_ACTION_KEYS)) return false;
   if (a.side !== 'long' && a.side !== 'short') return false;
+  // A pending Entry carries no stop: its fill price is unknown when the order is
+  // placed, and a gap can trade through the intended stop before the fill.
+  if (pendingFill) return a.initialStopPrice === null;
   if (root === undefined) return a.initialStopPrice === null;
   return validateInitialStop(root, a.side, a.fill.price, a.initialStopPrice);
 }
@@ -107,6 +164,12 @@ export function validateInitialStop(
     && (side === 'long' ? initialStopPrice < entryPrice : initialStopPrice > entryPrice);
 }
 
+/** The originating order is part of a pending fill's identity: without it, one
+ * actionId replayed against a DIFFERENT order would be misread as idempotent. */
+function fillOrderId(fill: ExecutionFill): string | null {
+  return fill.basis === PENDING_ORDER_FILL_BASIS ? fill.orderId : null;
+}
+
 export function canonicalActionEqual(a: BacktestAction, b: BacktestAction): boolean {
   const base = a.actionVersion === b.actionVersion && a.actionId === b.actionId && a.tradeId === b.tradeId
     && a.sessionId === b.sessionId && a.sequence === b.sequence && a.kind === b.kind
@@ -114,7 +177,8 @@ export function canonicalActionEqual(a: BacktestAction, b: BacktestAction): bool
     && a.fill.decisionUtcMs === b.fill.decisionUtcMs
     && a.fill.sourceBarStartUtcMs === b.fill.sourceBarStartUtcMs
     && a.fill.sourceBarCloseUtcMs === b.fill.sourceBarCloseUtcMs
-    && a.fill.price === b.fill.price && a.fill.basis === b.fill.basis;
+    && a.fill.price === b.fill.price && a.fill.basis === b.fill.basis
+    && fillOrderId(a.fill) === fillOrderId(b.fill);
   if (!base || a.kind !== b.kind) return false;
   return a.kind === 'exit' || (b.kind === 'entry' && a.side === b.side && a.initialStopPrice === b.initialStopPrice);
 }
@@ -455,54 +519,204 @@ function scaleTransitionState(open: EpisodeTransitionState, action: BacktestEntr
   return Number.isSafeInteger(remaining) ? { ...open, remaining } : null;
 }
 
-export function validateBacktestSession(value: unknown): value is BacktestSession {
-  if (!value || typeof value !== 'object') return false;
-  const s = value as BacktestSession;
-  if (!hasExactKeys(value, SESSION_KEYS) || s.schemaVersion !== BACKTEST_SESSION_SCHEMA_VERSION || !isUuid(s.sessionId) || !isValidSessionSeries(s.series)
-    || (s.status !== 'active' && s.status !== 'completed') || !isIsoUtc(s.createdAt) || !isIsoUtc(s.updatedAt)
-    || !isUtcMs(s.startedAtReplayUtcMs) || !isProgressFields(s) || !Number.isSafeInteger(s.revision) || s.revision < 1
-    || !Array.isArray(s.actions)) return false;
+/** A half-open `[fromUtcMs, toUtcMs)` span, open-ended when `toUtcMs` is Infinity. */
+interface Span {
+  fromUtcMs: number;
+  toUtcMs: number;
+}
+
+function spansOverlap(a: Span, b: Span): boolean {
+  return a.fromUtcMs < b.toUtcMs && b.fromUtcMs < a.toUtcMs;
+}
+
+/**
+ * The action fold shared by both byte languages: it proves the canonical
+ * transition history and reports the spans during which a position is open.
+ *
+ * A span opens at the decision instant of the Entry that leaves Flat and closes
+ * at the decision instant of the Exit that returns to Flat, matching what
+ * `projectBacktestSession` sees at any cursor. Returns null for any invalid
+ * history.
+ */
+function scanSessionActions(
+  s: Pick<BacktestSession, 'actions' | 'sessionId' | 'series' | 'status'>, allowPendingFill: boolean,
+): Span[] | null {
   let open: EpisodeTransitionState | null = null;
+  let openedAtUtcMs = 0;
   let priorDecisionUtcMs = -1;
+  const positionSpans: Span[] = [];
   const actionIds = new Set<string>();
   const tradeIds = new Set<string>();
   for (let index = 0; index < s.actions.length; index += 1) {
     const action = s.actions[index];
-    if (!validateBacktestAction(action, s.series.root) || action.sessionId !== s.sessionId || action.sequence !== index + 1) return false;
-    if (actionIds.has(action.actionId)) return false;
+    if (!validateBacktestAction(action, s.series.root, allowPendingFill)
+      || action.sessionId !== s.sessionId || action.sequence !== index + 1) return null;
+    if (actionIds.has(action.actionId)) return null;
     actionIds.add(action.actionId);
-    if (action.fill.decisionUtcMs < priorDecisionUtcMs) return false;
+    if (action.fill.decisionUtcMs < priorDecisionUtcMs) return null;
     priorDecisionUtcMs = action.fill.decisionUtcMs;
     if (action.kind === 'entry') {
       if (open === null) {
         // Flat → Entry opens a new episode; a tradeId is never reopened.
-        if (tradeIds.has(action.tradeId)) return false;
+        if (tradeIds.has(action.tradeId)) return null;
         tradeIds.add(action.tradeId);
         open = openTransitionState(action);
+        openedAtUtcMs = action.fill.decisionUtcMs;
       } else {
         // Open → same-side Scale In under the same tradeId and common stop.
         const scaled = scaleTransitionState(open, action);
-        if (scaled === null) return false;
+        if (scaled === null) return null;
         open = scaled;
       }
     } else {
       // Open → Exit of at most the remaining quantity; equality returns Flat.
-      if (open === null || open.tradeId !== action.tradeId || action.quantity > open.remaining) return false;
+      if (open === null || open.tradeId !== action.tradeId || action.quantity > open.remaining) return null;
       const remaining: number = open.remaining - action.quantity;
       const exited: EpisodeTransitionState = { ...open, remaining };
       open = remaining === 0 ? null : exited;
+      if (open === null) positionSpans.push({ fromUtcMs: openedAtUtcMs, toUtcMs: action.fill.decisionUtcMs });
     }
   }
-  return s.status !== 'completed' || open === null;
+  if (open !== null) positionSpans.push({ fromUtcMs: openedAtUtcMs, toUtcMs: Infinity });
+  if (s.status === 'completed' && open !== null) return null;
+  return positionSpans;
+}
+
+function validateSessionCommonFields(s: BacktestSession | StoredBacktestSessionV1): boolean {
+  return isUuid(s.sessionId) && isValidSessionSeries(s.series)
+    && (s.status === 'active' || s.status === 'completed') && isIsoUtc(s.createdAt) && isIsoUtc(s.updatedAt)
+    && isUtcMs(s.startedAtReplayUtcMs) && isProgressFields(s)
+    && Number.isSafeInteger(s.revision) && s.revision >= 1 && Array.isArray(s.actions);
+}
+
+/**
+ * Structural validation of ONE order event. B2e-a's lifecycle machine assumes
+ * canonical terms, so shape, discriminant and field ranges are proven here
+ * before `validatePendingOrderEvents` judges the history.
+ */
+function validatePendingOrderEvent(value: unknown): value is PendingOrderEvent {
+  if (!value || typeof value !== 'object') return false;
+  const e = value as PendingOrderEvent;
+  if (!isUuid(e.orderId) || !isUtcMs(e.eventUtcMs)) return false;
+  if (e.kind === 'created') {
+    return hasExactKeys(value, CREATED_EVENT_KEYS)
+      && (PENDING_ORDER_TYPES as readonly string[]).includes(e.type)
+      && Number.isFinite(e.price) && e.price > 0
+      && Number.isSafeInteger(e.quantity) && e.quantity >= 1;
+  }
+  if (e.kind === 'cancelled') return hasExactKeys(value, CANCELLED_EVENT_KEYS);
+  if (e.kind === 'filled') return hasExactKeys(value, FILLED_EVENT_KEYS) && isUuid(e.actionId);
+  return false;
+}
+
+/**
+ * The permanently provable relationship between a pending order's terms and the
+ * price it filled at. A limit never receives improvement, so it fills at exactly
+ * its own price; a stop takes the worse of its price and the bar open, so only
+ * the adverse direction is provable — the gap's magnitude is not, because no
+ * OHLC is persisted.
+ */
+function isPendingFillPriceProvable(order: PendingOrderEvent & { kind: 'created' }, fillPrice: number): boolean {
+  switch (order.type) {
+    case 'buy_stop':   return fillPrice >= order.price;
+    case 'sell_stop':  return fillPrice <= order.price;
+    case 'buy_limit':
+    case 'sell_limit': return fillPrice === order.price;
+  }
+}
+
+function validateSessionOrderEvents(s: BacktestSession, positionSpans: Span[]): boolean {
+  const events = s.orderEvents;
+  if (!Array.isArray(events)) return false;
+  const { tickSize } = getFuturesInstrument(s.series.root);
+  const created = new Map<string, PendingOrderEvent & { kind: 'created' }>();
+  const terminalUtcMs = new Map<string, number>();
+  for (const event of events) {
+    if (!validatePendingOrderEvent(event)) return false;
+    if (event.kind === 'created') {
+      // A canonical order price is always tick-aligned; no legal command can
+      // mint an off-tick one, so stored bytes claiming otherwise are corrupt.
+      if (!isTickAligned(event.price, tickSize) || created.has(event.orderId)) return false;
+      created.set(event.orderId, event);
+    } else terminalUtcMs.set(event.orderId, event.eventUtcMs);
+  }
+  if (!validatePendingOrderEvents(events).ok) return false;
+  // v1 allows at most one working order. The working set only changes at event
+  // instants, so checking each distinct instant covers every reachable cursor.
+  for (const instant of new Set(events.map((event) => event.eventUtcMs))) {
+    if (workingPendingOrdersAt(events, instant).length > 1) return false;
+  }
+  const actionsById = new Map(s.actions.map((action) => [action.actionId, action]));
+  const filledActionByOrder = new Map<string, string>();
+  for (const event of events) {
+    if (event.kind !== 'filled') continue;
+    const order = created.get(event.orderId);
+    const action = actionsById.get(event.actionId);
+    if (order === undefined || action === undefined) return false;
+    if (action.kind !== 'entry' || action.fill.basis !== PENDING_ORDER_FILL_BASIS) return false;
+    if (action.fill.orderId !== event.orderId || event.eventUtcMs !== action.fill.decisionUtcMs) return false;
+    if (action.quantity !== order.quantity) return false;
+    if (action.side !== (pendingOrderSide(order.type) === 'buy' ? 'long' : 'short')) return false;
+    // Creation-bar exclusion, permanently: a fill can never come from a bar that
+    // had already closed when the order was placed.
+    if (action.fill.sourceBarCloseUtcMs <= order.eventUtcMs) return false;
+    if (!isPendingFillPriceProvable(order, action.fill.price)) return false;
+    filledActionByOrder.set(event.orderId, event.actionId);
+  }
+  // No orphan half: every pending Entry is claimed by exactly one FILLED event.
+  for (const action of s.actions) {
+    if (action.kind !== 'entry' || action.fill.basis !== PENDING_ORDER_FILL_BASIS) continue;
+    if (filledActionByOrder.get(action.fill.orderId) !== action.actionId) return false;
+  }
+  const workingSpans: Span[] = [...created.values()].map((order) => ({
+    fromUtcMs: order.eventUtcMs, toUtcMs: terminalUtcMs.get(order.orderId) ?? Infinity,
+  }));
+  // A completed session must not freeze an unresolved order.
+  if (s.status === 'completed' && workingSpans.some((span) => span.toUtcMs === Infinity)) return false;
+  // Pending entries are Flat-only, so no cursor may show a position and a
+  // working entry order at once.
+  return !workingSpans.some((order) => positionSpans.some((position) => spansOverlap(order, position)));
+}
+
+/**
+ * The FROZEN released v1 byte language. It is intentionally NOT expressed in
+ * terms of the v2 validator: a stored v1 record must prove itself valid as v1 —
+ * exact v1 key set, v1 session version, Market fills only — before any upgrade,
+ * so malformed legacy bytes can never be normalized into apparent validity.
+ */
+export function validateLegacyBacktestSessionV1(value: unknown): value is StoredBacktestSessionV1 {
+  if (!value || typeof value !== 'object') return false;
+  const s = value as StoredBacktestSessionV1;
+  if (!hasExactKeys(value, V1_SESSION_KEYS) || s.schemaVersion !== BACKTEST_SESSION_SCHEMA_VERSION_V1
+    || !validateSessionCommonFields(s)) return false;
+  return scanSessionActions(s, false) !== null;
+}
+
+/**
+ * Structural upgrade of an already-validated v1 record. Representation only: no
+ * action is touched, no order id is fabricated, and no price is renormalized, so
+ * every derived trade result is bit-identical afterwards.
+ */
+export function upgradeLegacyBacktestSession(session: StoredBacktestSessionV1): BacktestSession {
+  return { ...session, schemaVersion: BACKTEST_SESSION_SCHEMA_VERSION, orderEvents: [] };
+}
+
+export function validateBacktestSession(value: unknown): value is BacktestSession {
+  if (!value || typeof value !== 'object') return false;
+  const s = value as BacktestSession;
+  if (!hasExactKeys(value, SESSION_KEYS) || s.schemaVersion !== BACKTEST_SESSION_SCHEMA_VERSION
+    || !validateSessionCommonFields(s) || !Array.isArray(s.orderEvents)) return false;
+  const positionSpans = scanSessionActions(s, true);
+  return positionSpans !== null && validateSessionOrderEvents(s, positionSpans);
 }
 
 export function createBacktestSession(input: {
   sessionId: string; series: BacktestSessionSeries; progress: SessionProgress; createdAt: string;
 }): BacktestSession {
   const session: BacktestSession = {
-    schemaVersion: 1, sessionId: input.sessionId, series: { ...input.series }, status: 'active',
+    schemaVersion: BACKTEST_SESSION_SCHEMA_VERSION, sessionId: input.sessionId, series: { ...input.series }, status: 'active',
     createdAt: input.createdAt, updatedAt: input.createdAt, startedAtReplayUtcMs: input.progress.cursorUtcMs,
-    ...input.progress, revision: 1, actions: [],
+    ...input.progress, revision: 1, actions: [], orderEvents: [],
   };
   if (!validateBacktestSession(session)) throw new Error('invalid_session');
   return session;

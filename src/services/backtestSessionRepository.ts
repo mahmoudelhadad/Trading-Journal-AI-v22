@@ -1,14 +1,25 @@
 import type { UserStorageScope } from './storageNamespace.js';
 import {
-  appendBacktestAction, canonicalActionEqual, projectBacktestSession, validateBacktestAction, validateBacktestSession,
+  appendBacktestAction, canonicalActionEqual, projectBacktestSession, upgradeLegacyBacktestSession,
+  validateBacktestAction, validateBacktestSession, validateLegacyBacktestSessionV1,
 } from '@calculations/backtestSession.js';
 import type { BacktestAction, BacktestSession, SessionProgress } from '@apptypes/backtestSession.js';
 
 export const BACKTEST_SESSIONS_STORAGE_KEY = 'fxj_v4_backtest_sessions' as const;
+/**
+ * The `:v1` suffix is historical naming, NOT a schema version. It must stay
+ * byte-identical forever: an old bundle and a new one have to contend on the
+ * same lock over the same storage key, which is what lets a stale reader
+ * discover a newer schema and fail closed instead of clobbering it.
+ */
 export const BACKTEST_SESSIONS_LOCK_NAME = 'trading-journal-ai-backtest-sessions:mutation:v1';
+const BACKTEST_SESSIONS_ENVELOPE_VERSION = 2 as const;
+const BACKTEST_SESSIONS_ENVELOPE_VERSION_V1 = 1 as const;
+const ENVELOPE_KEYS = ['schemaVersion', 'ownerUserId', 'sessions'] as const;
 
+/** Canonical in-memory envelope. Only v2 is ever written. */
 interface BacktestSessionsEnvelope {
-  schemaVersion: 1;
+  schemaVersion: typeof BACKTEST_SESSIONS_ENVELOPE_VERSION;
   ownerUserId: string;
   sessions: Record<string, BacktestSession>;
 }
@@ -43,20 +54,54 @@ function classifyWrite(error: unknown): BacktestRepositoryFailureCode {
     ? 'quota_exceeded' : 'write_failed';
 }
 
-function parseEnvelope(raw: string, ownerUserId: string): BacktestRepositoryResult<BacktestSessionsEnvelope> {
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * The version-dispatched decoder.
+ *
+ * Version is inspected BEFORE any version-specific exact-key check, so a future
+ * schema whose key set differs is reported as unsupported rather than mistaken
+ * for corruption. Within a KNOWN version the language is strict: malformed v1
+ * and malformed v2 bytes are both corrupt, never repaired and never normalized.
+ *
+ * A valid v1 record is validated as v1 first and only then upgraded, in memory
+ * alone — this function never writes. `requireV2` switches off the upgrade path
+ * so a write can be verified against the bytes actually stored.
+ */
+function parseEnvelope(
+  raw: string, ownerUserId: string, requireV2 = false,
+): BacktestRepositoryResult<BacktestSessionsEnvelope> {
   let value: unknown;
   try { value = JSON.parse(raw); } catch { return fail('corrupt', 'Stored Replay sessions are malformed.'); }
-  if (!value || typeof value !== 'object') return fail('corrupt', 'Stored Replay sessions are malformed.');
-  const envelope = value as BacktestSessionsEnvelope;
-  const envelopeKeys = Object.keys(envelope);
-  if (envelopeKeys.length !== 3 || !envelopeKeys.every((key) => ['schemaVersion', 'ownerUserId', 'sessions'].includes(key))) return fail('corrupt');
-  if (envelope.schemaVersion !== 1) return fail('unsupported_schema', 'Stored Replay sessions use an unsupported schema.');
-  if (envelope.ownerUserId !== ownerUserId) return fail('owner_mismatch', 'Stored Replay sessions belong to another owner.');
-  if (!envelope.sessions || typeof envelope.sessions !== 'object' || Array.isArray(envelope.sessions)) return fail('corrupt');
-  for (const [id, session] of Object.entries(envelope.sessions)) {
-    if (id !== session.sessionId || !validateBacktestSession(session)) return fail('corrupt', 'Stored Replay sessions failed validation.');
+  if (!isRecord(value)) return fail('corrupt', 'Stored Replay sessions are malformed.');
+  const version = value.schemaVersion;
+  if (typeof version !== 'number' || !Number.isFinite(version)) return fail('corrupt', 'Stored Replay sessions are malformed.');
+  if (version !== BACKTEST_SESSIONS_ENVELOPE_VERSION
+    && !(version === BACKTEST_SESSIONS_ENVELOPE_VERSION_V1 && !requireV2)) {
+    return fail('unsupported_schema', 'Stored Replay sessions use an unsupported schema.');
   }
-  return { ok: true, value: envelope };
+  const legacy = version === BACKTEST_SESSIONS_ENVELOPE_VERSION_V1;
+  const envelopeKeys = Object.keys(value);
+  if (envelopeKeys.length !== ENVELOPE_KEYS.length
+    || !envelopeKeys.every((key) => (ENVELOPE_KEYS as readonly string[]).includes(key))) return fail('corrupt');
+  if (value.ownerUserId !== ownerUserId) return fail('owner_mismatch', 'Stored Replay sessions belong to another owner.');
+  if (!isRecord(value.sessions)) return fail('corrupt');
+  const sessions: Record<string, BacktestSession> = {};
+  for (const [id, session] of Object.entries(value.sessions)) {
+    // Each map value is proven to be an object before any field is read, so a
+    // stored `{ sessions: { id: null } }` is corrupt rather than a thrown error.
+    if (!isRecord(session)) return fail('corrupt', 'Stored Replay sessions failed validation.');
+    if (legacy) {
+      if (!validateLegacyBacktestSessionV1(session) || id !== session.sessionId) return fail('corrupt', 'Stored Replay sessions failed validation.');
+      sessions[id] = upgradeLegacyBacktestSession(session);
+    } else {
+      if (!validateBacktestSession(session) || id !== session.sessionId) return fail('corrupt', 'Stored Replay sessions failed validation.');
+      sessions[id] = session;
+    }
+  }
+  return { ok: true, value: { schemaVersion: BACKTEST_SESSIONS_ENVELOPE_VERSION, ownerUserId, sessions } };
 }
 
 function cloneSession(session: BacktestSession): BacktestSession {
@@ -95,7 +140,11 @@ export function createBacktestSessionRepository(
     try { observed = scope.getRaw(BACKTEST_SESSIONS_STORAGE_KEY); }
     catch { return fail('outcome_unknown', 'The write may have succeeded but could not be verified.'); }
     if (observed !== serialized) return fail('verification_failed', 'The Replay-session write did not verify.');
-    const parsed = parseEnvelope(observed, scope.userId);
+    // Strictly v2: the general reader can upgrade a v1 record in memory, so it
+    // would happily "verify" bytes that are not what this write intended. The
+    // byte comparison above already rejects any such divergence, so this is
+    // defence in depth rather than the primary guard.
+    const parsed = parseEnvelope(observed, scope.userId, true);
     return parsed.ok ? parsed : fail('verification_failed', 'The verified bytes failed validation.');
   }
 
@@ -129,10 +178,12 @@ export function createBacktestSessionRepository(
 
     createSession(session: BacktestSession): Promise<BacktestRepositoryResult<BacktestSession>> {
       return locked(async () => {
-        if (!validateBacktestSession(session) || session.revision !== 1 || session.actions.length !== 0 || session.status !== 'active') return fail('invalid_session');
+        if (!validateBacktestSession(session) || session.revision !== 1 || session.actions.length !== 0
+          || session.orderEvents.length !== 0 || session.status !== 'active') return fail('invalid_session');
         const read = readExisting();
         if (!read.ok) return read;
-        const envelope: BacktestSessionsEnvelope = read.value ?? { schemaVersion: 1, ownerUserId: scope.userId, sessions: {} };
+        const envelope: BacktestSessionsEnvelope = read.value
+          ?? { schemaVersion: BACKTEST_SESSIONS_ENVELOPE_VERSION, ownerUserId: scope.userId, sessions: {} };
         if (envelope.sessions[session.sessionId] !== undefined) return fail('already_exists');
         const next = { ...envelope, sessions: { ...envelope.sessions, [session.sessionId]: cloneSession(session) } };
         const write = verifiedWrite(next);

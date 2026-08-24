@@ -387,19 +387,19 @@ describe('mounted Replay session controller ordering', () => {
       expect([...storage.values.keys()]).toEqual([physicalKey]);
       const envelope = JSON.parse(storage.values.get(physicalKey)!);
       expect(envelope).toEqual({
-        schemaVersion: 1,
+        schemaVersion: 2,
         ownerUserId: OWNER_A,
         sessions: {
           [generatedSessionId]: expect.objectContaining({
-            schemaVersion: 1, sessionId: generatedSessionId, series: loadedSeries,
-            status: 'active', revision: 1, actions: [],
+            schemaVersion: 2, sessionId: generatedSessionId, series: loadedSeries,
+            status: 'active', revision: 1, actions: [], orderEvents: [],
           }),
         },
       });
       expect(currentState.sessions).toHaveLength(1);
       expect(currentState.sessions[0]).toMatchObject({
-        schemaVersion: 1, sessionId: generatedSessionId, series: loadedSeries,
-        status: 'active', revision: 1, actions: [],
+        schemaVersion: 2, sessionId: generatedSessionId, series: loadedSeries,
+        status: 'active', revision: 1, actions: [], orderEvents: [],
       });
       await act(async () => { await vi.advanceTimersByTimeAsync(REPLAY_CHECKPOINT_INTERVAL_MS * 2); });
       expect(storage.writes).toBe(1);

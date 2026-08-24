@@ -188,7 +188,7 @@ describe('replayOverlay input contract — episode projection', () => {
       deriveReplayOverlay(ELIGIBLE, projectBacktestSession(SCALED, cursor), '1m', RENDERED_1M);
     }
     expect(JSON.stringify(SCALED)).toBe(before);
-    expect(SCALED.schemaVersion).toBe(1);
+    expect(SCALED.schemaVersion).toBe(2);
     expect(SCALED.revision).toBe(5);
     expect(SCALED.actions.every((action) => action.actionVersion === 1)).toBe(true);
   });

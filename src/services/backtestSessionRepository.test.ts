@@ -2,10 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   appendBacktestAction, createBacktestSession, projectBacktestSession,
   validateBacktestAction, validateBacktestSession, validateLegacyBacktestSessionV1,
+  type PendingOrderPlacement,
 } from '@calculations/backtestSession.js';
 import { USER_STORAGE_LOGICAL_KEYS, createUserStorageScope, type RawStorage } from './storageNamespace.js';
 import { BACKTEST_SESSIONS_LOCK_NAME, BACKTEST_SESSIONS_STORAGE_KEY, createBacktestSessionRepository } from './backtestSessionRepository.js';
-import type { BacktestAction, BacktestEntryAction } from '@apptypes/backtestSession.js';
+import type { BacktestAction, BacktestEntryAction, BacktestSession } from '@apptypes/backtestSession.js';
 
 const OWNER = 'a1234567-89ab-4cde-8fab-0123456789ab';
 const OTHER = 'b1234567-89ab-4cde-8fab-0123456789ab';
@@ -1112,5 +1113,290 @@ describe('B2e-b1 — cross-bundle storage contract', () => {
     // it inspects a session and before it can write.
     expect(stored.schemaVersion).not.toBe(1);
     expect(stored.schemaVersion).toBe(2);
+  });
+});
+
+// ─── B2e-b2 — pending order commands ──────────────────────────
+
+const OID = '5e000000-0000-4000-8000-0000000000e5';
+const OID_2 = '5e000000-0000-4000-8000-0000000000f6';
+const order = (overrides: Partial<PendingOrderPlacement> = {}): PendingOrderPlacement => ({
+  orderId: OID, type: 'buy_stop', price: 100.25, quantity: 2, ...overrides,
+});
+/** A stored active session with exactly one working pending order. */
+const withWorkingOrder = async (h: ReturnType<typeof setup>) => {
+  expect((await h.repository.createSession(makeSession())).ok).toBe(true);
+  expect((await h.repository.placePendingOrder(SID, 1, order(), progress(), ISO)).ok).toBe(true);
+  return h;
+};
+const storedSession = (h: ReturnType<typeof setup>) =>
+  JSON.parse(h.storage.values.get(h.key)!).sessions[SID] as BacktestSession;
+
+describe('B2e-b2 — repository place command', () => {
+  it('persists exactly one CREATED event, one revision and the supplied progress', async () => {
+    const h = setup();
+    await h.repository.createSession(makeSession());
+    const placed = await h.repository.placePendingOrder(SID, 1, order(),
+      { cursorUtcMs: T0, displayTimeframe: '5m', speed: 2 }, '2026-08-14T12:05:00.000Z');
+    expect(placed.ok && placed.value.revision).toBe(2);
+    const stored = storedSession(h);
+    expect(stored.orderEvents).toEqual([{ kind: 'created', orderId: OID, eventUtcMs: T0, type: 'buy_stop', price: 100.25, quantity: 2 }]);
+    // No execution action is written and no action sequence is consumed.
+    expect(stored.actions).toEqual([]);
+    expect(stored).toMatchObject({ cursorUtcMs: T0, displayTimeframe: '5m', speed: 2, updatedAt: '2026-08-14T12:05:00.000Z' });
+    expect(validateBacktestSession(stored)).toBe(true);
+  });
+
+  it('rejects a domain-invalid placement as invalid_order without touching bytes', async () => {
+    const h = setup();
+    await h.repository.createSession(makeSession());
+    const before = h.storage.values.get(h.key)!;
+    const writes = h.storage.writes;
+    for (const candidate of [order({ price: 100.1 }), order({ price: 0 }), order({ quantity: 0 }),
+      order({ quantity: 1.5 }), order({ orderId: 'nope' })]) {
+      expect(await h.repository.placePendingOrder(SID, 1, candidate, progress(), ISO))
+        .toMatchObject({ ok: false, code: 'invalid_order' });
+    }
+    expect(h.storage.values.get(h.key)).toBe(before);
+    expect(h.storage.writes).toBe(writes);
+  });
+
+  it('rejects a second working order, an open position, a completed session and a rewind', async () => {
+    const h = await withWorkingOrder(setup());
+    expect(await h.repository.placePendingOrder(SID, 2, order({ orderId: OID_2 }), progress(), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_order' });
+    // Rewound under the COMBINED authority: this session has no actions at all.
+    expect(await h.repository.placePendingOrder(SID, 2, order({ orderId: OID_2 }), progress(T0 - 60_000), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_order' });
+    expect(storedSession(h).revision).toBe(2);
+
+    const open = setup();
+    await open.repository.createSession(makeSession());
+    expect((await open.repository.appendAction(SID, 1, action(), progress(), ISO)).ok).toBe(true);
+    expect(await open.repository.placePendingOrder(SID, 2, order(), progress(), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_order' });
+
+    const done = setup();
+    await done.repository.createSession(makeSession());
+    expect((await done.repository.completeSession(SID, 1, progress(), ISO)).ok).toBe(true);
+    expect(await done.repository.placePendingOrder(SID, 2, order(), progress(), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_order' });
+  });
+
+  it('reports not_found and stale_revision through the released codes', async () => {
+    const h = setup();
+    expect(await h.repository.placePendingOrder(SID, 1, order(), progress(), ISO))
+      .toMatchObject({ ok: false, code: 'not_found' });
+    await h.repository.createSession(makeSession());
+    expect(await h.repository.placePendingOrder(SID, 9, order(), progress(), ISO))
+      .toMatchObject({ ok: false, code: 'stale_revision' });
+  });
+
+  it('recovers an outcome_unknown place retry idempotently, without a second revision', async () => {
+    const h = setup();
+    await h.repository.createSession(makeSession());
+    // The write lands, but the verifying read-back throws: the caller learns
+    // only 'outcome_unknown' while the session has already advanced.
+    const original = h.storage.getItem.bind(h.storage);
+    let reads = 0;
+    h.storage.getItem = (key: string) => { reads += 1; if (reads === 2) throw new Error('read'); return original(key); };
+    expect(await h.repository.placePendingOrder(SID, 1, order(), progress(), ISO))
+      .toMatchObject({ ok: false, code: 'outcome_unknown' });
+    h.storage.getItem = original;
+    expect(storedSession(h).revision).toBe(2);
+    const writes = h.storage.writes;
+
+    // The caller reuses the SAME minted order id, terms and captured progress,
+    // and still believes the stale revision 1 — recovery must be decided before
+    // the revision check or the retry would falsely report stale_revision.
+    const retry = await h.repository.placePendingOrder(SID, 1, order(), progress(), ISO);
+    expect(retry).toMatchObject({ ok: true, idempotent: true });
+    expect(h.storage.writes).toBe(writes);
+    expect(storedSession(h).revision).toBe(2);
+    expect(storedSession(h).orderEvents).toHaveLength(1);
+  });
+
+  it('reports id_collision when the same order id carries different terms', async () => {
+    const h = await withWorkingOrder(setup());
+    const writes = h.storage.writes;
+    for (const candidate of [order({ price: 100.5 }), order({ quantity: 3 }), order({ type: 'sell_stop' })]) {
+      expect(await h.repository.placePendingOrder(SID, 2, candidate, progress(), ISO))
+        .toMatchObject({ ok: false, code: 'id_collision' });
+    }
+    // A different captured cursor is a different command, not this retry.
+    expect(await h.repository.placePendingOrder(SID, 2, order(), progress(T0 + 60_000), ISO))
+      .toMatchObject({ ok: false, code: 'id_collision' });
+    expect(h.storage.writes).toBe(writes);
+  });
+
+  it('recognises a conflicting order id BEFORE rejecting a stale revision', async () => {
+    const h = await withWorkingOrder(setup());
+    const writes = h.storage.writes;
+    // Stored revision is 2; the caller still believes 1 AND supplies different
+    // canonical terms. Revision-first ordering would report stale_revision and
+    // hide the identity conflict, so the code is what pins the ordering.
+    expect(await h.repository.placePendingOrder(SID, 1, order({ quantity: 3 }), progress(), ISO))
+      .toMatchObject({ ok: false, code: 'id_collision' });
+    expect(h.storage.writes).toBe(writes);
+    expect(storedSession(h).revision).toBe(2);
+    expect(storedSession(h).orderEvents).toHaveLength(1);
+  });
+});
+
+describe('B2e-b2 — repository cancel command', () => {
+  it('appends one CANCELLED event, one revision and the supplied progress', async () => {
+    const h = await withWorkingOrder(setup());
+    const cancelled = await h.repository.cancelPendingOrder(SID, 2, OID, progress(T0 + 60_000), '2026-08-14T12:06:00.000Z');
+    expect(cancelled.ok && cancelled.value.revision).toBe(3);
+    const stored = storedSession(h);
+    expect(stored.orderEvents).toEqual([
+      { kind: 'created', orderId: OID, eventUtcMs: T0, type: 'buy_stop', price: 100.25, quantity: 2 },
+      { kind: 'cancelled', orderId: OID, eventUtcMs: T0 + 60_000 },
+    ]);
+    expect(stored.actions).toEqual([]);
+    expect(stored).toMatchObject({ cursorUtcMs: T0 + 60_000, updatedAt: '2026-08-14T12:06:00.000Z' });
+    expect(validateBacktestSession(stored)).toBe(true);
+  });
+
+  it('cancels at the exact creation cursor and allows a replacement there', async () => {
+    const h = await withWorkingOrder(setup());
+    expect((await h.repository.cancelPendingOrder(SID, 2, OID, progress(), ISO)).ok).toBe(true);
+    expect((await h.repository.placePendingOrder(SID, 3, order({ orderId: OID_2 }), progress(), ISO)).ok).toBe(true);
+    expect(storedSession(h).orderEvents.map((event) => [event.kind, event.eventUtcMs]))
+      .toEqual([['created', T0], ['cancelled', T0], ['created', T0]]);
+    expect(storedSession(h).revision).toBe(4);
+  });
+
+  it('rejects unknown orders and rewinds without touching stored bytes', async () => {
+    const h = await withWorkingOrder(setup());
+    expect(await h.repository.cancelPendingOrder(SID, 2, OID_2, progress(), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_order' });
+    expect(await h.repository.cancelPendingOrder(SID, 2, 'nope', progress(), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_order' });
+    expect(await h.repository.cancelPendingOrder(SID, 2, OID, progress(T0 - 60_000), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_order' });
+    expect(await h.repository.cancelPendingOrder('11111111-1111-4111-8111-11111111ffff', 2, OID, progress(), ISO))
+      .toMatchObject({ ok: false, code: 'not_found' });
+    expect(storedSession(h).revision).toBe(2);
+    expect(storedSession(h).orderEvents).toHaveLength(1);
+  });
+
+  it('recovers an outcome_unknown cancel retry only at its own captured cursor', async () => {
+    const h = await withWorkingOrder(setup());
+    const original = h.storage.getItem.bind(h.storage);
+    let reads = 0;
+    h.storage.getItem = (key: string) => { reads += 1; if (reads === 2) throw new Error('read'); return original(key); };
+    expect(await h.repository.cancelPendingOrder(SID, 2, OID, progress(T0 + 60_000), ISO))
+      .toMatchObject({ ok: false, code: 'outcome_unknown' });
+    h.storage.getItem = original;
+    expect(storedSession(h).revision).toBe(3);
+    const writes = h.storage.writes;
+
+    // Recovery precedes the revision check, exactly as for place.
+    const retry = await h.repository.cancelPendingOrder(SID, 2, OID, progress(T0 + 60_000), ISO);
+    expect(retry).toMatchObject({ ok: true, idempotent: true });
+    expect(h.storage.writes).toBe(writes);
+    expect(storedSession(h).revision).toBe(3);
+    expect(storedSession(h).orderEvents).toHaveLength(2);
+
+    // A cancellation that exists at ANOTHER instant is a different outcome and
+    // is never reported as this caller's success.
+    expect(await h.repository.cancelPendingOrder(SID, 3, OID, progress(T0 + 120_000), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_order' });
+    expect(storedSession(h).revision).toBe(3);
+
+    // The same non-matching terminal, now with a STALE revision too: the
+    // terminal-state determination precedes the revision check, exactly as the
+    // exact-retry recognition above does.
+    expect(await h.repository.cancelPendingOrder(SID, 2, OID, progress(T0 + 120_000), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_order' });
+    expect(storedSession(h).revision).toBe(3);
+  });
+
+  it('rejects mismatched and unknown cancels on a completed session, while honouring an exact recovery', async () => {
+    const h = await withWorkingOrder(setup());
+    expect((await h.repository.cancelPendingOrder(SID, 2, OID, progress(), ISO)).ok).toBe(true);
+    expect((await h.repository.completeSession(SID, 3, progress(), ISO)).ok).toBe(true);
+    const before = h.storage.values.get(h.key)!;
+    const writes = h.storage.writes;
+    // The only order history a COMPLETED session can legally hold is resolved,
+    // so the terminal-state branch — never the status precondition — decides
+    // every cancel that reaches valid completed storage.
+    //
+    // An exact recovery replay stays truthful after completion: the command it
+    // recovers really did land, and reporting so writes nothing.
+    expect(await h.repository.cancelPendingOrder(SID, 4, OID, progress(), ISO))
+      .toMatchObject({ ok: true, idempotent: true });
+    // Anything that is not that recovery is rejected.
+    expect(await h.repository.cancelPendingOrder(SID, 4, OID, progress(T0 + 60_000), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_order' });
+    expect(await h.repository.cancelPendingOrder(SID, 4, OID_2, progress(), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_order' });
+    expect(h.storage.values.get(h.key)).toBe(before);
+    expect(h.storage.writes).toBe(writes);
+  });
+
+  it('never reaches a pending command on a completed session that still holds a working order', async () => {
+    // That combination is UNREPRESENTABLE in valid storage: the frozen b1 byte
+    // language forbids a completed session from freezing an unresolved order, so
+    // such bytes are corrupt and are rejected by the reader before any command
+    // domain precondition runs. The status precondition is therefore proven at
+    // the pure-transform level instead (see the calculation-layer suite).
+    const h = await withWorkingOrder(setup());
+    const frozen = { ...storedSession(h), status: 'completed' };
+    expect(validateBacktestSession(frozen)).toBe(false);
+    const raw = JSON.stringify({ schemaVersion: 2, ownerUserId: OWNER, sessions: { [SID]: frozen } });
+    h.storage.values.set(h.key, raw);
+    const writes = h.storage.writes;
+    expect(await h.repository.cancelPendingOrder(SID, 2, OID, progress(), ISO))
+      .toMatchObject({ ok: false, code: 'corrupt' });
+    expect(await h.repository.placePendingOrder(SID, 2, order({ orderId: OID_2 }), progress(), ISO))
+      .toMatchObject({ ok: false, code: 'corrupt' });
+    expect(h.storage.values.get(h.key)).toBe(raw);
+    expect(h.storage.writes).toBe(writes);
+  });
+});
+
+describe('B2e-b2 — Market commands and completion under a working order', () => {
+  it('blocks Market Entry while an order works and allows it after a same-cursor cancel', async () => {
+    const h = await withWorkingOrder(setup());
+    expect(await h.repository.appendAction(SID, 2, action(), progress(), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_action' });
+    expect(storedSession(h).actions).toEqual([]);
+    expect((await h.repository.cancelPendingOrder(SID, 2, OID, progress(), ISO)).ok).toBe(true);
+    expect((await h.repository.appendAction(SID, 3, action(), progress(), ISO)).ok).toBe(true);
+    expect(storedSession(h).actions).toHaveLength(1);
+  });
+
+  it('rejects completion while an order works, leaving the stored bytes untouched', async () => {
+    const h = await withWorkingOrder(setup());
+    const before = h.storage.values.get(h.key)!;
+    const writes = h.storage.writes;
+    expect(await h.repository.completeSession(SID, 2, progress(), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_session' });
+    expect(h.storage.values.get(h.key)).toBe(before);
+    expect(h.storage.writes).toBe(writes);
+    expect(storedSession(h).revision).toBe(2);
+    // No CANCELLED event is ever appended implicitly.
+    expect(storedSession(h).orderEvents).toHaveLength(1);
+  });
+
+  it('completes a session whose order history is cancelled', async () => {
+    const h = await withWorkingOrder(setup());
+    expect((await h.repository.cancelPendingOrder(SID, 2, OID, progress(), ISO)).ok).toBe(true);
+    const completed = await h.repository.completeSession(SID, 3, progress(), ISO);
+    expect(completed.ok && completed.value.status).toBe('completed');
+    expect(storedSession(h).orderEvents).toHaveLength(2);
+  });
+
+  it('keeps Market-only sessions order-event free and saveProgress legal while rewound', async () => {
+    const h = setup();
+    await h.repository.createSession(makeSession());
+    expect((await h.repository.appendAction(SID, 1, action(), progress(), ISO)).ok).toBe(true);
+    expect((await h.repository.saveProgress(SID, 2, progress(T0 - 60_000), ISO)).ok).toBe(true);
+    // saveProgress stays legal behind the canonical mutation high-water.
+    expect(storedSession(h).cursorUtcMs).toBe(T0 - 60_000);
+    expect(projectBacktestSession(storedSession(h)).rewound).toBe(true);
+    expect(storedSession(h).orderEvents).toEqual([]);
   });
 });

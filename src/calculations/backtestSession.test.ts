@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
-  appendBacktestAction, calculateClosedTrade, canonicalActionEqual, createBacktestSession,
-  projectBacktestSession, upgradeLegacyBacktestSession, validateBacktestAction, validateBacktestSession,
-  validateExecutionFill, validateLegacyBacktestSessionV1,
+  appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated, calculateClosedTrade,
+  canonicalActionEqual, createBacktestSession, projectBacktestSession, upgradeLegacyBacktestSession,
+  validateBacktestAction, validateBacktestSession, validateExecutionFill, validateLegacyBacktestSessionV1,
+  type PendingOrderPlacement,
 } from './backtestSession.js';
 import type { BacktestAction, BacktestEntryAction, BacktestSession } from '@apptypes/backtestSession.js';
+import type { PendingOrderEvent } from '@apptypes/pendingOrder.js';
 
 const SESSION_ID = '11111111-1111-4111-8111-111111111111';
 const ENTRY_ID = '22222222-2222-4222-8222-222222222222';
@@ -1241,5 +1243,261 @@ describe('B2e-b1 legacy v1 upgrade', () => {
     const upgraded = upgradeLegacyBacktestSession(oddSession as never);
     expect(upgraded.actions[0].fill.price).toBe(odd);
     expect(Object.is(upgraded.actions[0].fill.price, odd)).toBe(true);
+  });
+});
+
+// ─── B2e-b2 — pending commands and combined high-water ────────
+
+const PLACE_ORDER_ID = '5e000000-0000-4000-8000-0000000000e5';
+const OTHER_ORDER_ID = '5e000000-0000-4000-8000-0000000000f6';
+const placement = (overrides: Partial<PendingOrderPlacement> = {}): PendingOrderPlacement => ({
+  orderId: PLACE_ORDER_ID, type: 'buy_stop', price: 100.25, quantity: 2, ...overrides,
+});
+/** A projection-only fixture: `projectBacktestSession` never validates. */
+const historySession = (
+  orderEvents: readonly PendingOrderEvent[], actions: readonly BacktestAction[] = [],
+): BacktestSession => ({ ...session(), actions: [...actions], orderEvents: [...orderEvents] });
+const created = (eventUtcMs: number, orderId = PLACE_ORDER_ID): PendingOrderEvent =>
+  ({ kind: 'created', orderId, eventUtcMs, type: 'buy_stop', price: 100.25, quantity: 2 });
+const cancelled = (eventUtcMs: number, orderId = PLACE_ORDER_ID): PendingOrderEvent =>
+  ({ kind: 'cancelled', orderId, eventUtcMs });
+const actionAt = (decisionUtcMs: number): BacktestAction => entry({
+  fill: { ...entry().fill, decisionUtcMs, sourceBarStartUtcMs: decisionUtcMs - 60_000, sourceBarCloseUtcMs: decisionUtcMs },
+});
+
+describe('B2e-b2 combined mutation high-water', () => {
+  it('is null only when BOTH canonical collections are empty', () => {
+    expect(projectBacktestSession(session()).highWaterMarkUtcMs).toBeNull();
+    expect(projectBacktestSession(session()).rewound).toBe(false);
+    // An empty fold must never leak -Infinity from a spread Math.max.
+    expect(projectBacktestSession(historySession([], []), 0).highWaterMarkUtcMs).toBeNull();
+  });
+
+  it('equals the released action-only mark for a Market-only session', () => {
+    const open = appendBacktestAction(session(), entry(), progress(), ISO);
+    const flat = appendBacktestAction(open, exit(), progress(T0 + 60_000), ISO);
+    expect(flat.orderEvents).toEqual([]);
+    expect(projectBacktestSession(flat).highWaterMarkUtcMs).toBe(T0 + 60_000);
+    expect(projectBacktestSession(open).highWaterMarkUtcMs).toBe(T0);
+  });
+
+  it('derives the mark from order events alone, with strict rewound semantics', () => {
+    const working = historySession([created(1000)]);
+    expect(projectBacktestSession(working, 999).highWaterMarkUtcMs).toBe(1000);
+    expect(projectBacktestSession(working, 999).rewound).toBe(true);
+    expect(projectBacktestSession(working, 1000).rewound).toBe(false);
+    expect(projectBacktestSession(working, 1001).rewound).toBe(false);
+    const terminated = historySession([created(1000), cancelled(1200)]);
+    expect(projectBacktestSession(terminated, 1100).highWaterMarkUtcMs).toBe(1200);
+    expect(projectBacktestSession(terminated, 1100).rewound).toBe(true);
+    expect(projectBacktestSession(terminated, 1200).rewound).toBe(false);
+  });
+
+  it('takes the later of action and event time, independent of array order', () => {
+    const laterAction = historySession([created(T0 - 60_000)], [actionAt(T0)]);
+    expect(projectBacktestSession(laterAction, T0).highWaterMarkUtcMs).toBe(T0);
+    const laterEvent = historySession([created(T0 + 60_000)], [actionAt(T0)]);
+    expect(projectBacktestSession(laterEvent, T0).highWaterMarkUtcMs).toBe(T0 + 60_000);
+    const equal = historySession([created(T0)], [actionAt(T0)]);
+    expect(projectBacktestSession(equal, T0).highWaterMarkUtcMs).toBe(T0);
+    const reordered = historySession([created(T0 + 60_000), created(T0 - 60_000, OTHER_ORDER_ID)], [actionAt(T0)]);
+    const rotated = historySession([created(T0 - 60_000, OTHER_ORDER_ID), created(T0 + 60_000)], [actionAt(T0)]);
+    expect(projectBacktestSession(reordered, T0).highWaterMarkUtcMs)
+      .toBe(projectBacktestSession(rotated, T0).highWaterMarkUtcMs);
+    expect(projectBacktestSession(rotated, T0).highWaterMarkUtcMs).toBe(T0 + 60_000);
+  });
+});
+
+describe('B2e-b2 pending order placement', () => {
+  it('appends exactly one CREATED event stamped with the persisted cursor', () => {
+    const placed = appendPendingOrderCreated(session(), placement(), progress(), ISO);
+    expect(placed.orderEvents).toEqual([{
+      kind: 'created', orderId: PLACE_ORDER_ID, eventUtcMs: T0, type: 'buy_stop', price: 100.25, quantity: 2,
+    }]);
+    expect(placed.revision).toBe(2);
+    // No execution action is created and no action sequence is consumed.
+    expect(placed.actions).toEqual([]);
+    expect(validateBacktestSession(placed)).toBe(true);
+  });
+
+  it('persists the supplied progress and wall-clock metadata', () => {
+    const placed = appendPendingOrderCreated(session(), placement(), {
+      cursorUtcMs: T0, displayTimeframe: '15m', speed: 5,
+    }, '2026-08-14T13:00:00.000Z');
+    expect(placed).toMatchObject({ cursorUtcMs: T0, displayTimeframe: '15m', speed: 5, updatedAt: '2026-08-14T13:00:00.000Z' });
+    expect(placed.orderEvents[0].eventUtcMs).toBe(T0);
+  });
+
+  it('accepts each of the four frozen pending order types', () => {
+    for (const type of ['buy_limit', 'sell_limit', 'buy_stop', 'sell_stop'] as const) {
+      const placed = appendPendingOrderCreated(session(), placement({ type }), progress(), ISO);
+      expect(placed.orderEvents[0]).toMatchObject({ kind: 'created', type });
+    }
+  });
+
+  it('rejects malformed canonical prices without rounding or snapping them', () => {
+    for (const price of [100.1, 0, -100.25, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => appendPendingOrderCreated(session(), placement({ price }), progress(), ISO))
+        .toThrow('invalid_order');
+    }
+    // The nearest tick is never substituted: the command simply does not exist.
+    expect(appendPendingOrderCreated(session(), placement({ price: 100.5 }), progress(), ISO)
+      .orderEvents[0]).toMatchObject({ price: 100.5 });
+  });
+
+  it('rejects non whole-contract quantities and malformed identity', () => {
+    for (const quantity of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(() => appendPendingOrderCreated(session(), placement({ quantity }), progress(), ISO))
+        .toThrow('invalid_order');
+    }
+    expect(() => appendPendingOrderCreated(session(), placement({ orderId: 'not-a-uuid' }), progress(), ISO))
+      .toThrow('invalid_order');
+    expect(() => appendPendingOrderCreated(session(), placement({ type: 'market' as unknown as PendingOrderPlacement['type'] }), progress(), ISO))
+      .toThrow('invalid_order');
+  });
+
+  it('rejects a second working order and a reused order id', () => {
+    const working = appendPendingOrderCreated(session(), placement(), progress(), ISO);
+    expect(() => appendPendingOrderCreated(working, placement({ orderId: OTHER_ORDER_ID }), progress(), ISO))
+      .toThrow('invalid_order');
+    expect(() => appendPendingOrderCreated(working, placement(), progress(), ISO)).toThrow('invalid_order');
+    // A resolved order frees the slot; its id is still permanently taken.
+    const free = appendPendingOrderCancelled(working, PLACE_ORDER_ID, progress(), ISO);
+    expect(() => appendPendingOrderCreated(free, placement(), progress(), ISO)).toThrow('invalid_order');
+    expect(appendPendingOrderCreated(free, placement({ orderId: OTHER_ORDER_ID }), progress(), ISO).orderEvents)
+      .toHaveLength(3);
+  });
+
+  it('rejects placement while a position is open, while completed, and while rewound', () => {
+    const open = appendBacktestAction(session(), entry(), progress(), ISO);
+    expect(() => appendPendingOrderCreated(open, placement(), progress(), ISO)).toThrow('position_open');
+    expect(() => appendPendingOrderCreated({ ...session(), status: 'completed' }, placement(), progress(), ISO))
+      .toThrow('completed');
+    const working = appendPendingOrderCreated(session(), placement(), progress(), ISO);
+    // Rewound under the COMBINED authority: this session has no actions at all,
+    // so only the CREATED event can make the cursor a rewind.
+    expect(() => appendPendingOrderCreated(working, placement({ orderId: OTHER_ORDER_ID }), progress(T0 - 60_000), ISO))
+      .toThrow('rewound');
+  });
+
+  it('rejects malformed progress and updatedAt', () => {
+    expect(() => appendPendingOrderCreated(session(), placement(), { ...progress(), speed: 3 as never }, ISO))
+      .toThrow('invalid_order');
+    expect(() => appendPendingOrderCreated(session(), placement(), progress(), 'not-an-instant'))
+      .toThrow('invalid_order');
+  });
+});
+
+describe('B2e-b2 pending order cancellation', () => {
+  const workingSession = () => appendPendingOrderCreated(session(), placement(), progress(), ISO);
+
+  it('appends one CANCELLED event without editing or deleting CREATED', () => {
+    const working = workingSession();
+    const done = appendPendingOrderCancelled(working, PLACE_ORDER_ID, progress(T0 + 60_000), ISO);
+    expect(done.orderEvents[0]).toEqual(working.orderEvents[0]);
+    expect(done.orderEvents[1]).toEqual({ kind: 'cancelled', orderId: PLACE_ORDER_ID, eventUtcMs: T0 + 60_000 });
+    expect(done.revision).toBe(3);
+    expect(done.actions).toEqual([]);
+    expect(validateBacktestSession(done)).toBe(true);
+  });
+
+  it('allows cancellation at the exact creation cursor', () => {
+    const done = appendPendingOrderCancelled(workingSession(), PLACE_ORDER_ID, progress(), ISO);
+    expect(done.orderEvents.map((event) => event.eventUtcMs)).toEqual([T0, T0]);
+    expect(validateBacktestSession(done)).toBe(true);
+  });
+
+  it('rejects unknown, already terminal and filled orders', () => {
+    const working = workingSession();
+    expect(() => appendPendingOrderCancelled(working, OTHER_ORDER_ID, progress(), ISO)).toThrow('invalid_order');
+    const done = appendPendingOrderCancelled(working, PLACE_ORDER_ID, progress(), ISO);
+    expect(() => appendPendingOrderCancelled(done, PLACE_ORDER_ID, progress(), ISO)).toThrow('invalid_order');
+    const filledSession = pendingSession() as BacktestSession;
+    expect(validateBacktestSession(filledSession)).toBe(true);
+    expect(() => appendPendingOrderCancelled(filledSession, ORDER_A, progress(BAR_CLOSE), ISO)).toThrow('invalid_order');
+  });
+
+  it('rejects cancellation while rewound and while completed', () => {
+    const working = workingSession();
+    expect(() => appendPendingOrderCancelled(working, PLACE_ORDER_ID, progress(T0 - 60_000), ISO)).toThrow('rewound');
+    expect(() => appendPendingOrderCancelled({ ...working, status: 'completed' }, PLACE_ORDER_ID, progress(), ISO))
+      .toThrow('completed');
+  });
+
+  it('allows a replacement order at the very cursor the previous one was cancelled', () => {
+    const cancelledAt = appendPendingOrderCancelled(workingSession(), PLACE_ORDER_ID, progress(), ISO);
+    const replaced = appendPendingOrderCreated(cancelledAt, placement({ orderId: OTHER_ORDER_ID }), progress(), ISO);
+    expect(replaced.orderEvents.map((event) => [event.kind, event.eventUtcMs]))
+      .toEqual([['created', T0], ['cancelled', T0], ['created', T0]]);
+    expect(validateBacktestSession(replaced)).toBe(true);
+  });
+});
+
+describe('B2e-b2 Market command coupling', () => {
+  const workingSession = () => appendPendingOrderCreated(session(), placement(), progress(), ISO);
+
+  it('rejects every Entry-discriminant action while an order works, through the guard itself', () => {
+    const working = workingSession();
+    for (const candidate of [entry(), entry({ side: 'short', initialStopPrice: 101 })]) {
+      // 'invalid_transition' is thrown BY the pending-entry guard. Without that
+      // guard the append would run to completion and be caught only afterwards
+      // by the b1 postcondition, as 'invalid_session' — so the reason, not just
+      // the rejection, is what proves the new guard executed.
+      expect(() => appendBacktestAction(working, candidate, progress(), ISO)).toThrow('invalid_transition');
+      expect(() => appendBacktestAction(working, candidate, progress(), ISO)).not.toThrow('invalid_session');
+    }
+    // The guard is keyed on the discriminant alone, so it reads the same for an
+    // Entry that would open an episode and one that would scale an open one.
+    expect([entry().kind, entry({ side: 'short', initialStopPrice: 101 }).kind]).toEqual(['entry', 'entry']);
+  });
+
+  it('pins that an accepted Scale In carries the same canonical entry discriminant', () => {
+    // Market-only, no pending order involved: this fixes the REPRESENTATION the
+    // guard above is keyed on. There is no 'scale_in' action kind — a Scale In
+    // is an Entry appended onto an open episode — so a guard on kind === 'entry'
+    // necessarily covers it.
+    const open = appendBacktestAction(session(), entry(), progress(), ISO);
+    const scaled = appendBacktestAction(open, entry({ actionId: EXIT_ID, sequence: 2 }), progress(), ISO);
+    expect(scaled.actions).toHaveLength(2);
+    expect(scaled.actions.map((action) => action.kind)).toEqual(['entry', 'entry']);
+    expect(projectBacktestSession(scaled).openAggregate?.entries).toHaveLength(2);
+  });
+
+  it('cannot represent an open position beside a working order at all', () => {
+    // Why the two proofs above are separate: b1 forbids a working entry order
+    // and an open position at the same cursor, so no VALID session can present a
+    // Scale In while an order works. The state is unrepresentable, not untested.
+    const working = workingSession();
+    expect(validateBacktestSession({ ...working, actions: [entry()], revision: 3 })).toBe(false);
+  });
+
+  it('allows a Market Entry, and an unaffected Market Exit, at the cursor the order was cancelled', () => {
+    const flat = appendPendingOrderCancelled(workingSession(), PLACE_ORDER_ID, progress(), ISO);
+    const open = appendBacktestAction(flat, entry(), progress(), ISO);
+    expect(open.actions).toHaveLength(1);
+    expect(open.orderEvents).toHaveLength(2);
+    expect(validateBacktestSession(open)).toBe(true);
+    // Market Exit is untouched by pending semantics: no auto-cancel, no lookup.
+    const closed = appendBacktestAction(open, exit(), progress(T0 + 60_000), ISO);
+    expect(projectBacktestSession(closed).closedTrades).toHaveLength(1);
+    expect(closed.orderEvents).toEqual(flat.orderEvents);
+  });
+
+  it('rejects a rewound Entry through the NEW combined authority, not the b1 span rule', () => {
+    // The order is created a minute AHEAD of the Entry's decision instant. On b1
+    // this history was already rejected — but only afterwards, by the stored
+    // position/order coexistence invariant, as `invalid_session`. The b2 guard
+    // must fire first and report the temporal reason.
+    const ahead = appendPendingOrderCreated(session(), placement(), progress(T0 + 60_000), ISO);
+    expect(projectBacktestSession(ahead, T0).rewound).toBe(true);
+    expect(() => appendBacktestAction(ahead, entry(), progress(), ISO)).toThrow('rewound');
+  });
+
+  it('leaves Market-only sessions and their released rejections unchanged', () => {
+    const open = appendBacktestAction(session(), entry(), progress(), ISO);
+    expect(open.orderEvents).toEqual([]);
+    expect(appendBacktestAction(open, entry({ actionId: EXIT_ID, sequence: 2 }), progress(), ISO).actions)
+      .toHaveLength(2);
+    expect(() => appendBacktestAction(session(), exit(), progress(), ISO)).toThrow('invalid');
   });
 });

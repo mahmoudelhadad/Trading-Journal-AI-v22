@@ -1,7 +1,10 @@
 import { getFuturesInstrument } from '@constants/futuresInstruments.js';
 import { pendingOrderSide, validatePendingOrderEvents, workingPendingOrdersAt } from '@calculations/pendingOrder.js';
 import { MINUTE_MS } from '@apptypes/marketData.js';
-import { PENDING_ORDER_TYPES, type PendingOrderEvent } from '@apptypes/pendingOrder.js';
+import {
+  PENDING_ORDER_TYPES,
+  type PendingOrderCreatedEvent, type PendingOrderEvent, type PendingOrderType, type ProjectedPendingOrder,
+} from '@apptypes/pendingOrder.js';
 import { REPLAY_SPEEDS, type ReplayTimeframe } from '@apptypes/replay.js';
 import {
   BACKTEST_ACTION_VERSION, BACKTEST_FILL_BASIS, BACKTEST_SESSION_SCHEMA_VERSION,
@@ -29,8 +32,26 @@ const CANCELLED_EVENT_KEYS = ['kind', 'orderId', 'eventUtcMs'] as const;
 const FILLED_EVENT_KEYS = ['kind', 'orderId', 'eventUtcMs', 'actionId'] as const;
 
 export type BacktestDomainFailure =
-  | 'invalid_session' | 'invalid_action' | 'invalid_transition' | 'series_mismatch'
+  | 'invalid_session' | 'invalid_action' | 'invalid_order' | 'invalid_transition' | 'series_mismatch'
   | 'rewound' | 'completed' | 'position_open';
+
+/**
+ * The cursor at which the COMPLETE canonical history is visible. Command
+ * eligibility is judged against all of it and never against the Replay cursor:
+ * an order or position ahead of the cursor still exists.
+ */
+const FULL_HISTORY_CURSOR_UTC_MS = Number.MAX_SAFE_INTEGER;
+
+/**
+ * The canonical terms a place command supplies. The creation instant is NOT
+ * among them: it is derived from the progress persisted with the command.
+ */
+export interface PendingOrderPlacement {
+  orderId: string;
+  type: PendingOrderType;
+  price: number;
+  quantity: number;
+}
 
 export function isUuid(value: unknown): value is string {
   return typeof value === 'string' && UUID.test(value);
@@ -457,9 +478,39 @@ export function calculateClosedTrade(root: 'NQ' | 'ES', entry: BacktestEntryActi
   };
 }
 
+/**
+ * The SINGLE canonical mutation high-water authority: the latest instant at
+ * which any canonical history was written, whether an execution decision or a
+ * pending-order event. Both collections contribute, so it is null only when
+ * both are empty; an order-event-only session has a high-water mark of its own.
+ *
+ * Written as an explicit fold rather than a spread `Math.max`, which would
+ * leak `-Infinity` for an empty collection.
+ */
+function canonicalHighWaterMarkUtcMs(session: Pick<BacktestSession, 'actions' | 'orderEvents'>): number | null {
+  let mark: number | null = null;
+  for (const action of session.actions) {
+    if (mark === null || action.fill.decisionUtcMs > mark) mark = action.fill.decisionUtcMs;
+  }
+  // A decode-only v1 record carries no order events at all; an absent
+  // collection contributes nothing, exactly as the released mark did.
+  for (const event of session.orderEvents ?? []) {
+    if (mark === null || event.eventUtcMs > mark) mark = event.eventUtcMs;
+  }
+  return mark;
+}
+
+/**
+ * The orders working anywhere in the FULL canonical order history. Command
+ * eligibility uses this rather than the cursor's view: an order created ahead
+ * of the cursor is invisible but still working.
+ */
+export function workingPendingOrders(session: Pick<BacktestSession, 'orderEvents'>): ProjectedPendingOrder[] {
+  return workingPendingOrdersAt(session.orderEvents, FULL_HISTORY_CURSOR_UTC_MS);
+}
+
 export function projectBacktestSession(session: BacktestSession, cursorUtcMs = session.cursorUtcMs): BacktestSessionProjection {
-  const highWaterMarkUtcMs = session.actions.length === 0 ? null
-    : Math.max(...session.actions.map((action) => action.fill.decisionUtcMs));
+  const highWaterMarkUtcMs = canonicalHighWaterMarkUtcMs(session);
   const visibleActions = session.actions.filter((action) => action.fill.decisionUtcMs <= cursorUtcMs);
   const instrument = instrumentRationals(session.series.root);
   let episode: OpenEpisode | null = null;
@@ -729,11 +780,16 @@ export function appendBacktestAction(session: BacktestSession, action: BacktestA
     || action.sequence !== session.actions.length + 1) throw new Error('invalid_action');
   if (projectBacktestSession(session, progress.cursorUtcMs).rewound) throw new Error('rewound');
   if (action.fill.decisionUtcMs !== progress.cursorUtcMs) throw new Error('invalid_action');
-  const existingHighWater = session.actions.length === 0 ? null : Math.max(...session.actions.map((item) => item.fill.decisionUtcMs));
+  // Defence in depth over the same combined authority the projection uses; no
+  // second temporal algorithm exists.
+  const existingHighWater = canonicalHighWaterMarkUtcMs(session);
   if (existingHighWater !== null && action.fill.decisionUtcMs < existingHighWater) throw new Error('rewound');
+  // A working pending order owns the next Entry. This covers the initial Market
+  // Entry and the same-side Scale In alike: both carry the 'entry' discriminant.
+  if (action.kind === 'entry' && workingPendingOrders(session).length > 0) throw new Error('invalid_transition');
   // Canonical B2c transition state comes from the aggregate projection, never
   // from the legacy `openPosition` compatibility view.
-  const current = projectBacktestSession(session, Number.MAX_SAFE_INTEGER).openAggregate;
+  const current = projectBacktestSession(session, FULL_HISTORY_CURSOR_UTC_MS).openAggregate;
   if (action.kind === 'entry') {
     if (current === null) {
       if (session.actions.some((existing) => existing.tradeId === action.tradeId)) throw new Error('invalid_transition');
@@ -742,6 +798,67 @@ export function appendBacktestAction(session: BacktestSession, action: BacktestA
   } else if (current === null || action.tradeId !== current.tradeId
     || action.quantity > current.remainingQuantity) throw new Error('invalid_transition');
   const next = { ...session, ...progress, updatedAt, revision: session.revision + 1, actions: [...session.actions, action] };
+  if (!validateBacktestSession(next)) throw new Error('invalid_session');
+  return next;
+}
+
+/**
+ * Places one pending entry order.
+ *
+ * The CREATED instant is the Replay cursor being persisted with the command:
+ * a pending order is never stamped with a wall clock and never carries a second
+ * timestamp of its own. Series identity, side and market data are not inputs —
+ * the session owns the first, the order type the second, and neither the third.
+ *
+ * The order price is validated, never rounded or snapped: a malformed canonical
+ * price is a rejected command, not something to repair.
+ */
+export function appendPendingOrderCreated(
+  session: BacktestSession, order: PendingOrderPlacement, progress: SessionProgress, updatedAt: string,
+): BacktestSession {
+  if (session.status === 'completed') throw new Error('completed');
+  if (!validateBacktestSession(session)) throw new Error('invalid_session');
+  if (!isExactProgress(progress) || !isIsoUtc(updatedAt)) throw new Error('invalid_order');
+  const { tickSize } = getFuturesInstrument(session.series.root);
+  if (!isUuid(order.orderId) || !(PENDING_ORDER_TYPES as readonly string[]).includes(order.type)
+    || !Number.isFinite(order.price) || order.price <= 0 || !isTickAligned(order.price, tickSize)
+    || !Number.isSafeInteger(order.quantity) || order.quantity < 1) throw new Error('invalid_order');
+  if (session.orderEvents.some((event) => event.orderId === order.orderId)) throw new Error('invalid_order');
+  if (projectBacktestSession(session, progress.cursorUtcMs).rewound) throw new Error('rewound');
+  if (projectBacktestSession(session, FULL_HISTORY_CURSOR_UTC_MS).openAggregate !== null) throw new Error('position_open');
+  if (workingPendingOrders(session).length > 0) throw new Error('invalid_order');
+  const created: PendingOrderCreatedEvent = {
+    kind: 'created', orderId: order.orderId, eventUtcMs: progress.cursorUtcMs,
+    type: order.type, price: order.price, quantity: order.quantity,
+  };
+  const next: BacktestSession = {
+    ...session, ...progress, updatedAt, revision: session.revision + 1,
+    orderEvents: [...session.orderEvents, created],
+  };
+  if (!validateBacktestSession(next)) throw new Error('invalid_session');
+  return next;
+}
+
+/**
+ * Cancels one working pending order by appending a CANCELLED event. The CREATED
+ * event is never edited and nothing is deleted, so cancelling at the creation
+ * cursor is legal and simply makes the order terminal at that same instant.
+ */
+export function appendPendingOrderCancelled(
+  session: BacktestSession, orderId: string, progress: SessionProgress, updatedAt: string,
+): BacktestSession {
+  if (session.status === 'completed') throw new Error('completed');
+  if (!validateBacktestSession(session)) throw new Error('invalid_session');
+  if (!isExactProgress(progress) || !isIsoUtc(updatedAt) || !isUuid(orderId)) throw new Error('invalid_order');
+  const created = session.orderEvents.find((event) => event.kind === 'created' && event.orderId === orderId);
+  if (created === undefined) throw new Error('invalid_order');
+  if (projectBacktestSession(session, progress.cursorUtcMs).rewound) throw new Error('rewound');
+  if (!workingPendingOrders(session).some((working) => working.orderId === orderId)) throw new Error('invalid_order');
+  if (progress.cursorUtcMs < created.eventUtcMs) throw new Error('invalid_order');
+  const next: BacktestSession = {
+    ...session, ...progress, updatedAt, revision: session.revision + 1,
+    orderEvents: [...session.orderEvents, { kind: 'cancelled', orderId, eventUtcMs: progress.cursorUtcMs }],
+  };
   if (!validateBacktestSession(next)) throw new Error('invalid_session');
   return next;
 }

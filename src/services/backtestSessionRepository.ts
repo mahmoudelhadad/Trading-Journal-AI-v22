@@ -1,7 +1,9 @@
 import type { UserStorageScope } from './storageNamespace.js';
 import {
-  appendBacktestAction, canonicalActionEqual, projectBacktestSession, upgradeLegacyBacktestSession,
-  validateBacktestAction, validateBacktestSession, validateLegacyBacktestSessionV1,
+  appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated, canonicalActionEqual,
+  isUuid, projectBacktestSession, upgradeLegacyBacktestSession, validateBacktestAction,
+  validateBacktestSession, validateLegacyBacktestSessionV1, workingPendingOrders,
+  type PendingOrderPlacement,
 } from '@calculations/backtestSession.js';
 import type { BacktestAction, BacktestSession, SessionProgress } from '@apptypes/backtestSession.js';
 
@@ -33,6 +35,18 @@ export type BacktestRepositoryFailureCode =
 export type BacktestRepositoryResult<T> = { ok: true; value: T; idempotent?: boolean }
   | { ok: false; code: BacktestRepositoryFailureCode; message: string };
 
+/**
+ * 'invalid_order' is the ONLY pending-order-specific code, and it is a normal
+ * correctable rejection of a place or cancel command: reporting 'corrupt' or
+ * 'invalid_session' for it would falsely imply damaged stored data. It widens
+ * the released union rather than joining it, so the released result surface —
+ * and every consumer that exhaustively maps it — stays byte-identical.
+ */
+export type BacktestPendingOrderFailureCode = BacktestRepositoryFailureCode | 'invalid_order';
+
+export type BacktestPendingOrderResult = { ok: true; value: BacktestSession; idempotent?: boolean }
+  | { ok: false; code: BacktestPendingOrderFailureCode; message: string };
+
 export interface BacktestSessionRepository {
   listSessions(): Promise<BacktestRepositoryResult<BacktestSession[]>>;
   createSession(session: BacktestSession): Promise<BacktestRepositoryResult<BacktestSession>>;
@@ -41,11 +55,26 @@ export interface BacktestSessionRepository {
   completeSession(sessionId: string, expectedRevision: number, progress: SessionProgress, updatedAt: string): Promise<BacktestRepositoryResult<BacktestSession>>;
 }
 
+/**
+ * The pending-order command surface. Declared apart from the released
+ * `BacktestSessionRepository` port because nothing consumes it yet: no hook
+ * method, runtime barrier or UI control exists in B2e-b2, and the released port
+ * must keep exactly the five commands its consumers already implement.
+ */
+export interface BacktestPendingOrderCommands {
+  placePendingOrder(sessionId: string, expectedRevision: number, order: PendingOrderPlacement, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingOrderResult>;
+  cancelPendingOrder(sessionId: string, expectedRevision: number, orderId: string, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingOrderResult>;
+}
+
 export interface BacktestRepositoryDependencies {
   runExclusive?: <T>(name: string, task: () => Promise<T>) => Promise<T>;
 }
 
 function fail<T>(code: BacktestRepositoryFailureCode, message: string = code): BacktestRepositoryResult<T> {
+  return { ok: false, code, message };
+}
+
+function failOrder(code: BacktestPendingOrderFailureCode, message: string = code): BacktestPendingOrderResult {
   return { ok: false, code, message };
 }
 
@@ -111,7 +140,7 @@ function cloneSession(session: BacktestSession): BacktestSession {
 export function createBacktestSessionRepository(
   scope: UserStorageScope,
   dependencies: BacktestRepositoryDependencies = {},
-): BacktestSessionRepository {
+): BacktestSessionRepository & BacktestPendingOrderCommands {
   const runExclusive = dependencies.runExclusive ?? (async <T>(_name: string, task: () => Promise<T>): Promise<T> => {
     if (!navigator.locks?.request) throw new Error('lock_unavailable');
     return navigator.locks.request(BACKTEST_SESSIONS_LOCK_NAME, { mode: 'exclusive' }, task);
@@ -130,6 +159,12 @@ export function createBacktestSessionRepository(
       return fail(error instanceof Error && error.message === 'lock_unavailable' ? 'lock_unavailable' : 'lock_unavailable',
         'Exclusive Replay-session storage is unavailable.');
     }
+  }
+
+  /** The same exclusive lock, over the wider pending-order result union. */
+  async function lockedOrder(task: () => Promise<BacktestPendingOrderResult>): Promise<BacktestPendingOrderResult> {
+    try { return await runExclusive(BACKTEST_SESSIONS_LOCK_NAME, task); }
+    catch { return failOrder('lock_unavailable', 'Exclusive Replay-session storage is unavailable.'); }
   }
 
   function verifiedWrite(envelope: BacktestSessionsEnvelope): BacktestRepositoryResult<BacktestSessionsEnvelope> {
@@ -168,7 +203,7 @@ export function createBacktestSessionRepository(
     });
   }
 
-  const repository: BacktestSessionRepository = {
+  const repository: BacktestSessionRepository & BacktestPendingOrderCommands = {
     async listSessions(): Promise<BacktestRepositoryResult<BacktestSession[]>> {
       const read = readExisting();
       if (!read.ok) return read;
@@ -222,8 +257,67 @@ export function createBacktestSessionRepository(
       });
     },
 
+    placePendingOrder(sessionId: string, expectedRevision: number, order: PendingOrderPlacement, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingOrderResult> {
+      return lockedOrder(async () => {
+        const read = readExisting();
+        if (!read.ok) return read;
+        const envelope = read.value;
+        if (envelope === null || envelope.sessions[sessionId] === undefined) return failOrder('not_found');
+        const persisted = envelope.sessions[sessionId];
+        if (!isUuid(order.orderId)) return failOrder('invalid_order');
+        // Recovery is decided BEFORE the revision check, exactly as appendAction
+        // does: a write that landed but reported 'outcome_unknown' has already
+        // advanced the revision, so a revision-first retry would reject the very
+        // command it is recovering.
+        const existing = persisted.orderEvents.find((event) => event.orderId === order.orderId);
+        if (existing !== undefined) {
+          const sameTerms = existing.kind === 'created' && existing.eventUtcMs === progress.cursorUtcMs
+            && existing.type === order.type && existing.price === order.price && existing.quantity === order.quantity;
+          return sameTerms ? { ok: true, value: cloneSession(persisted), idempotent: true } : failOrder('id_collision');
+        }
+        if (persisted.revision !== expectedRevision) return failOrder('stale_revision');
+        let next: BacktestSession;
+        try { next = appendPendingOrderCreated(persisted, order, progress, updatedAt); }
+        catch { return failOrder('invalid_order'); }
+        const nextEnvelope = { ...envelope, sessions: { ...envelope.sessions, [sessionId]: next } };
+        const write = verifiedWrite(nextEnvelope);
+        return write.ok ? { ok: true, value: cloneSession(write.value.sessions[sessionId]) } : write;
+      });
+    },
+
+    cancelPendingOrder(sessionId: string, expectedRevision: number, orderId: string, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingOrderResult> {
+      return lockedOrder(async () => {
+        const read = readExisting();
+        if (!read.ok) return read;
+        const envelope = read.value;
+        if (envelope === null || envelope.sessions[sessionId] === undefined) return failOrder('not_found');
+        const persisted = envelope.sessions[sessionId];
+        if (!isUuid(orderId)) return failOrder('invalid_order');
+        const events = persisted.orderEvents.filter((event) => event.orderId === orderId);
+        if (!events.some((event) => event.kind === 'created')) return failOrder('invalid_order');
+        const terminal = events.find((event) => event.kind !== 'created');
+        if (terminal !== undefined) {
+          // Only a cancellation at THIS retry's captured cursor proves this
+          // command succeeded. Already cancelled at another instant, or filled,
+          // is a different outcome and is never reported as this caller's success.
+          return terminal.kind === 'cancelled' && terminal.eventUtcMs === progress.cursorUtcMs
+            ? { ok: true, value: cloneSession(persisted), idempotent: true } : failOrder('invalid_order');
+        }
+        if (persisted.revision !== expectedRevision) return failOrder('stale_revision');
+        let next: BacktestSession;
+        try { next = appendPendingOrderCancelled(persisted, orderId, progress, updatedAt); }
+        catch { return failOrder('invalid_order'); }
+        const nextEnvelope = { ...envelope, sessions: { ...envelope.sessions, [sessionId]: next } };
+        const write = verifiedWrite(nextEnvelope);
+        return write.ok ? { ok: true, value: cloneSession(write.value.sessions[sessionId]) } : write;
+      });
+    },
+
     completeSession(sessionId: string, expectedRevision: number, progress: SessionProgress, updatedAt: string): Promise<BacktestRepositoryResult<BacktestSession>> {
       return updateSession(sessionId, expectedRevision, (session) => {
+        // Rejected up front rather than left to the stored-session validator, so
+        // no invalid completed state is ever attempted. Nothing is auto-cancelled.
+        if (workingPendingOrders(session).length > 0) return fail('invalid_session', 'A working pending order must be cancelled before completion.');
         const projection = projectBacktestSession(session, Number.MAX_SAFE_INTEGER);
         if (session.status !== 'active' || projection.openAggregate !== null
           || (projection.highWaterMarkUtcMs !== null && progress.cursorUtcMs < projection.highWaterMarkUtcMs)) return fail('invalid_session');

@@ -24,7 +24,14 @@ export interface ReplaySnapshot {
   loading: boolean;
   importing: boolean;
   error: string | null;
-  canonicalBarrier: 'action' | 'completion' | null;
+  /**
+   * B2e-c2 — `'pending_fill'` is the RUNTIME-OWNED forward-resolution barrier.
+   * It is not a manual canonical command, so `releaseCanonicalCommand` cannot
+   * clear it. Only the owning forward-resolution lifecycle releases it: the
+   * movement that established it, or a cancellation of that movement such as
+   * replacing the resolver or detaching.
+   */
+  canonicalBarrier: 'action' | 'completion' | 'pending_fill' | null;
 }
 
 export type ReplayCanonicalCaptureResult =

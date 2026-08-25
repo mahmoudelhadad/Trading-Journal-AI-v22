@@ -1,9 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createReplayRuntime, type ReplayRuntimeDependencies } from './replayRuntime.js';
+import {
+  createReplayRuntime,
+  type ForwardResolution, type ForwardResolver, type ReplayRuntime, type ReplayRuntimeDependencies,
+} from './replayRuntime.js';
 import type {
   HistoricalAvailability, HistoricalBarReader, HistoricalReadRequest, HistoricalReadResult,
 } from './historicalBarReader.js';
 import { DAY_MS, type HistoricalBar } from '@apptypes/marketData.js';
+import type { ReplaySnapshot } from '@apptypes/replay.js';
 
 const SERIES = { root: 'NQ' as const, expiryYear: 2016, expiryMonth: 3, timeframe: '1m' as const };
 const T0 = Date.parse('2016-03-01T00:00:00Z');
@@ -1239,5 +1243,1025 @@ describe('B2d Phase 7A navigation outcome contract', () => {
       commit.resolve(commitOk); await importing; await flush();
       h.runtime.detach();
     });
+  });
+});
+
+/**
+ * B2e-c2 — the RUNTIME FORWARD-RESOLUTION BARRIER and movement seam.
+ *
+ * Every test here drives a STUB resolver. Nothing in this block knows what a
+ * pending order is, and nothing reaches a repository: the runtime resolves
+ * canonical movement, and the port's meaning belongs to a later checkpoint.
+ *
+ * Two properties are load-bearing enough to be pinned by mutation, and both
+ * were verified to FAIL against the defect they exist to prevent:
+ *   - the barrier entry must not project the perf clock (see 'freezes the
+ *     published cursor'), and
+ *   - forward resolution must not be gated on a wall-clock minute grid (see
+ *     'resolves an interval lying inside one wall-clock minute'), because
+ *     canonical bar starts carry no alignment invariant.
+ */
+describe('B2e-c2 runtime forward-resolution barrier', () => {
+  const M = 60_000;
+  const okReader = (bars: HistoricalBar[], avail = wideAvailability): HistoricalBarReader =>
+    ({ getLocalAvailability: vi.fn(async () => avail), readBars: vi.fn(async () => ok(bars)) });
+  /** Deeper than `flush`: the resolved paths chain a reestablish behind the port. */
+  async function settle() { for (let i = 0; i < 20; i += 1) await Promise.resolve(); }
+
+  interface ResolverCall { a: number; b: number; barrier: ReplaySnapshot['canonicalBarrier']; cursorUtcMs: number }
+
+  /**
+   * A stub port that records what the runtime told it AND what the runtime had
+   * already published at the moment it was entered. The second half is what
+   * pins the callback-entry invariant.
+   */
+  function stubResolver(respond: (a: number, b: number) => ForwardResolution | Promise<ForwardResolution>) {
+    const calls: ResolverCall[] = [];
+    let runtime: ReplayRuntime | null = null;
+    const resolver: ForwardResolver = (a, b) => {
+      const snapshot = runtime === null ? null : runtime.getSnapshot();
+      calls.push({ a, b, barrier: snapshot?.canonicalBarrier ?? null, cursorUtcMs: snapshot?.nowUtcMs ?? Number.NaN });
+      return Promise.resolve(respond(a, b));
+    };
+    return { calls, install(target: ReplayRuntime) { runtime = target; target.setForwardResolver(resolver); } };
+  }
+
+  const proceed = (): ForwardResolution => ({ kind: 'proceed' });
+
+  async function seeded(reader: HistoricalBarReader, cursorUtcMs = T0 + 10_000) {
+    const h = harness(reader);
+    h.runtime.attach(); await flush();
+    await h.runtime.resumeSession(SERIES, cursorUtcMs);
+    return h;
+  }
+
+  // ── Null-resolver parity ────────────────────────────────────
+
+  describe('null resolver parity', () => {
+    it('leaves every movement byte-identical and never publishes a pending_fill barrier', async () => {
+      const reader = okReader([bar(T0), bar(T0 + M), bar(T0 + 2 * M)]);
+      const h = harness(reader); h.runtime.attach(); await flush();
+      const barriers: Array<ReplaySnapshot['canonicalBarrier']> = [];
+      const stop = h.runtime.subscribe(() => barriers.push(h.runtime.getSnapshot().canonicalBarrier));
+
+      expect(await h.runtime.goTo(T0 + 5 * M)).toBe(true);          // forward
+      expect(h.runtime.getSnapshot().nowUtcMs).toBe(T0 + 5 * M);
+      expect(await h.runtime.goTo(T0 + 5 * M)).toBe(true);          // equal
+      expect(await h.runtime.goTo(T0 + M)).toBe(true);              // backward
+      expect(h.runtime.getSnapshot().nowUtcMs).toBe(T0 + M);
+      expect(await h.runtime.stepForward()).toBe(true);
+      expect(h.runtime.getSnapshot().nowUtcMs).toBe(T0 + 2 * M);
+      expect(await h.runtime.stepBackward()).toBe(true);
+      expect(h.runtime.setTimeframe('5m')).toBe(true);
+      expect(h.runtime.setSpeed(5)).toBe(true);
+      expect(await h.runtime.resumeSession(SERIES, T0 + 2 * M)).toBe(true);
+
+      h.runtime.play(); h.setPerf(1_000); runNextFrame(h);
+      expect(h.runtime.getSnapshot().playState).toBe('playing');
+      expect(h.runtime.getSnapshot().nowUtcMs).toBeGreaterThan(T0 + 2 * M);
+
+      expect(barriers.every((barrier) => barrier === null)).toBe(true);
+      stop(); h.runtime.detach();
+    });
+
+    it('keeps released concurrent Go To supersession, which the resolver path deliberately replaces', async () => {
+      const first = deferred<HistoricalReadResult>();
+      const readBars = vi.fn()
+        .mockResolvedValueOnce(ok([bar(T0)]))
+        .mockImplementationOnce(() => first.promise)
+        .mockResolvedValue(ok([bar(T0), bar(T0 + M)]));
+      const reader: HistoricalBarReader = { getLocalAvailability: vi.fn(async () => availability), readBars };
+      const h = harness(reader); h.runtime.attach(); await flush();
+      const superseded = h.runtime.goTo(T0 + 5 * M); await flush();
+      const winner = h.runtime.goTo(T0 + 7 * M);                    // NOT rejected: no resolver, no barrier
+      first.resolve(ok([bar(T0)])); await flush();
+      expect(await winner).toBe(true);
+      expect(await superseded).toBe(false);
+      h.runtime.detach();
+    });
+
+    it('does not call a removed resolver', async () => {
+      const stub = stubResolver(proceed);
+      const h = harness(okReader([bar(T0)])); h.runtime.attach(); await flush();
+      stub.install(h.runtime);
+      h.runtime.setForwardResolver(null);
+      expect(await h.runtime.goTo(T0 + 5 * M)).toBe(true);
+      expect(stub.calls).toHaveLength(0);
+      h.runtime.detach();
+    });
+  });
+
+  // ── Barrier semantics ───────────────────────────────────────
+
+  describe('barrier', () => {
+    it('is published at the already-settled cursor before the callback is entered', async () => {
+      const stub = stubResolver(proceed);
+      const h = harness(okReader([bar(T0)])); h.runtime.attach(); await flush();
+      stub.install(h.runtime);
+      const from = h.runtime.getSnapshot().nowUtcMs;
+      expect(await h.runtime.goTo(from + 5 * M)).toBe(true);
+      expect(stub.calls).toEqual([{ a: from, b: from + 5 * M, barrier: 'pending_fill', cursorUtcMs: from }]);
+      h.runtime.detach();
+    });
+
+    /**
+     * MUTATION-PINNED. Entering the barrier through `beginCanonical` /
+     * `settleAndPause` instead makes the cursor jump to the projected instant,
+     * and both cursor assertions below fail.
+     */
+    it('freezes the published cursor while the perf clock has already run ahead', async () => {
+      const stub = stubResolver(() => new Promise<ForwardResolution>(() => { /* never settles */ }));
+      const h = await seeded(okReader([bar(T0)]));
+      stub.install(h.runtime);
+      h.runtime.setSpeed(5); h.runtime.play();
+      const from = h.runtime.getSnapshot().nowUtcMs;
+      h.setPerf(200); runNextFrame(h); await settle();
+      expect(h.runtime.getSnapshot().nowUtcMs).toBe(from);          // exactly A, never the projection
+      expect(h.runtime.getSnapshot().canonicalBarrier).toBe('pending_fill');
+      expect(stub.calls).toHaveLength(1);
+      expect(stub.calls[0]).toMatchObject({ a: from, b: from + 200 * 5, cursorUtcMs: from });
+      h.runtime.detach();
+    });
+
+    it('is held through the resolved reestablish publication and released after it', async () => {
+      const stub = stubResolver(proceed);
+      const h = harness(okReader([bar(T0)])); h.runtime.attach(); await flush();
+      stub.install(h.runtime);
+      const from = h.runtime.getSnapshot().nowUtcMs;
+      const seen: Array<{ nowUtcMs: number; barrier: ReplaySnapshot['canonicalBarrier'] }> = [];
+      const stop = h.runtime.subscribe(() => {
+        const snapshot = h.runtime.getSnapshot();
+        seen.push({ nowUtcMs: snapshot.nowUtcMs, barrier: snapshot.canonicalBarrier });
+      });
+      expect(await h.runtime.goTo(from + 5 * M)).toBe(true);
+      const landed = seen.find((entry) => entry.nowUtcMs === from + 5 * M);
+      expect(landed?.barrier).toBe('pending_fill');                 // published INSIDE the barrier
+      expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();  // and released afterwards
+      stop(); h.runtime.detach();
+    });
+
+    it('cannot be cleared by releaseCanonicalCommand, which still releases manual commands', async () => {
+      const stub = stubResolver(() => new Promise<ForwardResolution>(() => { /* never settles */ }));
+      const h = await seeded(okReader([bar(T0)]));
+      stub.install(h.runtime);
+      void h.runtime.goTo(h.runtime.getSnapshot().nowUtcMs + 5 * M); await flush();
+      expect(h.runtime.getSnapshot().canonicalBarrier).toBe('pending_fill');
+      h.runtime.releaseCanonicalCommand();
+      expect(h.runtime.getSnapshot().canonicalBarrier).toBe('pending_fill');   // load-bearing
+      h.runtime.detach();
+
+      const manual = await seeded(okReader([bar(T0)]), T0 + M);
+      expect(manual.runtime.beginExecutionCommand(SERIES).ok).toBe(true);
+      expect(manual.runtime.getSnapshot().canonicalBarrier).toBe('action');
+      manual.runtime.releaseCanonicalCommand();
+      expect(manual.runtime.getSnapshot().canonicalBarrier).toBeNull();
+      expect(manual.runtime.beginCompletionCommand(SERIES).ok).toBe(true);
+      expect(manual.runtime.getSnapshot().canonicalBarrier).toBe('completion');
+      manual.runtime.releaseCanonicalCommand();
+      expect(manual.runtime.getSnapshot().canonicalBarrier).toBeNull();
+      manual.runtime.detach();
+    });
+  });
+
+  // ── Go To ───────────────────────────────────────────────────
+
+  describe('goTo', () => {
+    it('does not resolve a backward or same-cursor request', async () => {
+      const stub = stubResolver(proceed);
+      const h = harness(okReader([bar(T0), bar(T0 + M)])); h.runtime.attach(); await flush();
+      await h.runtime.goTo(T0 + 5 * M);
+      stub.install(h.runtime);
+      expect(await h.runtime.goTo(T0 + 5 * M)).toBe(true);          // equality stays a real reestablish
+      expect(await h.runtime.goTo(T0 + 2 * M)).toBe(true);
+      expect(h.runtime.getSnapshot().nowUtcMs).toBe(T0 + 2 * M);
+      expect(stub.calls).toHaveLength(0);
+      h.runtime.detach();
+    });
+
+    it('publishes the target only after the resolver settles', async () => {
+      const gate = deferred<ForwardResolution>();
+      const stub = stubResolver(() => gate.promise);
+      const h = harness(okReader([bar(T0)])); h.runtime.attach(); await flush();
+      stub.install(h.runtime);
+      const from = h.runtime.getSnapshot().nowUtcMs;
+      const navigating = h.runtime.goTo(from + 5 * M); await flush();
+      expect(h.runtime.getSnapshot().nowUtcMs).toBe(from);          // nothing published yet
+      gate.resolve({ kind: 'proceed' });
+      expect(await navigating).toBe(true);
+      expect(h.runtime.getSnapshot().nowUtcMs).toBe(from + 5 * M);
+      expect(stub.calls).toHaveLength(1);
+      h.runtime.detach();
+    });
+
+    it('stops at a settled cursor, reports true, and never publishes the requested target', async () => {
+      const h = harness(okReader([bar(T0)])); h.runtime.attach(); await flush();
+      const from = h.runtime.getSnapshot().nowUtcMs;
+      const settledUtcMs = from + 2 * M;
+      const stub = stubResolver(() => ({ kind: 'settled', cursorUtcMs: settledUtcMs }));
+      stub.install(h.runtime);
+      const seen: number[] = [];
+      const stop = h.runtime.subscribe(() => seen.push(h.runtime.getSnapshot().nowUtcMs));
+      expect(await h.runtime.goTo(from + 5 * M)).toBe(true);
+      expect(h.runtime.getSnapshot().nowUtcMs).toBe(settledUtcMs);
+      expect(h.runtime.getSnapshot().playState).toBe('paused');
+      expect(seen).not.toContain(from + 5 * M);
+      stop(); h.runtime.detach();
+    });
+
+    it('accepts a settled cursor equal to the requested target', async () => {
+      const h = harness(okReader([bar(T0)])); h.runtime.attach(); await flush();
+      const from = h.runtime.getSnapshot().nowUtcMs;
+      const stub = stubResolver((_a, b) => ({ kind: 'settled', cursorUtcMs: b }));
+      stub.install(h.runtime);
+      expect(await h.runtime.goTo(from + 5 * M)).toBe(true);
+      expect(h.runtime.getSnapshot().nowUtcMs).toBe(from + 5 * M);
+      h.runtime.detach();
+    });
+
+    it('stays put and reports false on abort', async () => {
+      const stub = stubResolver(() => ({ kind: 'abort' }));
+      const h = harness(okReader([bar(T0)])); h.runtime.attach(); await flush();
+      stub.install(h.runtime);
+      const from = h.runtime.getSnapshot().nowUtcMs;
+      expect(await h.runtime.goTo(from + 5 * M)).toBe(false);
+      expect(h.runtime.getSnapshot()).toMatchObject({ nowUtcMs: from, playState: 'paused', canonicalBarrier: null });
+      expect(h.runtime.getSnapshot().error).toBeNull();             // no storage/pending taxonomy leaks
+      h.runtime.detach();
+    });
+
+    it('fails closed when the resolver throws, without leaking a rejection', async () => {
+      const h = harness(okReader([bar(T0)])); h.runtime.attach(); await flush();
+      h.runtime.setForwardResolver(() => Promise.reject(new Error('port exploded')));
+      const from = h.runtime.getSnapshot().nowUtcMs;
+      await expect(h.runtime.goTo(from + 5 * M)).resolves.toBe(false);
+      expect(h.runtime.getSnapshot()).toMatchObject({ nowUtcMs: from, playState: 'paused', canonicalBarrier: null });
+      h.runtime.detach();
+    });
+
+    it.each([
+      ['at the previous cursor', (a: number) => a],
+      ['behind the previous cursor', (a: number) => a - 1],
+      ['beyond the requested target', (a: number) => a + 5 * M + 1],
+      ['NaN', () => Number.NaN],
+      ['Infinity', () => Number.POSITIVE_INFINITY],
+      ['fractional', (a: number) => a + 1.5],
+      ['an unsafe integer', () => Number.MAX_SAFE_INTEGER + 2],
+    ])('fails closed for a settled cursor %s', async (_label, pick) => {
+      const h = harness(okReader([bar(T0)])); h.runtime.attach(); await flush();
+      const from = h.runtime.getSnapshot().nowUtcMs;
+      h.runtime.setForwardResolver(() => Promise.resolve({ kind: 'settled', cursorUtcMs: pick(from) }));
+      expect(await h.runtime.goTo(from + 5 * M)).toBe(false);
+      expect(h.runtime.getSnapshot()).toMatchObject({ nowUtcMs: from, playState: 'paused', canonicalBarrier: null });
+      h.runtime.detach();
+    });
+
+    it('reports a reestablish failure truthfully and still releases the barrier', async () => {
+      const readBars = vi.fn()
+        .mockResolvedValueOnce(ok([bar(T0)]))
+        .mockResolvedValue({ ok: false, reason: 'read_failed', message: 'broken' });
+      const reader: HistoricalBarReader = { getLocalAvailability: vi.fn(async () => availability), readBars };
+      const stub = stubResolver(proceed);
+      const h = harness(reader); h.runtime.attach(); await flush();
+      stub.install(h.runtime);
+      const from = h.runtime.getSnapshot().nowUtcMs;
+      expect(await h.runtime.goTo(from + 5 * M)).toBe(false);
+      expect(h.runtime.getSnapshot().nowUtcMs).toBe(from);
+      expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+      h.runtime.detach();
+    });
+
+    it('invokes the resolver exactly once and never re-enters it through the reestablish', async () => {
+      const stub = stubResolver(proceed);
+      const h = harness(okReader([bar(T0)])); h.runtime.attach(); await flush();
+      stub.install(h.runtime);
+      expect(await h.runtime.goTo(h.runtime.getSnapshot().nowUtcMs + 5 * M)).toBe(true);
+      expect(stub.calls).toHaveLength(1);
+      h.runtime.detach();
+    });
+  });
+
+  // ── Step Forward ────────────────────────────────────────────
+
+  describe('stepForward', () => {
+    it('resolves the exact released target and publishes it on proceed', async () => {
+      const stub = stubResolver(proceed);
+      const h = harness(okReader([bar(T0), bar(T0 + M), bar(T0 + 5 * M)], availability));
+      h.runtime.attach(); await flush();
+      await h.runtime.goTo(T0 + M);
+      stub.install(h.runtime);
+      expect(await h.runtime.stepForward()).toBe(true);
+      expect(h.runtime.getSnapshot().nowUtcMs).toBe(T0 + 2 * M);
+      expect(stub.calls).toEqual([{ a: T0 + M, b: T0 + 2 * M, barrier: 'pending_fill', cursorUtcMs: T0 + M }]);
+      h.runtime.detach();
+    });
+
+    it('holds the barrier across the coverage extension without advancing the cursor', async () => {
+      const future = bar(T0 + 2 * DAY_MS, 99);
+      let extendedBarrier: ReplaySnapshot['canonicalBarrier'] = null;
+      let extendedCursor = -1;
+      const readBars = vi.fn()
+        .mockResolvedValueOnce(ok([bar(T0)]))
+        .mockImplementation(async () => {
+          const snapshot = h.runtime.getSnapshot();
+          extendedBarrier = snapshot.canonicalBarrier; extendedCursor = snapshot.nowUtcMs;
+          return ok([future]);
+        });
+      const reader: HistoricalBarReader = { getLocalAvailability: vi.fn(async () => wideAvailability), readBars };
+      const stub = stubResolver(proceed);
+      const h = harness(reader); h.runtime.attach(); await flush();
+      stub.install(h.runtime);
+      const from = h.runtime.getSnapshot().nowUtcMs;
+      expect(await h.runtime.stepForward()).toBe(true);
+      expect(extendedBarrier).toBe('pending_fill');                 // barrier FIRST, then coverage
+      expect(extendedCursor).toBe(from);                            // extension never advances A
+      expect(stub.calls[0]).toMatchObject({ a: from, b: future.t + M });
+      expect(h.runtime.getSnapshot().nowUtcMs).toBe(future.t + M);
+      h.runtime.detach();
+    });
+
+    it('settles at an earlier cursor and reports true', async () => {
+      const h = harness(okReader([bar(T0), bar(T0 + M), bar(T0 + 2 * M)], availability));
+      h.runtime.attach(); await flush();
+      await h.runtime.goTo(T0 + M);
+      const stub = stubResolver((a) => ({ kind: 'settled', cursorUtcMs: a + 30_000 }));
+      stub.install(h.runtime);
+      expect(await h.runtime.stepForward()).toBe(true);
+      expect(h.runtime.getSnapshot()).toMatchObject({ nowUtcMs: T0 + M + 30_000, playState: 'paused' });
+      h.runtime.detach();
+    });
+
+    it('stays put on abort and releases the barrier', async () => {
+      const stub = stubResolver(() => ({ kind: 'abort' }));
+      const h = harness(okReader([bar(T0), bar(T0 + M)], availability));
+      h.runtime.attach(); await flush();
+      await h.runtime.goTo(T0 + M);
+      stub.install(h.runtime);
+      expect(await h.runtime.stepForward()).toBe(false);
+      expect(h.runtime.getSnapshot()).toMatchObject({ nowUtcMs: T0 + M, canonicalBarrier: null, playState: 'paused' });
+      h.runtime.detach();
+    });
+
+    it('releases the barrier and calls no resolver when no next bar exists', async () => {
+      const stub = stubResolver(proceed);
+      const h = harness(okReader([bar(T0)], availability)); h.runtime.attach(); await flush();
+      stub.install(h.runtime);
+      expect(await h.runtime.stepForward()).toBe(false);
+      expect(stub.calls).toHaveLength(0);                           // no target, no interval to resolve
+      expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+      h.runtime.detach();
+    });
+  });
+
+  it('never routes Step Backward, resume or series selection through the resolver', async () => {
+    const stub = stubResolver(proceed);
+    const h = harness(okReader([bar(T0), bar(T0 + M), bar(T0 + 2 * M)], availability));
+    h.runtime.attach(); await flush();
+    await h.runtime.goTo(T0 + 3 * M);
+    stub.install(h.runtime);
+    expect(await h.runtime.stepBackward()).toBe(true);
+    expect(await h.runtime.resumeSession(SERIES, T0 + 2 * M)).toBe(true);
+    h.runtime.selectSeries({ ...SERIES, root: 'ES' }); await flush();
+    expect(stub.calls).toHaveLength(0);
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    h.runtime.detach();
+  });
+
+  // ── Playback ────────────────────────────────────────────────
+
+  describe('playback', () => {
+    it('publishes nothing before the coalescing cadence and resolves once at it', async () => {
+      const stub = stubResolver(proceed);
+      const h = await seeded(okReader([bar(T0)]));
+      stub.install(h.runtime);
+      h.runtime.play();
+      const from = h.runtime.getSnapshot().nowUtcMs;
+
+      h.setPerf(40); runNextFrame(h); await settle();
+      h.setPerf(99); runNextFrame(h); await settle();
+      expect(stub.calls).toHaveLength(0);
+      expect(h.runtime.getSnapshot().nowUtcMs).toBe(from);          // cursor held at A
+
+      h.setPerf(120); runNextFrame(h); await settle();
+      expect(stub.calls).toEqual([{ a: from, b: from + 120, barrier: 'pending_fill', cursorUtcMs: from }]);
+      expect(h.runtime.getSnapshot().nowUtcMs).toBe(from + 120);
+      expect(h.runtime.getSnapshot().playState).toBe('playing');
+      h.runtime.detach();
+    });
+
+    /**
+     * MUTATION-PINNED against a wall-clock grid gate. `A` and `B` sit inside a
+     * single ordinary minute bucket, so `floor(A / MINUTE_MS) !==
+     * floor(B / MINUTE_MS)` is false — yet a canonical bar close can still lie
+     * in `(A,B]`, because bar starts are not minute aligned. The runtime may
+     * therefore never infer absence from the grid.
+     */
+    it('resolves an interval lying inside one wall-clock minute', async () => {
+      const stub = stubResolver(proceed);
+      const h = await seeded(okReader([bar(T0)]), T0 + 10_000);
+      stub.install(h.runtime);
+      h.runtime.play();
+      h.setPerf(150); runNextFrame(h); await settle();
+      expect(stub.calls).toHaveLength(1);
+      const call = stub.calls[0];
+      expect(Math.floor(call.a / M)).toBe(Math.floor(call.b / M));  // same minute bucket
+      expect(call.b).toBeGreaterThan(call.a);
+      h.runtime.detach();
+    });
+
+    it('starts no second resolution while one is in flight and floods no promises', async () => {
+      const gate = deferred<ForwardResolution>();
+      const stub = stubResolver(() => gate.promise);
+      const h = await seeded(okReader([bar(T0)]));
+      stub.install(h.runtime);
+      h.runtime.play();
+      const from = h.runtime.getSnapshot().nowUtcMs;
+      h.setPerf(120); runNextFrame(h); await settle();
+      expect(stub.calls).toHaveLength(1);
+      for (const perf of [300, 600, 1_200, 5_000]) { h.setPerf(perf); runNextFrame(h); await settle(); }
+      expect(stub.calls).toHaveLength(1);                           // exactly one in flight
+      expect(h.runtime.getSnapshot().nowUtcMs).toBe(from);          // and nothing published
+      expect(h.frames.size).toBe(1);                                // exactly one live frame chain
+      gate.resolve({ kind: 'proceed' }); await settle();
+      expect(h.runtime.getSnapshot().nowUtcMs).toBe(from + 120);    // the CAPTURED target, not perf 5000
+      expect(h.frames.size).toBe(1);
+      h.runtime.detach();
+    });
+
+    it('tiles consecutive resolved intervals with no gap and no overlap', async () => {
+      const stub = stubResolver(proceed);
+      const h = await seeded(okReader([bar(T0)]));
+      stub.install(h.runtime);
+      h.runtime.play();
+      h.setPerf(120); runNextFrame(h); await settle();
+      h.setPerf(400); runNextFrame(h); await settle();
+      h.setPerf(700); runNextFrame(h); await settle();
+      expect(stub.calls).toHaveLength(3);
+      expect(stub.calls[1].a).toBe(stub.calls[0].b);
+      expect(stub.calls[2].a).toBe(stub.calls[1].b);
+      h.runtime.detach();
+    });
+
+    it('discards the resolver latency instead of charging it to replay time', async () => {
+      const gate = deferred<ForwardResolution>();
+      const stub = stubResolver(() => gate.promise);
+      const h = await seeded(okReader([bar(T0)]));
+      stub.install(h.runtime);
+      h.runtime.play();
+      const from = h.runtime.getSnapshot().nowUtcMs;
+      h.setPerf(120); runNextFrame(h); await settle();
+      h.setPerf(9_120);                                             // nine seconds of scanning
+      gate.resolve({ kind: 'proceed' }); await settle();
+      expect(h.runtime.getSnapshot().nowUtcMs).toBe(from + 120);
+      h.setPerf(9_320); runNextFrame(h); await settle();            // the next 200ms of real playback
+      expect(h.runtime.getSnapshot().nowUtcMs).toBe(from + 320);
+      h.runtime.detach();
+    });
+
+    it('resolves one interval for a whole high-speed span', async () => {
+      const stub = stubResolver(proceed);
+      const h = await seeded(okReader([bar(T0)]));
+      stub.install(h.runtime);
+      h.runtime.setSpeed(300); h.runtime.play();
+      const from = h.runtime.getSnapshot().nowUtcMs;
+      h.setPerf(200); runNextFrame(h); await settle();
+      expect(stub.calls).toHaveLength(1);
+      expect(stub.calls[0]).toMatchObject({ a: from, b: from + 200 * 300 });
+      h.runtime.detach();
+    });
+
+    it('does not advance when the user paused during the scan, and does not restart playback', async () => {
+      const gate = deferred<ForwardResolution>();
+      const stub = stubResolver(() => gate.promise);
+      const h = await seeded(okReader([bar(T0)]));
+      stub.install(h.runtime);
+      h.runtime.play();
+      const from = h.runtime.getSnapshot().nowUtcMs;
+      h.setPerf(120); runNextFrame(h); await settle();
+      h.runtime.pause();                                            // user intent wins
+      gate.resolve({ kind: 'proceed' }); await settle();
+      expect(h.runtime.getSnapshot()).toMatchObject({ nowUtcMs: from, playState: 'paused', canonicalBarrier: null });
+      h.setPerf(2_000); runNextFrame(h); await settle();
+      expect(h.runtime.getSnapshot().nowUtcMs).toBe(from);
+      h.runtime.detach();
+    });
+
+    it('settles at the resolved cursor, pauses, and never publishes the proposal', async () => {
+      const h = await seeded(okReader([bar(T0)]));
+      const from = h.runtime.getSnapshot().nowUtcMs;
+      const stub = stubResolver((a) => ({ kind: 'settled', cursorUtcMs: a + 40 }));
+      stub.install(h.runtime);
+      h.runtime.play();
+      const seen: number[] = [];
+      const stop = h.runtime.subscribe(() => seen.push(h.runtime.getSnapshot().nowUtcMs));
+      h.setPerf(120); runNextFrame(h); await settle();
+      expect(h.runtime.getSnapshot()).toMatchObject({ nowUtcMs: from + 40, playState: 'paused', canonicalBarrier: null });
+      expect(seen).not.toContain(from + 120);
+      h.setPerf(4_000); runNextFrame(h); await settle();
+      expect(h.runtime.getSnapshot().nowUtcMs).toBe(from + 40);     // inert while paused
+      stop(); h.runtime.detach();
+    });
+
+    /**
+     * Characterization, NOT mutation-pinned: the pause here is delivered by
+     * `startReestablish`'s own failure publish, so it holds without any extra
+     * stop in the settled path. It is recorded because a settled playback run
+     * that stayed `'playing'` after a failed reload would be a real defect.
+     */
+    it('ends paused even when the settled cursor cannot be reloaded', async () => {
+      const readBars = vi.fn()
+        .mockResolvedValueOnce(ok([bar(T0)]))                       // attach
+        .mockResolvedValueOnce(ok([bar(T0)]))                       // resumeSession
+        .mockResolvedValue({ ok: false, reason: 'read_failed', message: 'broken' });
+      const reader: HistoricalBarReader = { getLocalAvailability: vi.fn(async () => wideAvailability), readBars };
+      const h = harness(reader); h.runtime.attach(); await flush();
+      await h.runtime.resumeSession(SERIES, T0 + 10_000);
+      const from = h.runtime.getSnapshot().nowUtcMs;
+      const stub = stubResolver((a) => ({ kind: 'settled', cursorUtcMs: a + 40 }));
+      stub.install(h.runtime);
+      h.runtime.play();
+      h.setPerf(120); runNextFrame(h); await settle();
+      expect(h.runtime.getSnapshot().playState).toBe('paused');     // never left running
+      expect(h.runtime.getSnapshot().nowUtcMs).toBe(from);
+      expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+      h.runtime.detach();
+    });
+
+    it.each([
+      ['abort', (): ForwardResolution => ({ kind: 'abort' })],
+      ['an invalid settled cursor', (): ForwardResolution => ({ kind: 'settled', cursorUtcMs: Number.NaN })],
+    ])('stops at the published cursor and pauses on %s', async (_label, respond) => {
+      const stub = stubResolver(respond);
+      const h = await seeded(okReader([bar(T0)]));
+      stub.install(h.runtime);
+      h.runtime.play();
+      const from = h.runtime.getSnapshot().nowUtcMs;
+      h.setPerf(120); runNextFrame(h); await settle();
+      expect(h.runtime.getSnapshot()).toMatchObject({ nowUtcMs: from, playState: 'paused', canonicalBarrier: null });
+      h.runtime.detach();
+    });
+
+    it('fails closed and raises no unhandled rejection when the resolver throws', async () => {
+      const h = await seeded(okReader([bar(T0)]));
+      h.runtime.setForwardResolver(() => Promise.reject(new Error('port exploded')));
+      h.runtime.play();
+      const from = h.runtime.getSnapshot().nowUtcMs;
+      h.setPerf(120); runNextFrame(h); await settle();
+      expect(h.runtime.getSnapshot()).toMatchObject({ nowUtcMs: from, playState: 'paused', canonicalBarrier: null });
+      expect(h.runtime.getSnapshot().error).toBeNull();
+      h.runtime.detach();
+    });
+  });
+
+  // ── Concurrency, lifecycle and stale completions ────────────
+
+  describe('in-flight resolution', () => {
+    async function pending() {
+      const gate = deferred<ForwardResolution>();
+      const stub = stubResolver(() => gate.promise);
+      const h = await seeded(okReader([bar(T0), bar(T0 + M)]));
+      stub.install(h.runtime);
+      h.runtime.play();
+      h.setPerf(120); runNextFrame(h); await settle();
+      expect(h.runtime.getSnapshot().canonicalBarrier).toBe('pending_fill');
+      return { h, gate, stub, from: h.runtime.getSnapshot().nowUtcMs };
+    }
+
+    it('rejects every concurrent movement while allowing pause', async () => {
+      const { h, from } = await pending();
+      expect(await h.runtime.goTo(from + 5 * M)).toBe(false);
+      expect(await h.runtime.stepForward()).toBe(false);
+      expect(await h.runtime.stepBackward()).toBe(false);
+      expect(h.runtime.setTimeframe('5m')).toBe(false);
+      expect(h.runtime.setSpeed(5)).toBe(false);
+      expect(await h.runtime.resumeSession(SERIES, from + M)).toBe(false);
+      expect(h.runtime.beginExecutionCommand(SERIES)).toEqual({ ok: false, reason: 'command_pending' });
+      expect(h.runtime.beginCompletionCommand(SERIES)).toEqual({ ok: false, reason: 'command_pending' });
+      expect(await h.runtime.runImport(SERIES, async () => commitOk)).toMatchObject({ ok: false, reason: 'command_pending' });
+      expect(h.runtime.getSnapshot()).toMatchObject({ nowUtcMs: from, timeframe: '1m', speed: 1 });
+      h.runtime.pause();                                            // the one command that still lands
+      expect(h.runtime.getSnapshot().playState).toBe('paused');
+      h.runtime.detach();
+    });
+
+    it('ignores a completion that lands after the runtime detached', async () => {
+      const { h, gate, from } = await pending();
+      h.runtime.detach();
+      gate.resolve({ kind: 'proceed' }); await settle();
+      expect(h.runtime.getSnapshot().nowUtcMs).toBe(from);
+      expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();  // never stuck
+    });
+
+    it('ignores a completion after the resolver was replaced, and settles paused', async () => {
+      const { h, gate, from } = await pending();
+      const replacement = stubResolver(proceed);
+      replacement.install(h.runtime);
+      expect(h.runtime.getSnapshot()).toMatchObject({ nowUtcMs: from, playState: 'paused', canonicalBarrier: null });
+      gate.resolve({ kind: 'proceed' }); await settle();
+      expect(h.runtime.getSnapshot().nowUtcMs).toBe(from);          // the old answer published nothing
+      expect(await h.runtime.goTo(from + 5 * M)).toBe(true);        // the new port works normally
+      expect(replacement.calls).toHaveLength(1);
+      h.runtime.detach();
+    });
+
+    it('ignores a completion after the resolver was removed', async () => {
+      const { h, gate, from } = await pending();
+      h.runtime.setForwardResolver(null);
+      expect(h.runtime.getSnapshot()).toMatchObject({ nowUtcMs: from, playState: 'paused', canonicalBarrier: null });
+      gate.resolve({ kind: 'settled', cursorUtcMs: from + 40 }); await settle();
+      expect(h.runtime.getSnapshot().nowUtcMs).toBe(from);
+      h.runtime.detach();
+    });
+
+    it('publishes nothing when a resolver is installed or removed while idle', async () => {
+      const h = harness(okReader([bar(T0)])); h.runtime.attach(); await flush();
+      let published = 0;
+      const stop = h.runtime.subscribe(() => { published += 1; });
+      h.runtime.setForwardResolver(() => Promise.resolve({ kind: 'proceed' }));
+      h.runtime.setForwardResolver(null);
+      expect(published).toBe(0);
+      stop(); h.runtime.detach();
+    });
+  });
+});
+
+/**
+ * B2e-c2 — AUTHORITY AND LIFECYCLE races around the forward-resolution barrier.
+ *
+ * Each test here reproduces a defect that a fresh review found in the first
+ * implementation, and each fails against that implementation for the reason it
+ * names. Together they pin the property the barrier actually has to have: once
+ * a forward resolution owns the runtime at cursor `A`, nothing that started
+ * before it — and nothing it launched itself and then lost — may publish.
+ */
+describe('B2e-c2 forward-resolution authority and lifecycle', () => {
+  const M = 60_000;
+  async function settle() { for (let i = 0; i < 20; i += 1) await Promise.resolve(); }
+
+  function stubResolver(respond: (a: number, b: number) => ForwardResolution | Promise<ForwardResolution>) {
+    const calls: Array<{ a: number; b: number; barrier: ReplaySnapshot['canonicalBarrier']; cursorUtcMs: number }> = [];
+    let runtime: ReplayRuntime | null = null;
+    const resolver: ForwardResolver = (a, b) => {
+      const snapshot = runtime === null ? null : runtime.getSnapshot();
+      calls.push({ a, b, barrier: snapshot?.canonicalBarrier ?? null, cursorUtcMs: snapshot?.nowUtcMs ?? Number.NaN });
+      return Promise.resolve(respond(a, b));
+    };
+    return { calls, install(target: ReplayRuntime) { runtime = target; target.setForwardResolver(resolver); } };
+  }
+
+  /**
+   * DEFECT J. An authoritative `startReestablish` that began BEFORE the barrier
+   * kept a committable token, so it could publish its own cursor straight
+   * through a held `'pending_fill'`. Entering the barrier must supersede it.
+   */
+  it('stops an older in-flight reestablish from publishing through the barrier', async () => {
+    const staleAvailability = deferred<HistoricalAvailability>();
+    const getLocalAvailability = vi.fn()
+      .mockResolvedValueOnce(availability)                          // attach
+      .mockImplementationOnce(() => staleAvailability.promise)      // the OLD navigation hangs here
+      .mockResolvedValue(availability);                             // the resolved child
+    const reader: HistoricalBarReader = {
+      getLocalAvailability,
+      readBars: vi.fn(async () => ok([bar(T0), bar(T0 + M)])),
+    };
+    const h = harness(reader); h.runtime.attach(); await flush();
+    const from = h.runtime.getSnapshot().nowUtcMs;
+
+    const stale = h.runtime.goTo(from + 5 * M); await flush();      // released path, no resolver yet
+    expect(h.runtime.getSnapshot().loading).toBe(true);
+
+    const gate = deferred<ForwardResolution>();
+    const stub = stubResolver(() => gate.promise);
+    stub.install(h.runtime);
+    const resolved = h.runtime.goTo(from + 9 * M); await flush();
+    expect(h.runtime.getSnapshot()).toMatchObject({ nowUtcMs: from, canonicalBarrier: 'pending_fill' });
+    expect(stub.calls).toEqual([{ a: from, b: from + 9 * M, barrier: 'pending_fill', cursorUtcMs: from }]);
+
+    staleAvailability.resolve(availability); await settle();        // let the OLD operation finish
+    expect(await stale).toBe(false);                                // superseded, not committed
+    expect(h.runtime.getSnapshot()).toMatchObject({ nowUtcMs: from, canonicalBarrier: 'pending_fill' });
+
+    gate.resolve({ kind: 'proceed' });                              // and the owner still completes
+    expect(await resolved).toBe(true);
+    expect(h.runtime.getSnapshot()).toMatchObject({ nowUtcMs: from + 9 * M, canonicalBarrier: null });
+    h.runtime.detach();
+  });
+
+  /**
+   * The other half of that supersession: bumping the operation generation at
+   * barrier entry must not disown the operation's OWN child reestablish, which
+   * legitimately bumps it again.
+   */
+  it('still commits its own resolved child reestablish for proceed and settled', async () => {
+    const reader: HistoricalBarReader = {
+      getLocalAvailability: vi.fn(async () => wideAvailability),
+      readBars: vi.fn(async () => ok([bar(T0), bar(T0 + M)])),
+    };
+    const h = harness(reader); h.runtime.attach(); await flush();
+    const from = h.runtime.getSnapshot().nowUtcMs;
+
+    const proceeding = stubResolver(() => ({ kind: 'proceed' }));
+    proceeding.install(h.runtime);
+    expect(await h.runtime.goTo(from + 5 * M)).toBe(true);
+    expect(h.runtime.getSnapshot().nowUtcMs).toBe(from + 5 * M);
+
+    const settling = stubResolver((a) => ({ kind: 'settled', cursorUtcMs: a + 2 * M }));
+    settling.install(h.runtime);
+    const before = h.runtime.getSnapshot().nowUtcMs;
+    expect(await h.runtime.goTo(before + 5 * M)).toBe(true);
+    expect(h.runtime.getSnapshot()).toMatchObject({ nowUtcMs: before + 2 * M, canonicalBarrier: null });
+    h.runtime.detach();
+  });
+
+  /**
+   * DEFECT AE. `detach` cancelled the lifecycle but left the ownership record
+   * and the barrier behind, so a resolver that never settled wedged the runtime
+   * permanently — the barrier survived re-attach and rejected every movement.
+   */
+  it('cancels a never-settling resolution on detach and is usable after re-attach', async () => {
+    const reader: HistoricalBarReader = {
+      getLocalAvailability: vi.fn(async () => wideAvailability),
+      readBars: vi.fn(async () => ok([bar(T0), bar(T0 + M)])),
+    };
+    const h = harness(reader); h.runtime.attach(); await flush();
+    const from = h.runtime.getSnapshot().nowUtcMs;
+    const gate = deferred<ForwardResolution>();
+    const stub = stubResolver(() => gate.promise);
+    stub.install(h.runtime);
+    const abandoned = h.runtime.goTo(from + 5 * M); await flush();
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBe('pending_fill');
+
+    h.runtime.detach();
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();    // not wedged
+
+    h.runtime.attach(); await flush();
+    gate.resolve({ kind: 'proceed' }); await settle();              // the abandoned answer arrives
+    expect(await abandoned).toBe(false);
+    expect(h.runtime.getSnapshot().nowUtcMs).toBe(from);            // and publishes nothing
+
+    const revived = stubResolver(() => ({ kind: 'proceed' }));
+    revived.install(h.runtime);
+    expect(await h.runtime.goTo(from + 7 * M)).toBe(true);          // a later movement works normally
+    expect(h.runtime.getSnapshot().nowUtcMs).toBe(from + 7 * M);
+    h.runtime.detach();
+  });
+
+  /**
+   * DEFECT AD. Replacing or removing the port cleared the barrier but left the
+   * reestablish already launched for the resolved cursor holding a committable
+   * token, so the target still published after the cancellation.
+   */
+  it('invalidates a barrier-held child reestablish when the resolver is removed', async () => {
+    const held = deferred<HistoricalReadResult>();
+    const readBars = vi.fn()
+      .mockResolvedValueOnce(ok([bar(T0), bar(T0 + M)]))            // attach
+      .mockImplementationOnce(() => held.promise)                   // the resolved child hangs here
+      .mockResolvedValue(ok([bar(T0), bar(T0 + M)]));
+    const reader: HistoricalBarReader = { getLocalAvailability: vi.fn(async () => wideAvailability), readBars };
+    const h = harness(reader); h.runtime.attach(); await flush();
+    const from = h.runtime.getSnapshot().nowUtcMs;
+    const stub = stubResolver(() => ({ kind: 'proceed' }));
+    stub.install(h.runtime);
+
+    const navigating = h.runtime.goTo(from + 5 * M); await settle();
+    expect(stub.calls).toHaveLength(1);                             // resolved, child now loading
+    expect(h.runtime.getSnapshot().nowUtcMs).toBe(from);
+
+    h.runtime.setForwardResolver(null);
+    expect(h.runtime.getSnapshot()).toMatchObject({ canonicalBarrier: null, playState: 'paused' });
+
+    held.resolve(ok([bar(T0), bar(T0 + M)])); await settle();       // the cancelled child completes
+    expect(await navigating).toBe(false);
+    expect(h.runtime.getSnapshot().nowUtcMs).toBe(from);            // the target never published
+
+    const replacement = stubResolver(() => ({ kind: 'proceed' }));
+    replacement.install(h.runtime);
+    expect(await h.runtime.goTo(from + 8 * M)).toBe(true);          // the new port works normally
+    expect(h.runtime.getSnapshot().nowUtcMs).toBe(from + 8 * M);
+    h.runtime.detach();
+  });
+
+  /**
+   * The settled cursor travels the SAME child reestablish, so cancelling it is
+   * one primitive rather than two. Pinned directly because a settled cursor is
+   * the case where a durable decision has already been taken elsewhere.
+   */
+  it('invalidates a barrier-held child reestablish for a settled cursor too', async () => {
+    const held = deferred<HistoricalReadResult>();
+    const readBars = vi.fn()
+      .mockResolvedValueOnce(ok([bar(T0), bar(T0 + M)]))
+      .mockImplementationOnce(() => held.promise)
+      .mockResolvedValue(ok([bar(T0), bar(T0 + M)]));
+    const reader: HistoricalBarReader = { getLocalAvailability: vi.fn(async () => wideAvailability), readBars };
+    const h = harness(reader); h.runtime.attach(); await flush();
+    const from = h.runtime.getSnapshot().nowUtcMs;
+    const stub = stubResolver((a) => ({ kind: 'settled', cursorUtcMs: a + 2 * M }));
+    stub.install(h.runtime);
+
+    const navigating = h.runtime.goTo(from + 5 * M); await settle();
+    h.runtime.setForwardResolver(null);
+    held.resolve(ok([bar(T0), bar(T0 + M)])); await settle();
+    expect(await navigating).toBe(false);
+    expect(h.runtime.getSnapshot()).toMatchObject({ nowUtcMs: from, canonicalBarrier: null });
+    h.runtime.detach();
+  });
+
+  /**
+   * DEFECT K. `publish` notifies subscribers synchronously, so a subscriber can
+   * cancel the operation from inside the very publication that announces the
+   * barrier. The captured resolver must then never be entered at all — the
+   * callback-entry invariant is structural, not a property of React's
+   * scheduling.
+   */
+  it('never enters a resolver cancelled by a subscriber during the barrier publish', async () => {
+    const reader: HistoricalBarReader = {
+      getLocalAvailability: vi.fn(async () => wideAvailability),
+      readBars: vi.fn(async () => ok([bar(T0), bar(T0 + M)])),
+    };
+    const h = harness(reader); h.runtime.attach(); await flush();
+    const from = h.runtime.getSnapshot().nowUtcMs;
+    const stub = stubResolver(() => ({ kind: 'proceed' }));
+    stub.install(h.runtime);
+
+    let cancelled = false;
+    const stop = h.runtime.subscribe(() => {
+      if (cancelled || h.runtime.getSnapshot().canonicalBarrier !== 'pending_fill') return;
+      cancelled = true;
+      h.runtime.setForwardResolver(null);                           // re-entrant, mid-publication
+    });
+
+    expect(await h.runtime.goTo(from + 5 * M)).toBe(false);
+    expect(cancelled).toBe(true);
+    expect(stub.calls).toHaveLength(0);                             // the port was never entered
+    expect(h.runtime.getSnapshot()).toMatchObject({ nowUtcMs: from, canonicalBarrier: null });
+    stop(); h.runtime.detach();
+  });
+
+  it('rejects play and series selection while the barrier is held', async () => {
+    const reader: HistoricalBarReader = {
+      getLocalAvailability: vi.fn(async () => wideAvailability),
+      readBars: vi.fn(async () => ok([bar(T0), bar(T0 + M)])),
+    };
+    const h = harness(reader); h.runtime.attach(); await flush();
+    const from = h.runtime.getSnapshot().nowUtcMs;
+    const seriesBefore = h.runtime.getSnapshot().series;
+    const gate = deferred<ForwardResolution>();
+    const stub = stubResolver(() => gate.promise);
+    stub.install(h.runtime);
+    void h.runtime.goTo(from + 5 * M); await flush();
+    expect(h.runtime.getSnapshot()).toMatchObject({ canonicalBarrier: 'pending_fill', playState: 'paused' });
+
+    h.runtime.play();
+    expect(h.runtime.getSnapshot().playState).toBe('paused');       // play is rejected
+    h.runtime.selectSeries({ ...seriesBefore, root: 'ES' }); await flush();
+    expect(h.runtime.getSnapshot().series).toEqual(seriesBefore);   // series selection is rejected
+    h.runtime.pause();                                              // pause still lands
+    expect(h.runtime.getSnapshot()).toMatchObject({ playState: 'paused', canonicalBarrier: 'pending_fill' });
+    h.runtime.detach();
+  });
+});
+
+/**
+ * B2e-c2 — LOAD STATE and DETACH RECOVERY around a cancelled child reestablish.
+ *
+ * Superseding a read is not the whole job. `loading: true` is published by
+ * `startReestablish` and cleared only by a read that COMPLETES; a read that
+ * loses authority exits through `abortReestablish('superseded')`, which
+ * publishes nothing. Cancelling a barrier-held child therefore has to settle
+ * both the barrier and the load state it stranded — and must do so without
+ * ever clearing a `loading` that a newer read has since taken over.
+ */
+describe('B2e-c2 forward-resolution load state and detach recovery', () => {
+  const M = 60_000;
+  async function settle() { for (let i = 0; i < 20; i += 1) await Promise.resolve(); }
+
+  function stubResolver(respond: (a: number, b: number) => ForwardResolution | Promise<ForwardResolution>) {
+    const calls: Array<{ a: number; b: number }> = [];
+    const resolver: ForwardResolver = (a, b) => { calls.push({ a, b }); return Promise.resolve(respond(a, b)); };
+    return { calls, install(target: ReplayRuntime) { target.setForwardResolver(resolver); } };
+  }
+
+  /** A reader whose SECOND `readBars` (the resolved child) hangs on a gate. */
+  function heldChildReader(held: ReturnType<typeof deferred<HistoricalReadResult>>) {
+    const readBars = vi.fn()
+      .mockResolvedValueOnce(ok([bar(T0), bar(T0 + M)]))            // attach
+      .mockImplementationOnce(() => held.promise)                   // the resolved child
+      .mockResolvedValue(ok([bar(T0), bar(T0 + M)]));
+    return { readBars, reader: { getLocalAvailability: vi.fn(async () => wideAvailability), readBars } as HistoricalBarReader };
+  }
+
+  it.each([
+    ['proceed', (): ForwardResolution => ({ kind: 'proceed' })],
+    ['settled', (a: number): ForwardResolution => ({ kind: 'settled', cursorUtcMs: a + 2 * M })],
+  ])('settles the load state when a %s child is cancelled by the setter', async (_label, respond) => {
+    const held = deferred<HistoricalReadResult>();
+    const { reader } = heldChildReader(held);
+    const h = harness(reader); h.runtime.attach(); await flush();
+    const from = h.runtime.getSnapshot().nowUtcMs;
+    stubResolver((a) => respond(a)).install(h.runtime);
+
+    const navigating = h.runtime.goTo(from + 5 * M); await settle();
+    expect(h.runtime.getSnapshot()).toMatchObject({ loading: true, canonicalBarrier: 'pending_fill' });
+
+    h.runtime.setForwardResolver(null);
+    expect(h.runtime.getSnapshot()).toMatchObject({
+      loading: false, canonicalBarrier: null, playState: 'paused', nowUtcMs: from,
+    });
+    // Not merely cosmetic: a stranded flag blocks both of these outright.
+    h.runtime.play();
+    expect(h.runtime.getSnapshot().playState).toBe('playing');
+    h.runtime.pause();
+    expect(h.runtime.beginExecutionCommand(h.runtime.getSnapshot().series).ok).toBe(true);
+    h.runtime.releaseCanonicalCommand();
+
+    held.resolve(ok([bar(T0), bar(T0 + M)])); await settle();
+    expect(await navigating).toBe(false);
+    expect(h.runtime.getSnapshot()).toMatchObject({ loading: false, nowUtcMs: from });
+    h.runtime.detach();
+  });
+
+  /**
+   * The settlement must be ownership-safe, and it is safe because of WHERE it
+   * happens rather than because of a flag: it runs in the same publish as the
+   * authority bump, before any newer read can exist. Deferring it to the losing
+   * read's own late completion would clear a `loading` that this newer read
+   * legitimately owns.
+   */
+  it('never clears a newer read’s loading when the cancelled child finally completes', async () => {
+    const heldOld = deferred<HistoricalReadResult>();
+    const heldNew = deferred<HistoricalReadResult>();
+    const readBars = vi.fn()
+      .mockResolvedValueOnce(ok([bar(T0), bar(T0 + M)]))            // attach
+      .mockImplementationOnce(() => heldOld.promise)                // the cancelled child
+      .mockImplementationOnce(() => heldNew.promise)                // the NEW owner
+      .mockResolvedValue(ok([bar(T0), bar(T0 + M)]));
+    const reader: HistoricalBarReader = { getLocalAvailability: vi.fn(async () => wideAvailability), readBars };
+    const h = harness(reader); h.runtime.attach(); await flush();
+    const from = h.runtime.getSnapshot().nowUtcMs;
+    stubResolver(() => ({ kind: 'proceed' })).install(h.runtime);
+
+    const cancelled = h.runtime.goTo(from + 5 * M); await settle();
+    expect(h.runtime.getSnapshot().loading).toBe(true);
+    h.runtime.setForwardResolver(null);
+    expect(h.runtime.getSnapshot().loading).toBe(false);
+
+    const owner = h.runtime.goTo(from + 7 * M); await settle();     // a NEW read takes ownership
+    expect(h.runtime.getSnapshot().loading).toBe(true);
+
+    heldOld.resolve(ok([bar(T0), bar(T0 + M)])); await settle();    // the cancelled child lands late
+    expect(await cancelled).toBe(false);
+    expect(h.runtime.getSnapshot().loading).toBe(true);             // the newer owner still owns it
+
+    heldNew.resolve(ok([bar(T0), bar(T0 + M)])); await settle();
+    expect(await owner).toBe(true);
+    expect(h.runtime.getSnapshot()).toMatchObject({ loading: false, nowUtcMs: from + 7 * M });
+    h.runtime.detach();
+  });
+
+  /**
+   * Detach while the resolved CHILD is loading. Superseding that child makes it
+   * abort as `'superseded'` rather than `'lifecycle'`, and only the latter
+   * re-arms the released recovery that the next attach consumes — so detach
+   * re-arms it for the child it cancels.
+   */
+  it('recovers on re-attach after detaching while the resolved child was loading', async () => {
+    const held = deferred<HistoricalReadResult>();
+    const { reader, readBars } = heldChildReader(held);
+    const h = harness(reader); h.runtime.attach(); await flush();
+    const from = h.runtime.getSnapshot().nowUtcMs;
+    stubResolver(() => ({ kind: 'proceed' })).install(h.runtime);
+
+    const abandoned = h.runtime.goTo(from + 5 * M); await settle();
+    expect(h.runtime.getSnapshot()).toMatchObject({ loading: true, canonicalBarrier: 'pending_fill' });
+    const readsBeforeDetach = readBars.mock.calls.length;
+
+    h.runtime.detach();
+    expect(h.runtime.getSnapshot()).toMatchObject({ loading: false, canonicalBarrier: null });
+
+    held.resolve(ok([bar(T0), bar(T0 + M)])); await settle();       // the cancelled child lands
+    expect(await abandoned).toBe(false);
+    expect(h.runtime.getSnapshot().nowUtcMs).toBe(from);            // it published nothing
+
+    h.runtime.attach(); await settle();
+    expect(readBars.mock.calls.length).toBeGreaterThan(readsBeforeDetach);   // recovery actually ran
+    expect(h.runtime.getSnapshot()).toMatchObject({ loading: false, canonicalBarrier: null });
+
+    h.runtime.play();                                               // and the runtime is usable
+    expect(h.runtime.getSnapshot().playState).toBe('playing');
+    h.runtime.detach();
+  });
+
+  it('leaves a released detach during a load on its own recovery timing', async () => {
+    const held = deferred<HistoricalReadResult>();
+    const { reader } = heldChildReader(held);
+    const h = harness(reader); h.runtime.attach(); await flush();
+    const from = h.runtime.getSnapshot().nowUtcMs;
+
+    const navigating = h.runtime.goTo(from + 5 * M); await settle();   // no resolver installed
+    expect(h.runtime.getSnapshot()).toMatchObject({ loading: true, canonicalBarrier: null });
+    h.runtime.detach();
+    expect(h.runtime.getSnapshot().loading).toBe(true);              // released: the child still owns it
+    held.resolve(ok([bar(T0), bar(T0 + M)])); await settle();
+    expect(await navigating).toBe(false);
+    expect(h.runtime.getSnapshot().nowUtcMs).toBe(from);
   });
 });

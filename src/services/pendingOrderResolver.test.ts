@@ -28,7 +28,7 @@ import type { PendingOrderTerms } from '@apptypes/pendingOrder.js';
 import type {
   HistoricalAvailability, HistoricalBarReader, HistoricalReadRequest, HistoricalReadResult,
 } from './historicalBarReader.js';
-import { scanPendingOrderForward, type PendingScanRequest } from './pendingOrderResolver.js';
+import { findLatestCanonicalClose, scanPendingOrderForward, type PendingScanRequest } from './pendingOrderResolver.js';
 
 const SERIES: HistoricalSeriesIdentity = {
   root: 'NQ',
@@ -573,5 +573,158 @@ describe('scanPendingOrderForward — mutation and dependency absence', () => {
     ]) {
       expect(resolverSource).not.toContain(forbidden);
     }
+  });
+});
+
+/**
+ * B2e-c4 — the canonical-close EXISTENCE authority.
+ *
+ * Every fixture here closes at :30 past the minute, so any implementation that
+ * bucketed by wall clock, floored by `MINUTE_MS`, or assumed `t % MINUTE_MS`
+ * were zero would answer differently.
+ */
+describe('findLatestCanonicalClose — canonical trigger opportunity in (F, B]', () => {
+  /** Bars deliberately OFF the wall-clock minute grid: they close at :30. */
+  const OFFSET = 30_000;
+  const OFF_GRID = [
+    bar(DAY1 + OFFSET),                   // closes DAY1 + 90s
+    bar(DAY1 + OFFSET + MINUTE_MS),       // closes DAY1 + 150s
+    bar(DAY1 + OFFSET + 2 * MINUTE_MS),   // closes DAY1 + 210s
+  ];
+  const CLOSE_1 = DAY1 + OFFSET + MINUTE_MS;
+  const CLOSE_2 = CLOSE_1 + MINUTE_MS;
+  const CLOSE_3 = CLOSE_2 + MINUTE_MS;
+
+  const offGridReader = (overrides: Partial<Parameters<typeof createFakeReader>[0]> = {}) =>
+    createFakeReader({ availability: availability([utcDayOf(DAY1)]), bars: OFF_GRID, ...overrides });
+
+  it('reports no close for a movement that stays inside one bar', async () => {
+    const reader = offGridReader();
+    // Strictly between two closes: the movement crosses no trigger opportunity,
+    // so nothing needs certifying and the mover may publish untouched.
+    const result = await findLatestCanonicalClose(reader, {
+      series: SERIES, fromCursorUtcMs: CLOSE_1, toCursorUtcMs: CLOSE_1 + 40_000,
+    });
+    expect(result).toEqual({ kind: 'no_close' });
+  });
+
+  it('includes a close landing exactly on the target and excludes one on the floor', async () => {
+    const reader = offGridReader();
+    // `(F, B]` — B is inclusive by close...
+    expect(await findLatestCanonicalClose(reader, {
+      series: SERIES, fromCursorUtcMs: CLOSE_1, toCursorUtcMs: CLOSE_2,
+    })).toEqual({ kind: 'found_close', latestCloseUtcMs: CLOSE_2 });
+    // ...and F is exclusive, so a close sitting exactly on it is already
+    // certified and must not be reported again.
+    expect(await findLatestCanonicalClose(reader, {
+      series: SERIES, fromCursorUtcMs: CLOSE_2, toCursorUtcMs: CLOSE_2 + 1,
+    })).toEqual({ kind: 'no_close' });
+  });
+
+  it('returns the LATEST close when several are crossed at once', async () => {
+    const reader = offGridReader();
+    // One high-speed interval crossing three closes still yields one answer:
+    // the frontier moves once, never once per bar.
+    expect(await findLatestCanonicalClose(reader, {
+      series: SERIES, fromCursorUtcMs: DAY1, toCursorUtcMs: CLOSE_3 + 5_000,
+    })).toEqual({ kind: 'found_close', latestCloseUtcMs: CLOSE_3 });
+  });
+
+  it('treats a non-advancing interval as empty without touching the reader', async () => {
+    const reader = offGridReader();
+    for (const toCursorUtcMs of [CLOSE_2, CLOSE_2 - 1, 0]) {
+      expect(await findLatestCanonicalClose(reader, {
+        series: SERIES, fromCursorUtcMs: CLOSE_2, toCursorUtcMs,
+      }), String(toCursorUtcMs)).toEqual({ kind: 'no_close' });
+    }
+    expect(reader.readCalls).toHaveLength(0);
+    expect(reader.availabilityCalls).toHaveLength(0);
+  });
+
+  it('rejects an uncanonical interval rather than claiming absence', async () => {
+    const reader = offGridReader();
+    for (const from of [Number.NaN, 1.5, Number.POSITIVE_INFINITY]) {
+      expect(await findLatestCanonicalClose(reader, {
+        series: SERIES, fromCursorUtcMs: from, toCursorUtcMs: CLOSE_3,
+      }), String(from)).toEqual({ kind: 'failed', reason: 'invalid_scan_request' });
+    }
+    // A safe integer beyond the target is merely a non-advancing interval, which
+    // is ordinary absence rather than a fault.
+    expect(await findLatestCanonicalClose(reader, {
+      series: SERIES, fromCursorUtcMs: Number.MAX_SAFE_INTEGER, toCursorUtcMs: CLOSE_3,
+    })).toEqual({ kind: 'no_close' });
+  });
+
+  it('fails closed on every read, availability and ordering fault', async () => {
+    // Claiming "no close" on unproven evidence would license exactly the
+    // uncertified movement this authority exists to prevent.
+    expect(await findLatestCanonicalClose(
+      createFakeReader({ availability: { available: false }, bars: OFF_GRID }),
+      { series: SERIES, fromCursorUtcMs: DAY1, toCursorUtcMs: CLOSE_3 },
+    )).toEqual({ kind: 'failed', reason: 'availability_unavailable' });
+
+    expect(await findLatestCanonicalClose(
+      offGridReader({ readResult: () => ({ ok: false, reason: 'read_failed', message: 'io' }) }),
+      { series: SERIES, fromCursorUtcMs: DAY1, toCursorUtcMs: CLOSE_3 },
+    )).toEqual({ kind: 'failed', reason: 'read_failed' });
+
+    expect(await findLatestCanonicalClose(
+      offGridReader({ readResult: () => ({ ok: false, reason: 'series_unavailable' }) }),
+      { series: SERIES, fromCursorUtcMs: DAY1, toCursorUtcMs: CLOSE_3 },
+    )).toEqual({ kind: 'failed', reason: 'series_unavailable' });
+
+    // A malformed or non-ascending run may never name a canonical close.
+    const outOfOrder = [bar(DAY1 + OFFSET + MINUTE_MS), bar(DAY1 + OFFSET)];
+    expect(await findLatestCanonicalClose(
+      createFakeReader({
+        availability: availability([utcDayOf(DAY1)]),
+        readResult: () => ({ ok: true, bars: outOfOrder, returnedFirstUtcMs: outOfOrder[0].t, returnedLastUtcMs: outOfOrder[1].t }),
+      }),
+      { series: SERIES, fromCursorUtcMs: DAY1, toCursorUtcMs: CLOSE_3 },
+    )).toEqual({ kind: 'failed', reason: 'non_ascending' });
+
+    // An availability snapshot that moved between the opening and closing reads
+    // invalidates the answer, exactly as the forward scanner treats it.
+    expect(await findLatestCanonicalClose(
+      createFakeReader({
+        availability: [availability([utcDayOf(DAY1)]), availability([utcDayOf(DAY1), utcDayOf(DAY2)])],
+        bars: OFF_GRID,
+      }),
+      { series: SERIES, fromCursorUtcMs: DAY1, toCursorUtcMs: CLOSE_3 },
+    )).toEqual({ kind: 'failed', reason: 'availability_changed' });
+  });
+
+  it('counts only bars inside the requested window, never the reported extreme', async () => {
+    // A reader that answers with bars outside the range it was asked about
+    // must not be able to name a close this interval does not contain.
+    const stray = [bar(DAY1 + OFFSET + 10 * MINUTE_MS)];
+    const reader = createFakeReader({
+      availability: availability([utcDayOf(DAY1)]),
+      readResult: () => ({ ok: true, bars: stray, returnedFirstUtcMs: stray[0].t, returnedLastUtcMs: stray[0].t }),
+    });
+    expect(await findLatestCanonicalClose(reader, {
+      series: SERIES, fromCursorUtcMs: CLOSE_1, toCursorUtcMs: CLOSE_1 + 40_000,
+    })).toEqual({ kind: 'no_close' });
+  });
+
+  it('proves absence only after exhausting every observed day it planned', async () => {
+    const reader = createFakeReader({
+      availability: availability([utcDayOf(DAY1), utcDayOf(DAY2), utcDayOf(DAY3)]),
+      bars: [bar(DAY1 + OFFSET)],
+    });
+    // The latest close is found on the FIRST day walked backwards, so the older
+    // days are never read: existence is cheap, absence is thorough.
+    expect(await findLatestCanonicalClose(reader, {
+      series: SERIES, fromCursorUtcMs: DAY1, toCursorUtcMs: DAY3 + DAY_MS,
+    })).toEqual({ kind: 'found_close', latestCloseUtcMs: DAY1 + OFFSET + MINUTE_MS });
+
+    const empty = createFakeReader({
+      availability: availability([utcDayOf(DAY1), utcDayOf(DAY2), utcDayOf(DAY3)]),
+      bars: [],
+    });
+    expect(await findLatestCanonicalClose(empty, {
+      series: SERIES, fromCursorUtcMs: DAY1, toCursorUtcMs: DAY3 + DAY_MS,
+    })).toEqual({ kind: 'no_close' });
+    expect(empty.readCalls.length).toBeGreaterThanOrEqual(3);
   });
 });

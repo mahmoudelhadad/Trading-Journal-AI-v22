@@ -8,6 +8,11 @@
  * earliest canonical 1m bar closing inside `(max(A, C), B]` that triggers the
  * order?
  *
+ * B2e-c4 adds one SIBLING question to the same authority — does any canonical
+ * bar close exist in a cursor interval at all? — because an interval containing
+ * no close contains no trigger opportunity and therefore needs no durable
+ * certification. See `findLatestCanonicalClose` at the foot of this module.
+ *
  * ── ADVISORY, AND MUTATION-FREE BY CONSTRUCTION ────────────────
  * The answer is a CANDIDATE BAR, nothing more. This module does not mint an
  * actionId or tradeId, build a fill, choose a fill price or side, publish a
@@ -35,7 +40,7 @@
  * here. This is an accepted API limitation, not one this module papers over by
  * hashing datasets or reaching past the reader.
  */
-import type { HistoricalBar, HistoricalSeriesIdentity } from '@apptypes/marketData.js';
+import { MINUTE_MS, type HistoricalBar, type HistoricalSeriesIdentity } from '@apptypes/marketData.js';
 import type { PendingOrderTerms } from '@apptypes/pendingOrder.js';
 import {
   findFirstTriggeringBar, isStrictlyAscendingByBarStart, pendingScanWindow, planPendingScanChunks,
@@ -70,6 +75,28 @@ export type PendingResolutionResult =
   | { kind: 'no_trigger' }
   | { kind: 'first_trigger'; bar: HistoricalBar }
   | { kind: 'failed'; reason: PendingScanFailureReason };
+
+/**
+ * Whether a canonical trigger OPPORTUNITY exists in a cursor interval.
+ *
+ * `no_close` is the load-bearing answer: it proves the interval contains no bar
+ * close at all, so no pending order — existing or later created inside it —
+ * could have missed anything there. `found_close` carries the latest such close
+ * purely as evidence; nothing here chooses a trigger, so no order is an input.
+ */
+export type CanonicalCloseEvidence =
+  | { kind: 'no_close' }
+  | { kind: 'found_close'; latestCloseUtcMs: number }
+  | { kind: 'failed'; reason: PendingScanFailureReason };
+
+export interface CanonicalCloseRequest {
+  /** The canonical session series. Always 1m; never a display timeframe. */
+  series: HistoricalSeriesIdentity;
+  /** The certified frontier F. Exclusive by close. */
+  fromCursorUtcMs: number;
+  /** The proposed cursor B. Inclusive by close. */
+  toCursorUtcMs: number;
+}
 
 /**
  * Exact equality of everything the reader's availability surface exposes.
@@ -151,4 +178,88 @@ export async function scanPendingOrderForward(
   }
 
   return candidate === null ? { kind: 'no_trigger' } : { kind: 'first_trigger', bar: candidate };
+}
+
+/**
+ * B2e-c4 — does any canonical bar CLOSE exist in `(fromCursor, toCursor]`?
+ *
+ * This is the CERTIFICATION-ELISION authority. A forward movement that crosses
+ * no canonical close has crossed no pending-order trigger opportunity, so it
+ * needs no durable certification: an order created anywhere inside such an
+ * interval is provably unable to have missed anything, because every close at
+ * or before its creation instant is temporally ineligible and every close after
+ * the interval is still ahead of it.
+ *
+ * ── SAME AUTHORITY, SAME ARITHMETIC ────────────────────────────
+ * The interval is `pendingScanWindow(from, to, 0)` — the identical close-window
+ * algebra `scanPendingOrderForward` uses, with a zero creation floor because no
+ * order is involved. Nothing here assumes minute alignment, reads the Replay
+ * buffer, consults rendered bars, or buckets by wall clock: the canonical
+ * reader is the only source of bar existence.
+ *
+ * ── REVERSE TRAVERSAL ──────────────────────────────────────────
+ * Existence needs the LATEST close, not the earliest, so planned days are read
+ * newest-first and the scan stops at the first day that returns a bar. Proving
+ * ABSENCE still costs every planned day, which is correct: only an exhausted
+ * plan can claim nothing closed.
+ *
+ * ── FAIL CLOSED, WITH THE SAME DISCLOSED LIMIT ─────────────────
+ * Any read failure, unavailable series, malformed timestamp, or availability
+ * change between the opening and closing snapshots is a failure, never
+ * `no_close` — claiming absence on unproven evidence would license exactly the
+ * uncertified movement this exists to prevent. The reader exposes no manifest
+ * revision token, so a new revision of an already-observed day that leaves
+ * `observedDays` and the observed bounds unchanged is NOT detectable here; that
+ * is the same accepted API limitation `scanPendingOrderForward` carries, and it
+ * is inherited rather than papered over.
+ */
+export async function findLatestCanonicalClose(
+  reader: HistoricalBarReader,
+  request: CanonicalCloseRequest,
+): Promise<CanonicalCloseEvidence> {
+  const window = pendingScanWindow(request.fromCursorUtcMs, request.toCursorUtcMs, 0);
+  if (window.kind === 'invalid') return { kind: 'failed', reason: 'invalid_scan_request' };
+  // A non-advancing interval admits no bar close. No reader work at all.
+  if (window.kind === 'empty') return { kind: 'no_close' };
+
+  const initialAvailability = await reader.getLocalAvailability(request.series);
+  if (!initialAvailability.available) return { kind: 'failed', reason: 'availability_unavailable' };
+
+  const plan = planPendingScanChunks(window.fromUtcMs, window.toUtcMs, initialAvailability.observedDays);
+  if (!plan.ok) return { kind: 'failed', reason: plan.reason };
+
+  let latestBarStartUtcMs: number | null = null;
+  for (let index = plan.chunks.length - 1; index >= 0; index -= 1) {
+    const chunk = plan.chunks[index];
+    const read = await reader.readBars({
+      series:    request.series,
+      fromUtcMs: chunk.fromUtcMs,
+      toUtcMs:   chunk.toUtcMs,
+    });
+    if (!read.ok) return { kind: 'failed', reason: read.reason };
+    // Ordering is proven before any bar is trusted: a malformed or non-ascending
+    // run cannot be allowed to name a canonical close.
+    if (!isStrictlyAscendingByBarStart(read.bars)) return { kind: 'failed', reason: 'non_ascending' };
+    // Only bars INSIDE the requested bar-start range count. The reported extreme
+    // is deliberately not used: a bar outside the window would name a close this
+    // interval does not contain, and existence must be decided by the window
+    // this function was asked about rather than by whatever the read returned.
+    for (let bar = read.bars.length - 1; bar >= 0; bar -= 1) {
+      const start = read.bars[bar].t;
+      if (start >= chunk.fromUtcMs && start < chunk.toUtcMs) { latestBarStartUtcMs = start; break; }
+    }
+    if (latestBarStartUtcMs !== null) break;
+    // An empty chunk is legitimate absence, not failure: keep walking backward.
+  }
+
+  // The answer is held, never returned, until the snapshot is re-read.
+  const finalAvailability = await reader.getLocalAvailability(request.series);
+  if (!sameAvailability(initialAvailability, finalAvailability)) {
+    return { kind: 'failed', reason: 'availability_changed' };
+  }
+
+  if (latestBarStartUtcMs === null) return { kind: 'no_close' };
+  const latestCloseUtcMs = latestBarStartUtcMs + MINUTE_MS;
+  if (!Number.isSafeInteger(latestCloseUtcMs)) return { kind: 'failed', reason: 'invalid_scan_request' };
+  return { kind: 'found_close', latestCloseUtcMs };
 }

@@ -3,15 +3,17 @@ import type { PendingOrderEvent } from './pendingOrder.js';
 import type { ReplaySpeed, ReplayTimeframe } from './replay.js';
 
 /**
- * The canonical persisted session schema. v2 adds `orderEvents` and the pending
- * execution-fill variant; v1 is the released shape that predates both.
+ * The canonical persisted session schema. v3 adds `pendingOrderFrontierUtcMs`;
+ * v2 added `orderEvents` and the pending execution-fill variant; v1 is the
+ * released shape that predates both.
  *
- * Both versions remain readable, but only v2 is ever written: a valid v1 record
- * is upgraded in memory on read and re-serialized as v2 by the first real
- * persisted mutation. `BACKTEST_SESSION_SCHEMA_VERSION_V1` therefore describes a
- * byte language that is frozen and decode-only, never a target.
+ * All three versions remain readable, but only v3 is ever written: a valid v1 or
+ * v2 record is upgraded in memory on read and re-serialized as v3 by the first
+ * real persisted mutation. The two legacy constants therefore describe byte
+ * languages that are frozen and decode-only, never targets.
  */
-export const BACKTEST_SESSION_SCHEMA_VERSION = 2 as const;
+export const BACKTEST_SESSION_SCHEMA_VERSION = 3 as const;
+export const BACKTEST_SESSION_SCHEMA_VERSION_V2 = 2 as const;
 export const BACKTEST_SESSION_SCHEMA_VERSION_V1 = 1 as const;
 export const BACKTEST_ACTION_VERSION = 1 as const;
 export const BACKTEST_FILL_BASIS = 'revealed_1m_close' as const;
@@ -105,17 +107,48 @@ export interface BacktestSession extends SessionProgress {
    * `filledOrders` collection, is ever persisted.
    */
   orderEvents: PendingOrderEvent[];
+  /**
+   * B2e-c4 — the durable monotonic ADMISSION AND CERTIFICATION boundary for
+   * pending-order commands. Not a cursor, not execution high-water, and not
+   * necessarily a bar close.
+   *
+   * It means: every canonical bar CLOSE at or before this instant has been
+   * resolved against the durable pending-order history — no order was eligible,
+   * an eligible order was scanned and did not trigger, or the earliest
+   * triggering bar produced the atomic FILLED+Entry pair.
+   *
+   * ── WHAT IT DELIBERATELY DOES NOT CLAIM ────────────────────────
+   * Certification is relative to the canonical market-data bytes actually
+   * returned by that certification's `HistoricalBarReader` calls, under the
+   * reader's exposed availability authority. A same-day revision that leaves
+   * `observedDays` and the observed bounds unchanged is not detectable through
+   * that API, so this field does NOT guarantee validity against later
+   * undetectable historical backfill. Because it is PERSISTED, that limitation
+   * survives reload: unlike the in-memory scan watermark, a refresh does not
+   * revert an existing order's floor to its CREATED instant and rescan its whole
+   * lifetime. No automatic historical re-resolution is promised, and no dataset
+   * generation token or immutable snapshot binding exists.
+   */
+  pendingOrderFrontierUtcMs: number;
 }
 
 /**
  * The frozen released v1 stored session: identical to the canonical shape except
- * that it carries no `orderEvents` and its fills are all Market. Decode-only —
- * `upgradeLegacyBacktestSession` converts a validated v1 record to canonical v2
- * in memory, and nothing ever writes this shape back.
+ * that it carries no `orderEvents`, no frontier, and its fills are all Market.
+ * Decode-only — `upgradeLegacyBacktestSession` converts a validated v1 record to
+ * canonical v3 in memory, and nothing ever writes this shape back.
  */
 export type StoredBacktestSessionV1 =
-  Omit<BacktestSession, 'schemaVersion' | 'orderEvents'>
+  Omit<BacktestSession, 'schemaVersion' | 'orderEvents' | 'pendingOrderFrontierUtcMs'>
   & { schemaVersion: typeof BACKTEST_SESSION_SCHEMA_VERSION_V1 };
+
+/**
+ * The frozen B2e-b1 v2 stored session: the canonical shape minus the frontier.
+ * Decode-only in exactly the same way as v1.
+ */
+export type StoredBacktestSessionV2 =
+  Omit<BacktestSession, 'schemaVersion' | 'pendingOrderFrontierUtcMs'>
+  & { schemaVersion: typeof BACKTEST_SESSION_SCHEMA_VERSION_V2 };
 
 /**
  * Derived-only B2c aggregates. These are projected from canonical Entry/Exit

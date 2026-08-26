@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
-  appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated, appendPendingOrderFill,
-  calculateClosedTrade, canonicalActionEqual, createBacktestSession, projectBacktestSession,
-  upgradeLegacyBacktestSession, validateBacktestAction, validateBacktestSession, validateExecutionFill,
-  validateLegacyBacktestSessionV1, workingPendingOrders,
+  advancePendingOrderFrontier, appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated,
+  appendPendingOrderFill, calculateClosedTrade, canonicalActionEqual, createBacktestSession, projectBacktestSession,
+  upgradeLegacyBacktestSession, upgradeLegacyBacktestSessionV2, validateBacktestAction, validateBacktestSession,
+  validateExecutionFill, validateLegacyBacktestSessionV1, validateLegacyBacktestSessionV2, workingPendingOrders,
   type PendingOrderFill, type PendingOrderPlacement,
 } from './backtestSession.js';
 import type { BacktestAction, BacktestEntryAction, BacktestSession } from '@apptypes/backtestSession.js';
@@ -36,7 +36,9 @@ const exit = (overrides: Partial<Extract<BacktestAction, { kind: 'exit' }>> = {}
 
 describe('Backtest session domain', () => {
   it('creates an explicit active session with immutable 1m series facts', () => {
-    expect(session()).toEqual(expect.objectContaining({ schemaVersion: 2, orderEvents: [], sessionId: SESSION_ID, status: 'active', revision: 1, actions: [], startedAtReplayUtcMs: T0 }));
+    expect(session()).toEqual(expect.objectContaining({ schemaVersion: 3, orderEvents: [], sessionId: SESSION_ID, status: 'active', revision: 1, actions: [], startedAtReplayUtcMs: T0 }));
+    // A fresh session has crossed nothing, so its creation cursor IS its frontier.
+    expect(session().pendingOrderFrontierUtcMs).toBe(T0);
     expect(session().series).toEqual({ root: 'NQ', expiryYear: 2026, expiryMonth: 9, timeframe: '1m' });
   });
 
@@ -359,7 +361,7 @@ const scaledSession = (
   initialStopPrice: number | null = null,
   decisionStepMs = 60_000,
 ): BacktestSession => ({
-  schemaVersion: 2, sessionId: SCALE_SESSION_ID,
+  schemaVersion: 3, sessionId: SCALE_SESSION_ID,
   series: { root, expiryYear: 2026, expiryMonth: 9, timeframe: '1m' },
   status: 'active', createdAt: SCALE_ISO, updatedAt: SCALE_ISO,
   startedAtReplayUtcMs: SCALE_T0, cursorUtcMs: SCALE_T0 + legs.length * 60_000,
@@ -382,6 +384,7 @@ const scaledSession = (
       : { ...base, kind: 'exit' as const };
   }),
   orderEvents: [],
+  pendingOrderFrontierUtcMs: SCALE_T0,
 });
 const atLeg = (session: BacktestSession, index: number) => projectBacktestSession(session, SCALE_T0 + index * 60_000);
 
@@ -984,9 +987,9 @@ const pendingEntry = (overrides: Record<string, unknown> = {}) => ({
   fill: pendingFill(), clientCreatedAt: ISO, ...overrides,
 });
 
-/** A canonical v2 session whose single pending order created, then filled. */
+/** A canonical v3 session whose single pending order created, then filled. */
 const pendingSession = (overrides: Record<string, unknown> = {}): unknown => ({
-  schemaVersion: 2, sessionId: SESSION_ID,
+  schemaVersion: 3, sessionId: SESSION_ID, pendingOrderFrontierUtcMs: T0,
   series: { root: 'NQ', expiryYear: 2026, expiryMonth: 9, timeframe: '1m' },
   status: 'active', createdAt: ISO, updatedAt: ISO,
   startedAtReplayUtcMs: T0, cursorUtcMs: BAR_CLOSE, displayTimeframe: '1m', speed: 1,
@@ -1229,7 +1232,7 @@ describe('B2e-b1 legacy v1 upgrade', () => {
     expect(validateLegacyBacktestSessionV1(closed)).toBe(true);
     const upgraded = upgradeLegacyBacktestSession(closed as never);
     expect(validateBacktestSession(upgraded)).toBe(true);
-    expect(upgraded.schemaVersion).toBe(2);
+    expect(upgraded.schemaVersion).toBe(3);
     expect(upgraded.orderEvents).toEqual([]);
     expect(upgraded.revision).toBe(3);
     expect(upgraded.actions).toEqual(closed.actions);
@@ -1394,13 +1397,26 @@ describe('B2e-b2 pending order cancellation', () => {
   const workingSession = () => appendPendingOrderCreated(session(), placement(), progress(), ISO);
 
   it('appends one CANCELLED event without editing or deleting CREATED', () => {
-    const working = workingSession();
+    // B2e-c4: cancelling FORWARD of the frontier requires that interval to have
+    // been certified first, so the caller advances it before terminalizing.
+    const working = advancePendingOrderFrontier(workingSession(), T0 + 60_000);
     const done = appendPendingOrderCancelled(working, PLACE_ORDER_ID, progress(T0 + 60_000), ISO);
     expect(done.orderEvents[0]).toEqual(working.orderEvents[0]);
     expect(done.orderEvents[1]).toEqual({ kind: 'cancelled', orderId: PLACE_ORDER_ID, eventUtcMs: T0 + 60_000 });
-    expect(done.revision).toBe(3);
+    expect(done.revision).toBe(4);
     expect(done.actions).toEqual([]);
     expect(validateBacktestSession(done)).toBe(true);
+  });
+
+  it('refuses to terminalize a lifetime beyond the certified frontier', () => {
+    const working = workingSession();
+    // The order was created at T0 and the frontier still stands there, so the
+    // canonical closes inside `(T0, T0+60s]` have never been resolved. A bare
+    // CANCELLED there could bury a trigger permanently, because it is terminal.
+    expect(working.pendingOrderFrontierUtcMs).toBe(T0);
+    expect(() => appendPendingOrderCancelled(working, PLACE_ORDER_ID, progress(T0 + 60_000), ISO))
+      .toThrow('frontier_unresolved');
+    expect(workingPendingOrders(working)).toHaveLength(1);
   });
 
   it('allows cancellation at the exact creation cursor', () => {
@@ -1717,5 +1733,214 @@ describe('B2e-b3 atomic pending fill', () => {
     const filled = appendPendingOrderFill(working, fillCommand(), ISO);
     expect(filled.actions[0].fill.decisionUtcMs).toBeGreaterThan(T0);
     expect(projectBacktestSession(filled).rewound).toBe(false);
+  });
+});
+
+describe('B2e-c4 canonical-opportunity frontier — domain', () => {
+  const at = (cursorUtcMs: number) => ({ cursorUtcMs, displayTimeframe: '1m' as const, speed: 1 as const });
+  const fresh = (cursorUtcMs = T0) => createBacktestSession({
+    sessionId: SESSION_ID, series: { root: 'NQ' as const, expiryYear: 2026, expiryMonth: 9, timeframe: '1m' as const },
+    progress: at(cursorUtcMs), createdAt: ISO,
+  });
+  const TERMS = { orderId: PLACE_ORDER_ID, type: 'buy_limit' as const, price: 100, quantity: 1 };
+  const workingAt = (createdAtUtcMs = T0) =>
+    appendPendingOrderCreated(fresh(createdAtUtcMs), TERMS, at(createdAtUtcMs), ISO);
+
+  it('starts a fresh session with its creation cursor as the frontier', () => {
+    expect(fresh(T0).pendingOrderFrontierUtcMs).toBe(T0);
+    expect(fresh(T0).startedAtReplayUtcMs).toBe(T0);
+  });
+
+  it('never decreases, whatever the target, and leaves recency untouched', () => {
+    const advanced = advancePendingOrderFrontier(fresh(T0), T0 + 120_000);
+    expect(advanced.pendingOrderFrontierUtcMs).toBe(T0 + 120_000);
+    // A stale or backward target is absorbed by `max`, never a regression.
+    expect(advancePendingOrderFrontier(advanced, T0).pendingOrderFrontierUtcMs).toBe(T0 + 120_000);
+    expect(advancePendingOrderFrontier(advanced, 0).pendingOrderFrontierUtcMs).toBe(T0 + 120_000);
+    // It bumps the CAS token but NOT user-visible content recency, so background
+    // certification can never reorder the caller's session list.
+    expect(advanced.revision).toBe(fresh(T0).revision + 1);
+    expect(advanced.updatedAt).toBe(fresh(T0).updatedAt);
+    expect(advanced.cursorUtcMs).toBe(fresh(T0).cursorUtcMs);
+    expect(advanced.actions).toEqual([]);
+    expect(advanced.orderEvents).toEqual([]);
+  });
+
+  it('is preserved by every other transform, including backward progress', () => {
+    const advanced = advancePendingOrderFrontier(fresh(T0), T0 + 300_000);
+    // A manual execution asserts an instant; it certifies nothing on its own.
+    const acted = appendBacktestAction(advanced, entry(), at(T0), ISO);
+    expect(acted.pendingOrderFrontierUtcMs).toBe(T0 + 300_000);
+    // Placement and cancellation are lifecycle events, not certifications.
+    const placed = appendPendingOrderCreated(advanced, TERMS, at(T0 + 300_000), ISO);
+    expect(placed.pendingOrderFrontierUtcMs).toBe(T0 + 300_000);
+    expect(appendPendingOrderCancelled(placed, PLACE_ORDER_ID, at(T0 + 300_000), ISO).pendingOrderFrontierUtcMs)
+      .toBe(T0 + 300_000);
+  });
+
+  it('admits creation at the frontier and refuses it behind, without rebasing anything', () => {
+    const advanced = advancePendingOrderFrontier(fresh(T0), T0 + 120_000);
+    // C == F is legal: no canonical close at or before the creation instant is
+    // eligible for it, so nothing already certified could have triggered it.
+    expect(appendPendingOrderCreated(advanced, TERMS, at(T0 + 120_000), ISO).orderEvents[0])
+      .toMatchObject({ kind: 'created', eventUtcMs: T0 + 120_000 });
+    // C > F is legal too.
+    expect(appendPendingOrderCreated(advanced, TERMS, at(T0 + 180_000), ISO).orderEvents[0])
+      .toMatchObject({ eventUtcMs: T0 + 180_000 });
+    // C < F is refused — and the creation instant is NEVER rebased to F.
+    expect(() => appendPendingOrderCreated(advanced, TERMS, at(T0 + 119_999), ISO)).toThrow('behind_frontier');
+  });
+
+  it('refuses to terminalize beyond the frontier and allows it at or behind', () => {
+    const working = workingAt(T0);
+    expect(() => appendPendingOrderCancelled(working, PLACE_ORDER_ID, at(T0 + 60_000), ISO))
+      .toThrow('frontier_unresolved');
+    // Certified through the cancellation instant, the same command is eligible.
+    const certified = advancePendingOrderFrontier(working, T0 + 60_000);
+    expect(appendPendingOrderCancelled(certified, PLACE_ORDER_ID, at(T0 + 60_000), ISO).orderEvents[1])
+      .toMatchObject({ kind: 'cancelled', eventUtcMs: T0 + 60_000 });
+    // K < F stays legal: every eligible close in `(C, K]` is a subset of the
+    // certified closes, so a trigger would already have made the order FILLED.
+    const far = advancePendingOrderFrontier(working, T0 + 600_000);
+    expect(appendPendingOrderCancelled(far, PLACE_ORDER_ID, at(T0 + 60_000), ISO).orderEvents[1])
+      .toMatchObject({ kind: 'cancelled', eventUtcMs: T0 + 60_000 });
+    // K < C is still rejected for the RELEASED reason — the CREATED event puts
+    // the canonical high-water at C, so that cursor is rewound — not for any
+    // frontier reason. c4 adds a fence; it does not relabel released ones.
+    expect(() => appendPendingOrderCancelled(far, PLACE_ORDER_ID, at(T0 - 60_000), ISO)).toThrow('rewound');
+  });
+
+  it('folds the frontier through a pending fill inside the same atomic session', () => {
+    const order = workingAt(T0);
+    expect(order.pendingOrderFrontierUtcMs).toBe(T0);
+    const filled = appendPendingOrderFill(order, {
+      orderId: PLACE_ORDER_ID, bar: { t: T0, o: 150, h: 200, l: 99, c: 150, v: 1 },
+      actionId: '66666666-6666-4666-8666-666666666666',
+      tradeId: '77777777-7777-4777-8777-777777777777',
+      clientCreatedAt: ISO, displayTimeframe: '1m', speed: 1,
+    }, ISO);
+    // ONE write carries the FILLED event, its Entry, AND the certification of
+    // the instant that fill resolved. There is no second frontier write, so no
+    // state holding only one half is ever emitted.
+    expect(filled.pendingOrderFrontierUtcMs).toBe(T0 + 60_000);
+    expect(filled.actions[0].fill.decisionUtcMs).toBe(T0 + 60_000);
+    expect(filled.revision).toBe(order.revision + 1);
+  });
+
+  it('accepts a cursor behind the frontier and a working order created behind it', () => {
+    // `F > cursor` is ordinary: a rewind, or a frontier that committed before a
+    // runtime publication that then failed.
+    const rewound: BacktestSession = { ...advancePendingOrderFrontier(fresh(T0), T0 + 300_000), cursorUtcMs: T0 };
+    expect(validateBacktestSession(rewound)).toBe(true);
+    // An order proven no-trigger through F legitimately predates it. Requiring
+    // `createdAt >= F` as a stored invariant would reject truthful history.
+    const certified = advancePendingOrderFrontier(workingAt(T0), T0 + 300_000);
+    expect(certified.orderEvents[0]).toMatchObject({ eventUtcMs: T0 });
+    expect(certified.pendingOrderFrontierUtcMs).toBe(T0 + 300_000);
+    expect(validateBacktestSession(certified)).toBe(true);
+    expect(workingPendingOrders(certified)).toHaveLength(1);
+  });
+
+  it('requires the frontier to be a canonical instant and an exact key', () => {
+    for (const value of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 2, '0', null, undefined]) {
+      expect(validateBacktestSession({ ...fresh(T0), pendingOrderFrontierUtcMs: value }), String(value)).toBe(false);
+    }
+    const partial: Record<string, unknown> = { ...fresh(T0) };
+    delete partial.pendingOrderFrontierUtcMs;
+    expect(validateBacktestSession(partial)).toBe(false);
+    expect(validateBacktestSession({ ...fresh(T0), extra: 1 })).toBe(false);
+  });
+
+  it('refuses to certify a completed session or an uncanonical target', () => {
+    expect(() => advancePendingOrderFrontier({ ...fresh(T0), status: 'completed' }, T0 + 60_000)).toThrow('completed');
+    expect(() => advancePendingOrderFrontier(fresh(T0), -1)).toThrow('invalid_session');
+    expect(() => advancePendingOrderFrontier(fresh(T0), 1.5)).toThrow('invalid_session');
+  });
+});
+
+describe('B2e-c4 v2 byte language and legacy bootstrap', () => {
+  const v2 = (overrides: Record<string, unknown> = {}) => ({
+    schemaVersion: 2, sessionId: SESSION_ID,
+    series: { root: 'NQ', expiryYear: 2026, expiryMonth: 9, timeframe: '1m' },
+    status: 'active', createdAt: ISO, updatedAt: ISO,
+    startedAtReplayUtcMs: T0, cursorUtcMs: T0, displayTimeframe: '1m', speed: 1,
+    revision: 1, actions: [], orderEvents: [], ...overrides,
+  });
+
+  it('proves itself as v2 in its own terms and is never judged as v3', () => {
+    expect(validateLegacyBacktestSessionV2(v2())).toBe(true);
+    // A v2 record carries no frontier, so it is not a v3 record...
+    expect(validateBacktestSession(v2())).toBe(false);
+    // ...and a v3 record is not a v2 record. Both languages are exact.
+    expect(validateLegacyBacktestSessionV2({ ...v2(), schemaVersion: 3, pendingOrderFrontierUtcMs: T0 })).toBe(false);
+    expect(validateLegacyBacktestSessionV2({ ...v2(), pendingOrderFrontierUtcMs: T0 })).toBe(false);
+    // Malformed v2 bytes are never normalized into apparent validity.
+    expect(validateLegacyBacktestSessionV2(v2({ revision: 0 }))).toBe(false);
+    expect(validateLegacyBacktestSessionV2(v2({ orderEvents: 'no' }))).toBe(false);
+  });
+
+  it('bootstraps an order-free session at the furthest instant its bytes can prove', () => {
+    // No pending history at all: the stored cursor is the strongest proof there
+    // is, and admitting a later CREATE there is exactly right.
+    expect(upgradeLegacyBacktestSessionV2(v2({ cursorUtcMs: T0 + 600_000 }) as never).pendingOrderFrontierUtcMs)
+      .toBe(T0 + 600_000);
+    // A rewound cursor cannot pull it below the canonical execution high-water.
+    // A forward excursion the user later rewound past is unrecoverable from the
+    // bytes and is deliberately NOT reconstructed: on resume the runtime returns
+    // to the stored cursor and genuinely re-crosses that span.
+    const acted = v2({
+      cursorUtcMs: T0, revision: 2,
+      actions: [{ ...entry(), fill: { ...entry().fill, decisionUtcMs: T0 + 300_000, sourceBarStartUtcMs: T0 + 240_000, sourceBarCloseUtcMs: T0 + 300_000 } }],
+    });
+    expect(upgradeLegacyBacktestSessionV2(acted as never).pendingOrderFrontierUtcMs).toBe(T0 + 300_000);
+  });
+
+  it('floors a legacy WORKING order at its creation instant so no unresolved span is claimed', () => {
+    const stored = v2({
+      cursorUtcMs: T0 + 600_000, revision: 2,
+      orderEvents: [{ kind: 'created', orderId: PLACE_ORDER_ID, eventUtcMs: T0 + 60_000, type: 'buy_limit', price: 100, quantity: 1 }],
+    });
+    const upgraded = upgradeLegacyBacktestSessionV2(stored as never);
+    // The combined high-water already folds CREATED, so `base >= C` always and
+    // the floor is exactly the creation instant. Claiming the stored cursor
+    // would declare `(C, cursor]` resolved when nothing ever resolved it — and
+    // the resume scan would then skip the very span it exists to cover.
+    expect(upgraded.pendingOrderFrontierUtcMs).toBe(T0 + 60_000);
+    expect(validateBacktestSession(upgraded)).toBe(true);
+  });
+
+  it('grandfathers terminal legacy history without auditing or rewriting it', () => {
+    // A pre-c4 cancellation could have been written over an unresolved lifetime,
+    // because the released command required only `K >= C`. c4 neither repairs
+    // nor quarantines that: no validator reads market data, and the append-only
+    // bytes are preserved exactly as stored.
+    const stored = v2({
+      cursorUtcMs: T0 + 600_000, revision: 3,
+      orderEvents: [
+        { kind: 'created', orderId: PLACE_ORDER_ID, eventUtcMs: T0 + 60_000, type: 'buy_limit', price: 100, quantity: 1 },
+        { kind: 'cancelled', orderId: PLACE_ORDER_ID, eventUtcMs: T0 + 300_000 },
+      ],
+    });
+    const upgraded = upgradeLegacyBacktestSessionV2(stored as never);
+    expect(upgraded.orderEvents).toEqual(stored.orderEvents);
+    // Nothing is working, so the frontier is PROSPECTIVE admission authority
+    // only. It makes no retrospective claim about that cancelled lifetime.
+    expect(upgraded.pendingOrderFrontierUtcMs).toBe(T0 + 600_000);
+    expect(validateBacktestSession(upgraded)).toBe(true);
+  });
+
+  it('upgrades a v1 record under the same prospective rule', () => {
+    const v1 = {
+      schemaVersion: 1, sessionId: SESSION_ID,
+      series: { root: 'NQ', expiryYear: 2026, expiryMonth: 9, timeframe: '1m' },
+      status: 'active', createdAt: ISO, updatedAt: ISO,
+      startedAtReplayUtcMs: T0, cursorUtcMs: T0 + 120_000, displayTimeframe: '1m', speed: 1,
+      revision: 1, actions: [],
+    };
+    expect(validateLegacyBacktestSessionV1(v1)).toBe(true);
+    const upgraded = upgradeLegacyBacktestSession(v1 as never);
+    expect(upgraded.schemaVersion).toBe(3);
+    expect(upgraded.orderEvents).toEqual([]);
+    expect(upgraded.pendingOrderFrontierUtcMs).toBe(T0 + 120_000);
   });
 });

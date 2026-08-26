@@ -11,18 +11,21 @@ import {
 import { REPLAY_SPEEDS, type ReplaySpeed, type ReplayTimeframe } from '@apptypes/replay.js';
 import {
   BACKTEST_ACTION_VERSION, BACKTEST_FILL_BASIS, BACKTEST_SESSION_SCHEMA_VERSION,
-  BACKTEST_SESSION_SCHEMA_VERSION_V1, PENDING_ORDER_FILL_BASIS,
+  BACKTEST_SESSION_SCHEMA_VERSION_V1, BACKTEST_SESSION_SCHEMA_VERSION_V2, PENDING_ORDER_FILL_BASIS,
   type BacktestAction, type BacktestClosedTrade, type BacktestEntryAction, type BacktestExitAction,
   type BacktestOpenPosition, type BacktestSession, type BacktestSessionProjection,
   type BacktestSessionSeries, type ExecutionFill, type MarketExecutionFill,
   type PendingExecutionFill, type SessionProgress, type StoredBacktestSessionV1,
+  type StoredBacktestSessionV2,
 } from '@apptypes/backtestSession.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const TIMEFRAMES: ReplayTimeframe[] = ['1m', '5m', '15m', '1h'];
 /** The FROZEN released v1 session key set. Decode-only; never extended. */
 const V1_SESSION_KEYS = ['schemaVersion', 'sessionId', 'series', 'status', 'createdAt', 'updatedAt', 'startedAtReplayUtcMs', 'cursorUtcMs', 'displayTimeframe', 'speed', 'revision', 'actions'] as const;
-const SESSION_KEYS = [...V1_SESSION_KEYS, 'orderEvents'] as const;
+/** The FROZEN B2e-b1 v2 session key set. Decode-only; never extended. */
+const V2_SESSION_KEYS = [...V1_SESSION_KEYS, 'orderEvents'] as const;
+const SESSION_KEYS = [...V2_SESSION_KEYS, 'pendingOrderFrontierUtcMs'] as const;
 const SERIES_KEYS = ['root', 'expiryYear', 'expiryMonth', 'timeframe'] as const;
 const PROGRESS_KEYS = ['cursorUtcMs', 'displayTimeframe', 'speed'] as const;
 const MARKET_FILL_KEYS = ['decisionUtcMs', 'sourceBarStartUtcMs', 'sourceBarCloseUtcMs', 'price', 'basis'] as const;
@@ -36,7 +39,9 @@ const FILLED_EVENT_KEYS = ['kind', 'orderId', 'eventUtcMs', 'actionId'] as const
 
 export type BacktestDomainFailure =
   | 'invalid_session' | 'invalid_action' | 'invalid_order' | 'invalid_transition' | 'series_mismatch'
-  | 'rewound' | 'completed' | 'position_open' | 'pending_trigger_mismatch';
+  | 'rewound' | 'completed' | 'position_open' | 'pending_trigger_mismatch'
+  /** B2e-c4 — placement behind, and cancellation beyond, the certified frontier. */
+  | 'behind_frontier' | 'frontier_unresolved';
 
 /**
  * The cursor at which the COMPLETE canonical history is visible. Command
@@ -660,7 +665,7 @@ function scanSessionActions(
   return positionSpans;
 }
 
-function validateSessionCommonFields(s: BacktestSession | StoredBacktestSessionV1): boolean {
+function validateSessionCommonFields(s: BacktestSession | StoredBacktestSessionV1 | StoredBacktestSessionV2): boolean {
   return isUuid(s.sessionId) && isValidSessionSeries(s.series)
     && (s.status === 'active' || s.status === 'completed') && isIsoUtc(s.createdAt) && isIsoUtc(s.updatedAt)
     && isUtcMs(s.startedAtReplayUtcMs) && isProgressFields(s)
@@ -758,9 +763,10 @@ function validateSessionOrderEvents(s: BacktestSession, positionSpans: Span[]): 
 
 /**
  * The FROZEN released v1 byte language. It is intentionally NOT expressed in
- * terms of the v2 validator: a stored v1 record must prove itself valid as v1 —
- * exact v1 key set, v1 session version, Market fills only — before any upgrade,
- * so malformed legacy bytes can never be normalized into apparent validity.
+ * terms of the canonical validator: a stored v1 record must prove itself valid
+ * as v1 — exact v1 key set, v1 session version, Market fills only — before any
+ * upgrade, so malformed legacy bytes can never be normalized into apparent
+ * validity.
  */
 export function validateLegacyBacktestSessionV1(value: unknown): value is StoredBacktestSessionV1 {
   if (!value || typeof value !== 'object') return false;
@@ -771,19 +777,74 @@ export function validateLegacyBacktestSessionV1(value: unknown): value is Stored
 }
 
 /**
+ * The FROZEN B2e-b1 v2 byte language: exact v2 keys, v2 session version, order
+ * events, pending fills allowed — and NO frontier field. Stated in its own terms
+ * for exactly the same reason as v1.
+ */
+export function validateLegacyBacktestSessionV2(value: unknown): value is StoredBacktestSessionV2 {
+  if (!value || typeof value !== 'object') return false;
+  const s = value as StoredBacktestSessionV2;
+  if (!hasExactKeys(value, V2_SESSION_KEYS) || s.schemaVersion !== BACKTEST_SESSION_SCHEMA_VERSION_V2
+    || !validateSessionCommonFields(s) || !Array.isArray(s.orderEvents)) return false;
+  const positionSpans = scanSessionActions(s, true);
+  return positionSpans !== null && validateSessionOrderEvents(s as unknown as BacktestSession, positionSpans);
+}
+
+/**
+ * The frontier a legacy record is admitted with.
+ *
+ * `base` is the furthest instant the stored bytes can PROVE history reached:
+ * the session's own start, its last saved cursor, and its canonical execution /
+ * order-event high-water. A forward excursion the user later rewound past is
+ * unrecoverable from the bytes and is deliberately NOT reconstructed — on resume
+ * the runtime returns to the stored cursor and genuinely re-crosses that suffix.
+ *
+ * A WORKING order floors the result at its CREATED instant, so no post-created
+ * interval is ever admitted as certified before c3/c4 actually resolves it. The
+ * high-water already folds CREATED, so `base >= createdAtUtcMs` always holds and
+ * the floor is exactly that instant.
+ *
+ * Terminal legacy history is GRANDFATHERED: this is prospective admission
+ * authority, never a retrospective claim that a pre-c4 FILLED or CANCELLED
+ * lifetime was earliest-trigger correct. Nothing here reads market data.
+ */
+function bootstrapPendingOrderFrontier(
+  session: Pick<BacktestSession, 'actions' | 'orderEvents' | 'startedAtReplayUtcMs' | 'cursorUtcMs'>,
+): number {
+  const highWater = canonicalHighWaterMarkUtcMs(session) ?? 0;
+  const base = Math.max(session.startedAtReplayUtcMs, session.cursorUtcMs, highWater);
+  const working = workingPendingOrdersAt(session.orderEvents ?? [], FULL_HISTORY_CURSOR_UTC_MS);
+  return working.length === 0 ? base : Math.min(base, working[0].createdAtUtcMs);
+}
+
+/**
  * Structural upgrade of an already-validated v1 record. Representation only: no
  * action is touched, no order id is fabricated, and no price is renormalized, so
  * every derived trade result is bit-identical afterwards.
  */
 export function upgradeLegacyBacktestSession(session: StoredBacktestSessionV1): BacktestSession {
-  return { ...session, schemaVersion: BACKTEST_SESSION_SCHEMA_VERSION, orderEvents: [] };
+  const upgraded = { ...session, schemaVersion: BACKTEST_SESSION_SCHEMA_VERSION, orderEvents: [] };
+  return { ...upgraded, pendingOrderFrontierUtcMs: bootstrapPendingOrderFrontier(upgraded) };
+}
+
+/** The same representation-only upgrade for a validated v2 record. */
+export function upgradeLegacyBacktestSessionV2(session: StoredBacktestSessionV2): BacktestSession {
+  return {
+    ...session, schemaVersion: BACKTEST_SESSION_SCHEMA_VERSION,
+    pendingOrderFrontierUtcMs: bootstrapPendingOrderFrontier(session),
+  };
 }
 
 export function validateBacktestSession(value: unknown): value is BacktestSession {
   if (!value || typeof value !== 'object') return false;
   const s = value as BacktestSession;
   if (!hasExactKeys(value, SESSION_KEYS) || s.schemaVersion !== BACKTEST_SESSION_SCHEMA_VERSION
-    || !validateSessionCommonFields(s) || !Array.isArray(s.orderEvents)) return false;
+    || !validateSessionCommonFields(s) || !Array.isArray(s.orderEvents)
+    // The frontier is a required scalar and is deliberately UNCONSTRAINED
+    // against the cursor and against any order's CREATED instant: `cursor < F`
+    // is expected after a rewind or a failed publication, and a working order
+    // proven no-trigger through F legitimately has `createdAtUtcMs < F`.
+    || !isUtcMs(s.pendingOrderFrontierUtcMs)) return false;
   const positionSpans = scanSessionActions(s, true);
   return positionSpans !== null && validateSessionOrderEvents(s, positionSpans);
 }
@@ -795,6 +856,9 @@ export function createBacktestSession(input: {
     schemaVersion: BACKTEST_SESSION_SCHEMA_VERSION, sessionId: input.sessionId, series: { ...input.series }, status: 'active',
     createdAt: input.createdAt, updatedAt: input.createdAt, startedAtReplayUtcMs: input.progress.cursorUtcMs,
     ...input.progress, revision: 1, actions: [], orderEvents: [],
+    // A fresh session has crossed nothing, so its creation cursor IS its
+    // frontier. No separate write and no revision of its own.
+    pendingOrderFrontierUtcMs: input.progress.cursorUtcMs,
   };
   if (!validateBacktestSession(session)) throw new Error('invalid_session');
   return session;
@@ -851,7 +915,17 @@ export function appendPendingOrderCreated(
     || !Number.isFinite(order.price) || order.price <= 0 || !isTickAligned(order.price, tickSize)
     || !Number.isSafeInteger(order.quantity) || order.quantity < 1) throw new Error('invalid_order');
   if (session.orderEvents.some((event) => event.orderId === order.orderId)) throw new Error('invalid_order');
+  // The released canonical-history guard keeps precedence: a cursor behind the
+  // execution/order high-water is 'rewound' exactly as it always was.
   if (projectBacktestSession(session, progress.cursorUtcMs).rewound) throw new Error('rewound');
+  // The B2e-c4 ADMISSION boundary, which covers what 'rewound' cannot: canonical
+  // closes may have been certified WITHOUT this order over an interval that
+  // wrote no history at all, so the high-water is silent about them. Creating
+  // behind the frontier would inject a trigger opportunity into that certified
+  // interval. Equality is legal — an order created exactly AT the frontier has
+  // no eligible close at or before its own creation instant, which B2e-a's
+  // temporal guard excludes.
+  if (progress.cursorUtcMs < session.pendingOrderFrontierUtcMs) throw new Error('behind_frontier');
   if (projectBacktestSession(session, FULL_HISTORY_CURSOR_UTC_MS).openAggregate !== null) throw new Error('position_open');
   if (workingPendingOrders(session).length > 0) throw new Error('invalid_order');
   const created: PendingOrderCreatedEvent = {
@@ -882,6 +956,12 @@ export function appendPendingOrderCancelled(
   if (projectBacktestSession(session, progress.cursorUtcMs).rewound) throw new Error('rewound');
   if (!workingPendingOrders(session).some((working) => working.orderId === orderId)) throw new Error('invalid_order');
   if (progress.cursorUtcMs < created.eventUtcMs) throw new Error('invalid_order');
+  // Cancelling BEYOND the certified frontier would terminalize a lifetime whose
+  // canonical trigger opportunities in `(F, K]` were never resolved — and a
+  // CANCELLED event is final, so a trigger hidden that way could never surface
+  // again. The caller must certify through K first; this is not a malformed
+  // order, so 'invalid_order' would be untruthful.
+  if (progress.cursorUtcMs > session.pendingOrderFrontierUtcMs) throw new Error('frontier_unresolved');
   const next: BacktestSession = {
     ...session, ...progress, updatedAt, revision: session.revision + 1,
     orderEvents: [...session.orderEvents, { kind: 'cancelled', orderId, eventUtcMs: progress.cursorUtcMs }],
@@ -1046,6 +1126,35 @@ export function appendPendingOrderFill(
     ...session, ...progress, updatedAt, revision: session.revision + 1,
     actions: [...session.actions, entry],
     orderEvents: [...session.orderEvents, filled],
+    // The fill IS the certification of its own trigger instant, folded into the
+    // SAME atomic session as the FILLED event and its Entry. No second frontier
+    // write exists, so no state carrying only one half is ever emitted.
+    pendingOrderFrontierUtcMs: Math.max(session.pendingOrderFrontierUtcMs, decision.decisionUtcMs),
+  };
+  if (!validateBacktestSession(next)) throw new Error('invalid_session');
+  return next;
+}
+
+/**
+ * Raise the durable certification frontier to `targetUtcMs`.
+ *
+ * MONOTONIC BY CONSTRUCTION: the result is `max(previous, target)`, so a stale
+ * or backward target is a no-op rather than a regression. Nothing else moves —
+ * no cursor, no action, no order event, no sequence, and deliberately no
+ * `updatedAt`: certification is background progress of the Replay engine, not
+ * user-visible content recency, and reordering the session list ten times a
+ * playback second would be a lie about which session was last worked on.
+ *
+ * `revision` DOES advance, because it is the session's compare-and-set token and
+ * a concurrent writer must be able to detect that these bytes changed.
+ */
+export function advancePendingOrderFrontier(session: BacktestSession, targetUtcMs: number): BacktestSession {
+  if (session.status === 'completed') throw new Error('completed');
+  if (!validateBacktestSession(session)) throw new Error('invalid_session');
+  if (!isUtcMs(targetUtcMs)) throw new Error('invalid_session');
+  const next: BacktestSession = {
+    ...session, revision: session.revision + 1,
+    pendingOrderFrontierUtcMs: Math.max(session.pendingOrderFrontierUtcMs, targetUtcMs),
   };
   if (!validateBacktestSession(next)) throw new Error('invalid_session');
   return next;

@@ -1,9 +1,9 @@
 import type { UserStorageScope } from './storageNamespace.js';
 import {
-  appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated, appendPendingOrderFill,
-  buildPendingFillEntryAction, canonicalActionEqual, isUuid, projectBacktestSession,
-  resolvePendingFillDecision, upgradeLegacyBacktestSession, validateBacktestAction,
-  validateBacktestSession, validateLegacyBacktestSessionV1, workingPendingOrders,
+  advancePendingOrderFrontier, appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated,
+  appendPendingOrderFill, buildPendingFillEntryAction, canonicalActionEqual, isUuid, projectBacktestSession,
+  resolvePendingFillDecision, upgradeLegacyBacktestSession, upgradeLegacyBacktestSessionV2, validateBacktestAction,
+  validateBacktestSession, validateLegacyBacktestSessionV1, validateLegacyBacktestSessionV2, workingPendingOrders,
   type PendingOrderFill, type PendingOrderPlacement,
 } from '@calculations/backtestSession.js';
 import { PENDING_ORDER_FILL_BASIS, type BacktestAction, type BacktestSession, type SessionProgress } from '@apptypes/backtestSession.js';
@@ -17,11 +17,23 @@ export const BACKTEST_SESSIONS_STORAGE_KEY = 'fxj_v4_backtest_sessions' as const
  * discover a newer schema and fail closed instead of clobbering it.
  */
 export const BACKTEST_SESSIONS_LOCK_NAME = 'trading-journal-ai-backtest-sessions:mutation:v1';
-const BACKTEST_SESSIONS_ENVELOPE_VERSION = 2 as const;
+const BACKTEST_SESSIONS_ENVELOPE_VERSION = 3 as const;
+const BACKTEST_SESSIONS_ENVELOPE_VERSION_V2 = 2 as const;
 const BACKTEST_SESSIONS_ENVELOPE_VERSION_V1 = 1 as const;
 const ENVELOPE_KEYS = ['schemaVersion', 'ownerUserId', 'sessions'] as const;
 
-/** Canonical in-memory envelope. Only v2 is ever written. */
+/**
+ * How `parseEnvelope` is being used.
+ *
+ * A boolean named for whichever version happened to be current could not
+ * express "v1, v2 and v3 are all readable, but only v3 verifies a write", so the
+ * intent is named instead. `'read_compatible'` decodes every known version and
+ * upgrades legacy records IN MEMORY; `'verify_current'` switches that off so a
+ * write is checked against the bytes actually stored.
+ */
+type EnvelopeParseMode = 'read_compatible' | 'verify_current';
+
+/** Canonical in-memory envelope. Only v3 is ever written. */
 interface BacktestSessionsEnvelope {
   schemaVersion: typeof BACKTEST_SESSIONS_ENVELOPE_VERSION;
   ownerUserId: string;
@@ -48,6 +60,32 @@ export type BacktestPendingOrderFailureCode = BacktestRepositoryFailureCode | 'i
 
 export type BacktestPendingOrderResult = { ok: true; value: BacktestSession; idempotent?: boolean }
   | { ok: false; code: BacktestPendingOrderFailureCode; message: string };
+
+/**
+ * 'behind_frontier' belongs to PLACEMENT alone: the order's creation cursor sits
+ * behind canonical history this session has already certified, so admitting it
+ * would backdate a working condition into an interval resolved without it. It is
+ * neither 'stale_revision' (the revision may match exactly) nor 'invalid_order'
+ * (the terms are structurally and canonically valid), so both would be
+ * untruthful. It widens the place surface only — cancel and fill never emit it.
+ */
+export type BacktestPendingPlaceFailureCode = BacktestPendingOrderFailureCode | 'behind_frontier';
+
+export type BacktestPendingPlaceResult = { ok: true; value: BacktestSession; idempotent?: boolean }
+  | { ok: false; code: BacktestPendingPlaceFailureCode; message: string };
+
+/**
+ * 'frontier_unresolved' belongs to CANCELLATION alone and says the opposite of
+ * 'behind_frontier': the cancel instant lies BEYOND certified history, so the
+ * lifetime it would terminalize may still contain an unresolved canonical
+ * trigger. Since CANCELLED is final, committing it could hide that trigger
+ * forever. Declared apart from the place surface so it can never appear as a
+ * possible placement or fill outcome.
+ */
+export type BacktestPendingCancelFailureCode = BacktestPendingOrderFailureCode | 'frontier_unresolved';
+
+export type BacktestPendingCancelResult = { ok: true; value: BacktestSession; idempotent?: boolean }
+  | { ok: false; code: BacktestPendingCancelFailureCode; message: string };
 
 /**
  * 'pending_trigger_mismatch' is the ONLY fill-specific code, and it is confined
@@ -79,8 +117,22 @@ export interface BacktestSessionRepository {
  * must keep exactly the five commands its consumers already implement.
  */
 export interface BacktestPendingOrderCommands {
-  placePendingOrder(sessionId: string, expectedRevision: number, order: PendingOrderPlacement, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingOrderResult>;
-  cancelPendingOrder(sessionId: string, expectedRevision: number, orderId: string, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingOrderResult>;
+  placePendingOrder(sessionId: string, expectedRevision: number, order: PendingOrderPlacement, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingPlaceResult>;
+  cancelPendingOrder(sessionId: string, expectedRevision: number, orderId: string, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingCancelResult>;
+  /**
+   * Raise the durable certification frontier, and NOTHING else.
+   *
+   * No `updatedAt` argument exists: certification is background Replay progress,
+   * not user-visible content recency, so the stored value is preserved
+   * byte-for-byte and the session list never reorders because a frontier
+   * advanced. No cursor, action, order event or sequence is touched either.
+   *
+   * `targetUtcMs` is applied as `max(F, target)`, which makes the command
+   * naturally idempotent: a caller recovering an ambiguous write simply reissues
+   * the same target. When the frontier already covers it, the stored session is
+   * returned with NO write and NO revision bump.
+   */
+  advancePendingOrderFrontier(sessionId: string, expectedRevision: number, targetUtcMs: number): Promise<BacktestRepositoryResult<BacktestSession>>;
   /**
    * Everything this command needs is on `command` plus the session identity and
    * the caller's `updatedAt` metadata. No reader, availability manifest,
@@ -98,7 +150,11 @@ function fail<T>(code: BacktestRepositoryFailureCode, message: string = code): B
   return { ok: false, code, message };
 }
 
-function failOrder(code: BacktestPendingOrderFailureCode, message: string = code): BacktestPendingOrderResult {
+function failPlace(code: BacktestPendingPlaceFailureCode, message: string = code): BacktestPendingPlaceResult {
+  return { ok: false, code, message };
+}
+
+function failCancel(code: BacktestPendingCancelFailureCode, message: string = code): BacktestPendingCancelResult {
   return { ok: false, code, message };
 }
 
@@ -128,18 +184,18 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * so a write can be verified against the bytes actually stored.
  */
 function parseEnvelope(
-  raw: string, ownerUserId: string, requireV2 = false,
+  raw: string, ownerUserId: string, mode: EnvelopeParseMode = 'read_compatible',
 ): BacktestRepositoryResult<BacktestSessionsEnvelope> {
   let value: unknown;
   try { value = JSON.parse(raw); } catch { return fail('corrupt', 'Stored Replay sessions are malformed.'); }
   if (!isRecord(value)) return fail('corrupt', 'Stored Replay sessions are malformed.');
   const version = value.schemaVersion;
   if (typeof version !== 'number' || !Number.isFinite(version)) return fail('corrupt', 'Stored Replay sessions are malformed.');
-  if (version !== BACKTEST_SESSIONS_ENVELOPE_VERSION
-    && !(version === BACKTEST_SESSIONS_ENVELOPE_VERSION_V1 && !requireV2)) {
+  const readable = mode === 'read_compatible'
+    && (version === BACKTEST_SESSIONS_ENVELOPE_VERSION_V1 || version === BACKTEST_SESSIONS_ENVELOPE_VERSION_V2);
+  if (version !== BACKTEST_SESSIONS_ENVELOPE_VERSION && !readable) {
     return fail('unsupported_schema', 'Stored Replay sessions use an unsupported schema.');
   }
-  const legacy = version === BACKTEST_SESSIONS_ENVELOPE_VERSION_V1;
   const envelopeKeys = Object.keys(value);
   if (envelopeKeys.length !== ENVELOPE_KEYS.length
     || !envelopeKeys.every((key) => (ENVELOPE_KEYS as readonly string[]).includes(key))) return fail('corrupt');
@@ -150,9 +206,14 @@ function parseEnvelope(
     // Each map value is proven to be an object before any field is read, so a
     // stored `{ sessions: { id: null } }` is corrupt rather than a thrown error.
     if (!isRecord(session)) return fail('corrupt', 'Stored Replay sessions failed validation.');
-    if (legacy) {
+    // Each version proves itself in ITS OWN language before any upgrade, so
+    // malformed legacy bytes are never normalized into apparent validity.
+    if (version === BACKTEST_SESSIONS_ENVELOPE_VERSION_V1) {
       if (!validateLegacyBacktestSessionV1(session) || id !== session.sessionId) return fail('corrupt', 'Stored Replay sessions failed validation.');
       sessions[id] = upgradeLegacyBacktestSession(session);
+    } else if (version === BACKTEST_SESSIONS_ENVELOPE_VERSION_V2) {
+      if (!validateLegacyBacktestSessionV2(session) || id !== session.sessionId) return fail('corrupt', 'Stored Replay sessions failed validation.');
+      sessions[id] = upgradeLegacyBacktestSessionV2(session);
     } else {
       if (!validateBacktestSession(session) || id !== session.sessionId) return fail('corrupt', 'Stored Replay sessions failed validation.');
       sessions[id] = session;
@@ -189,10 +250,16 @@ export function createBacktestSessionRepository(
     }
   }
 
-  /** The same exclusive lock, over the wider pending-order result union. */
-  async function lockedOrder(task: () => Promise<BacktestPendingOrderResult>): Promise<BacktestPendingOrderResult> {
+  /** The same exclusive lock again, over the PLACE-specific result union. */
+  async function lockedPlace(task: () => Promise<BacktestPendingPlaceResult>): Promise<BacktestPendingPlaceResult> {
     try { return await runExclusive(BACKTEST_SESSIONS_LOCK_NAME, task); }
-    catch { return failOrder('lock_unavailable', 'Exclusive Replay-session storage is unavailable.'); }
+    catch { return failPlace('lock_unavailable', 'Exclusive Replay-session storage is unavailable.'); }
+  }
+
+  /** The same exclusive lock again, over the CANCEL-specific result union. */
+  async function lockedCancel(task: () => Promise<BacktestPendingCancelResult>): Promise<BacktestPendingCancelResult> {
+    try { return await runExclusive(BACKTEST_SESSIONS_LOCK_NAME, task); }
+    catch { return failCancel('lock_unavailable', 'Exclusive Replay-session storage is unavailable.'); }
   }
 
   /** The same exclusive lock again, over the wider pending-FILL result union. */
@@ -209,11 +276,11 @@ export function createBacktestSessionRepository(
     try { observed = scope.getRaw(BACKTEST_SESSIONS_STORAGE_KEY); }
     catch { return fail('outcome_unknown', 'The write may have succeeded but could not be verified.'); }
     if (observed !== serialized) return fail('verification_failed', 'The Replay-session write did not verify.');
-    // Strictly v2: the general reader can upgrade a v1 record in memory, so it
-    // would happily "verify" bytes that are not what this write intended. The
-    // byte comparison above already rejects any such divergence, so this is
-    // defence in depth rather than the primary guard.
-    const parsed = parseEnvelope(observed, scope.userId, true);
+    // Strictly the CURRENT version: the compatible reader upgrades v1 and v2
+    // records in memory, so it would happily "verify" bytes that are not what
+    // this write intended. The byte comparison above already rejects any such
+    // divergence, so this is defence in depth rather than the primary guard.
+    const parsed = parseEnvelope(observed, scope.userId, 'verify_current');
     return parsed.ok ? parsed : fail('verification_failed', 'The verified bytes failed validation.');
   }
 
@@ -291,56 +358,109 @@ export function createBacktestSessionRepository(
       });
     },
 
-    placePendingOrder(sessionId: string, expectedRevision: number, order: PendingOrderPlacement, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingOrderResult> {
-      return lockedOrder(async () => {
+    placePendingOrder(sessionId: string, expectedRevision: number, order: PendingOrderPlacement, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingPlaceResult> {
+      return lockedPlace(async () => {
         const read = readExisting();
         if (!read.ok) return read;
         const envelope = read.value;
-        if (envelope === null || envelope.sessions[sessionId] === undefined) return failOrder('not_found');
+        if (envelope === null || envelope.sessions[sessionId] === undefined) return failPlace('not_found');
         const persisted = envelope.sessions[sessionId];
-        if (!isUuid(order.orderId)) return failOrder('invalid_order');
-        // Recovery is decided BEFORE the revision check, exactly as appendAction
-        // does: a write that landed but reported 'outcome_unknown' has already
-        // advanced the revision, so a revision-first retry would reject the very
-        // command it is recovering.
+        if (!isUuid(order.orderId)) return failPlace('invalid_order');
+        // Recovery is decided BEFORE the frontier guard AND the revision check,
+        // exactly as appendAction does: a write that landed but reported
+        // 'outcome_unknown' has already advanced the revision, and the frontier
+        // may since have moved past this order's own creation cursor. Checking
+        // either first would reject the very command it is recovering.
         const existing = persisted.orderEvents.find((event) => event.orderId === order.orderId);
         if (existing !== undefined) {
           const sameTerms = existing.kind === 'created' && existing.eventUtcMs === progress.cursorUtcMs
             && existing.type === order.type && existing.price === order.price && existing.quantity === order.quantity;
-          return sameTerms ? { ok: true, value: cloneSession(persisted), idempotent: true } : failOrder('id_collision');
+          return sameTerms ? { ok: true, value: cloneSession(persisted), idempotent: true } : failPlace('id_collision');
         }
-        if (persisted.revision !== expectedRevision) return failOrder('stale_revision');
+        // Only a genuinely NEW placement is fenced. Equality is legal.
+        if (progress.cursorUtcMs < persisted.pendingOrderFrontierUtcMs) {
+          return failPlace('behind_frontier', 'The Replay cursor is behind resolved pending-order history.');
+        }
+        if (persisted.revision !== expectedRevision) return failPlace('stale_revision');
         let next: BacktestSession;
         try { next = appendPendingOrderCreated(persisted, order, progress, updatedAt); }
-        catch { return failOrder('invalid_order'); }
+        catch (error) {
+          return failPlace(error instanceof Error && error.message === 'behind_frontier'
+            ? 'behind_frontier' : 'invalid_order');
+        }
         const nextEnvelope = { ...envelope, sessions: { ...envelope.sessions, [sessionId]: next } };
         const write = verifiedWrite(nextEnvelope);
         return write.ok ? { ok: true, value: cloneSession(write.value.sessions[sessionId]) } : write;
       });
     },
 
-    cancelPendingOrder(sessionId: string, expectedRevision: number, orderId: string, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingOrderResult> {
-      return lockedOrder(async () => {
+    /**
+     * The frontier advance. It is NOT `updateSession`: that helper stamps a new
+     * `updatedAt` and this command must preserve the stored one exactly.
+     */
+    advancePendingOrderFrontier(sessionId: string, expectedRevision: number, targetUtcMs: number): Promise<BacktestRepositoryResult<BacktestSession>> {
+      return locked(async () => {
+        if (!Number.isSafeInteger(targetUtcMs) || targetUtcMs < 0) return fail('invalid_session', 'The frontier target is not a canonical instant.');
         const read = readExisting();
         if (!read.ok) return read;
         const envelope = read.value;
-        if (envelope === null || envelope.sessions[sessionId] === undefined) return failOrder('not_found');
+        if (envelope === null || envelope.sessions[sessionId] === undefined) return fail('not_found');
         const persisted = envelope.sessions[sessionId];
-        if (!isUuid(orderId)) return failOrder('invalid_order');
+        // The postcondition is already met, so there is nothing to write and no
+        // revision to burn. Decided BEFORE the revision and status checks, for
+        // the same reason every other command decides recovery first: an
+        // ambiguous write that actually landed must be recognizable.
+        //
+        // This success proves the FRONTIER only. It is never evidence that the
+        // session still carries the semantics the caller classified, so the
+        // controller re-classifies the returned session unconditionally.
+        if (persisted.pendingOrderFrontierUtcMs >= targetUtcMs) {
+          return { ok: true, value: cloneSession(persisted), idempotent: true };
+        }
+        if (persisted.status === 'completed') return fail('invalid_session', 'Completed sessions are immutable.');
+        if (persisted.revision !== expectedRevision) return fail('stale_revision');
+        let next: BacktestSession;
+        try { next = advancePendingOrderFrontier(persisted, targetUtcMs); }
+        catch { return fail('invalid_session'); }
+        const nextEnvelope = { ...envelope, sessions: { ...envelope.sessions, [sessionId]: next } };
+        const write = verifiedWrite(nextEnvelope);
+        return write.ok ? { ok: true, value: cloneSession(write.value.sessions[sessionId]) } : write;
+      });
+    },
+
+    cancelPendingOrder(sessionId: string, expectedRevision: number, orderId: string, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingCancelResult> {
+      return lockedCancel(async () => {
+        const read = readExisting();
+        if (!read.ok) return read;
+        const envelope = read.value;
+        if (envelope === null || envelope.sessions[sessionId] === undefined) return failCancel('not_found');
+        const persisted = envelope.sessions[sessionId];
+        if (!isUuid(orderId)) return failCancel('invalid_order');
         const events = persisted.orderEvents.filter((event) => event.orderId === orderId);
-        if (!events.some((event) => event.kind === 'created')) return failOrder('invalid_order');
+        if (!events.some((event) => event.kind === 'created')) return failCancel('invalid_order');
         const terminal = events.find((event) => event.kind !== 'created');
         if (terminal !== undefined) {
           // Only a cancellation at THIS retry's captured cursor proves this
           // command succeeded. Already cancelled at another instant, or filled,
           // is a different outcome and is never reported as this caller's success.
+          // Decided BEFORE the frontier guard: a cancellation that already landed
+          // stays recoverable however the frontier has moved since.
           return terminal.kind === 'cancelled' && terminal.eventUtcMs === progress.cursorUtcMs
-            ? { ok: true, value: cloneSession(persisted), idempotent: true } : failOrder('invalid_order');
+            ? { ok: true, value: cloneSession(persisted), idempotent: true } : failCancel('invalid_order');
         }
-        if (persisted.revision !== expectedRevision) return failOrder('stale_revision');
+        // Terminalizing BEYOND certified history could bury an unresolved
+        // trigger inside `(F, K]` forever, because CANCELLED is final. The
+        // caller must certify through K first.
+        if (progress.cursorUtcMs > persisted.pendingOrderFrontierUtcMs) {
+          return failCancel('frontier_unresolved', 'Pending history is not resolved through the cancellation instant.');
+        }
+        if (persisted.revision !== expectedRevision) return failCancel('stale_revision');
         let next: BacktestSession;
         try { next = appendPendingOrderCancelled(persisted, orderId, progress, updatedAt); }
-        catch { return failOrder('invalid_order'); }
+        catch (error) {
+          return failCancel(error instanceof Error && error.message === 'frontier_unresolved'
+            ? 'frontier_unresolved' : 'invalid_order');
+        }
         const nextEnvelope = { ...envelope, sessions: { ...envelope.sessions, [sessionId]: next } };
         const write = verifiedWrite(nextEnvelope);
         return write.ok ? { ok: true, value: cloneSession(write.value.sessions[sessionId]) } : write;

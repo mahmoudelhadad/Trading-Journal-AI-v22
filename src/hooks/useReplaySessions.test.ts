@@ -2,8 +2,9 @@ import React, { act, useSyncExternalStore } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated, appendPendingOrderFill,
-  createBacktestSession, workingPendingOrders, type PendingOrderFill, type PendingOrderPlacement,
+  advancePendingOrderFrontier, appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated,
+  appendPendingOrderFill, createBacktestSession, projectBacktestSession, validateBacktestSession,
+  workingPendingOrders, type PendingOrderFill, type PendingOrderPlacement,
 } from '@calculations/backtestSession.js';
 import { submitReplayEntryIntent } from '@components/replay/ReplayTradingPanel.js';
 import {
@@ -15,8 +16,8 @@ import { UserStorageProvider } from '@contexts/UserStorageContext.js';
 import { createUserStorageScope, type RawStorage, type UserStorageScope } from '@services/storageNamespace.js';
 import {
   BACKTEST_SESSIONS_STORAGE_KEY, createBacktestSessionRepository,
-  type BacktestPendingFillResult, type BacktestPendingOrderCommands, type BacktestPendingOrderResult,
-  type BacktestSessionRepository, type BacktestRepositoryResult,
+  type BacktestPendingCancelResult, type BacktestPendingFillResult, type BacktestPendingOrderCommands,
+  type BacktestPendingPlaceResult, type BacktestSessionRepository, type BacktestRepositoryResult,
 } from '@services/backtestSessionRepository.js';
 import type { ForwardResolution, ForwardResolver, ReplayRuntime } from '@services/replayRuntime.js';
 import { createReplayRuntime } from '@services/replayRuntime.js';
@@ -179,6 +180,10 @@ class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderC
   fillQueue: Array<Promise<BacktestPendingFillResult>> = [];
   /** Runs INSIDE the fill command, so a concurrent writer can be simulated mid-flight. */
   fillHook: ((command: PendingOrderFill) => void) | undefined = undefined;
+  frontierCalls: Array<{ sessionId: string; expectedRevision: number; targetUtcMs: number }> = [];
+  frontierQueue: Array<Promise<BacktestRepositoryResult<BacktestSession>>> = [];
+  /** Runs INSIDE the frontier command, so a concurrent writer can be simulated mid-flight. */
+  frontierHook: ((targetUtcMs: number) => void) | undefined = undefined;
 
   constructor(sessions: BacktestSession[]) { this.sessions = clone(sessions); }
 
@@ -216,15 +221,34 @@ class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderC
     this.replace(next); return { ok: true as const, value: clone(next) };
   }
 
-  async placePendingOrder(sessionId: string, _expectedRevision: number, order: PendingOrderPlacement, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingOrderResult> {
+  async placePendingOrder(sessionId: string, _expectedRevision: number, order: PendingOrderPlacement, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingPlaceResult> {
     const current = this.sessions.find((item) => item.sessionId === sessionId)!;
     const next = appendPendingOrderCreated(current, order, progress, updatedAt);
     this.replace(next); return { ok: true as const, value: clone(next) };
   }
 
-  async cancelPendingOrder(sessionId: string, _expectedRevision: number, orderId: string, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingOrderResult> {
+  async cancelPendingOrder(sessionId: string, _expectedRevision: number, orderId: string, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingCancelResult> {
     const current = this.sessions.find((item) => item.sessionId === sessionId)!;
     const next = appendPendingOrderCancelled(current, orderId, progress, updatedAt);
+    this.replace(next); return { ok: true as const, value: clone(next) };
+  }
+
+  async advancePendingOrderFrontier(sessionId: string, expectedRevision: number, targetUtcMs: number): Promise<BacktestRepositoryResult<BacktestSession>> {
+    this.frontierCalls.push({ sessionId, expectedRevision, targetUtcMs });
+    const hook = this.frontierHook; if (hook !== undefined) hook(targetUtcMs);
+    const queued = this.frontierQueue.shift(); if (queued) return queued;
+    const current = this.sessions.find((item) => item.sessionId === sessionId)!;
+    // The idempotent path the real command decides ahead of its revision and
+    // status checks: no write, no revision bump.
+    if (current.pendingOrderFrontierUtcMs >= targetUtcMs) {
+      return { ok: true as const, value: clone(current), idempotent: true };
+    }
+    // STATUS BEFORE REVISION, exactly as the real command orders them. Without
+    // this a concurrent completion could only ever surface as 'stale_revision'
+    // here, and the controller's handling of the real code would go unexercised.
+    if (current.status === 'completed') return { ok: false as const, code: 'invalid_session' as const, message: 'Completed sessions are immutable.' };
+    if (current.revision !== expectedRevision) return { ok: false as const, code: 'stale_revision' as const, message: 'stale_revision' };
+    const next = advancePendingOrderFrontier(current, targetUtcMs);
     this.replace(next); return { ok: true as const, value: clone(next) };
   }
 
@@ -438,6 +462,16 @@ async function select(h: MountedHarness, sessionId = SID) {
   await h.setSnapshot({});
 }
 
+/** The durable session revision as the repository actually holds it. */
+function storedRevision(h: { repository: RepositoryStub }, sessionId = SID): number {
+  return h.repository.sessions.find((item) => item.sessionId === sessionId)!.revision;
+}
+
+/** The durable certification frontier as the repository actually holds it. */
+function storedFrontier(h: { repository: RepositoryStub }, sessionId = SID): number {
+  return h.repository.sessions.find((item) => item.sessionId === sessionId)!.pendingOrderFrontierUtcMs;
+}
+
 async function startCheckpoint(h: MountedHarness, cursorUtcMs: number, pending: ReturnType<typeof deferred<BacktestRepositoryResult<BacktestSession>>>) {
   h.repository.saveQueue.push(pending.promise);
   await h.setSnapshot({ nowUtcMs: cursorUtcMs });
@@ -524,18 +558,18 @@ describe('mounted Replay session controller ordering', () => {
       expect([...storage.values.keys()]).toEqual([physicalKey]);
       const envelope = JSON.parse(storage.values.get(physicalKey)!);
       expect(envelope).toEqual({
-        schemaVersion: 2,
+        schemaVersion: 3,
         ownerUserId: OWNER_A,
         sessions: {
           [generatedSessionId]: expect.objectContaining({
-            schemaVersion: 2, sessionId: generatedSessionId, series: loadedSeries,
+            schemaVersion: 3, sessionId: generatedSessionId, series: loadedSeries,
             status: 'active', revision: 1, actions: [], orderEvents: [],
           }),
         },
       });
       expect(currentState.sessions).toHaveLength(1);
       expect(currentState.sessions[0]).toMatchObject({
-        schemaVersion: 2, sessionId: generatedSessionId, series: loadedSeries,
+        schemaVersion: 3, sessionId: generatedSessionId, series: loadedSeries,
         status: 'active', revision: 1, actions: [], orderEvents: [],
       });
       await act(async () => { await vi.advanceTimersByTimeAsync(REPLAY_CHECKPOINT_INTERVAL_MS * 2); });
@@ -2157,7 +2191,11 @@ describe('B2e-c3 — fresh repository authority', () => {
 
     expect(outcome).toEqual({ kind: 'proceed' });
     expect(h.repository.fillCalls).toHaveLength(0);
-    expect(reader.reads).toHaveLength(0);
+    // B2e-c4 supersedes the released zero-read expectation. A terminal order
+    // means nothing is working, but the interval may still contain canonical
+    // closes crossed without certification, and proceeding past them requires
+    // proving one way or the other through the canonical reader.
+    expect(reader.reads.length).toBeGreaterThan(0);
     await h.unmount();
   });
 
@@ -2193,10 +2231,16 @@ describe('B2e-c3 — working-order scan', () => {
     expect(first).toEqual({ kind: 'proceed' });
     expect(second).toEqual({ kind: 'proceed' });
     expect(h.repository.fillCalls).toHaveLength(0);
-    // First observation is floored at CREATED; afterwards the controller's own
-    // watermark makes the scan incremental.
+    // B2e-c4: the certification floor is the DURABLE frontier, not the
+    // controller's in-memory watermark. The order was created at T0 with the
+    // frontier still there, so the first scan floors at `max(F, C) = T0`.
     expect(reader.reads[0].fromUtcMs).toBe(T0 - 60_000 + 1);
-    expect(reader.reads[1].fromUtcMs).toBe(T0 + 120_000 - 60_000 + 1);
+    // Certifying the first interval raised the frontier to its target, so the
+    // SECOND movement scans only the newly uncertified remainder.
+    expect(h.repository.frontierCalls.map((call) => call.targetUtcMs)).toEqual([T0 + 120_000, T0 + 180_000]);
+    const secondScan = reader.reads.find((read, index) => index > 0 && read.fromUtcMs === T0 + 120_000 - 60_000 + 1);
+    expect(secondScan, 'the second movement scans from the advanced frontier').toBeDefined();
+    expect(storedFrontier(h)).toBe(T0 + 180_000);
     await h.unmount();
   });
 
@@ -2707,6 +2751,323 @@ describe('B2e-c3 — scan watermarks are session-scoped authority', () => {
     expect(again).toEqual({ kind: 'proceed' });
     expect(reader.reads[readsBefore].fromUtcMs).toBe(T0 + 120_000 - 60_000 + 1);
     expect(h.repository.fillCalls).toHaveLength(0);
+    await h.unmount();
+  });
+});
+
+describe('B2e-c4 — canonical-opportunity certification', () => {
+  /**
+   * The interval crosses a canonical close, so the movement crossed a real
+   * trigger opportunity and may not publish until that is durably certified.
+   */
+  it('certifies before publishing when the interval crosses a canonical close', async () => {
+    const reader = barReader(PENDING_BARS);
+    const h = await mountController([session()], new RepositoryStub([session()]), async () => reader);
+    await select(h);
+
+    let outcome!: ForwardResolution;
+    await act(async () => { outcome = await h.runtime.resolveForward(T0, T0 + 120_000); });
+
+    expect(outcome).toEqual({ kind: 'proceed' });
+    expect(h.repository.frontierCalls.map((call) => call.targetUtcMs)).toEqual([T0 + 120_000]);
+    expect(storedFrontier(h)).toBe(T0 + 120_000);
+    await h.unmount();
+  });
+
+  /**
+   * THE SAFE OPPORTUNITY-COMMUTING INTERLEAVING.
+   *
+   * A sub-bar movement that crosses no canonical close crosses no trigger
+   * opportunity, so it needs no durable ordering against a concurrent CREATE:
+   * an order placed anywhere inside it has every earlier close temporally
+   * ineligible and every later close still ahead of it. This is NOT a
+   * linearization of the raw cursor movement, and asserting zero writes is the
+   * whole point — restoring a raw-cursor fence here would make it fail.
+   */
+  it('publishes a sub-bar movement with zero frontier writes, and a CREATE inside it stays safe', async () => {
+    const reader = barReader(PENDING_BARS);
+    // The frontier already stands at the last crossed close, so `(F, B]` below
+    // holds no canonical close at all.
+    const certified = { ...session(), pendingOrderFrontierUtcMs: T0 + 60_000 };
+    const h = await mountController([certified], new RepositoryStub([certified]), async () => reader);
+    await select(h);
+    const writesBefore = h.repository.frontierCalls.length;
+
+    let outcome!: ForwardResolution;
+    await act(async () => { outcome = await h.runtime.resolveForward(T0 + 70_000, T0 + 100_000); });
+
+    expect(outcome).toEqual({ kind: 'proceed' });
+    expect(h.repository.frontierCalls).toHaveLength(writesBefore);
+    expect(storedFrontier(h)).toBe(T0 + 60_000);
+
+    // A CREATE landing inside that interval — after the no-close proof and
+    // before the target would publish — is admitted, because C >= F.
+    const placed = await h.repository.placePendingOrder(
+      SID, storedRevision(h), { orderId: OID, type: 'buy_limit', price: ORDER_PRICE, quantity: 1 },
+      { cursorUtcMs: T0 + 80_000, displayTimeframe: '1m', speed: 1 }, ISO,
+    );
+    expect(placed.ok).toBe(true);
+    // Nothing was skipped: there is no canonical close in `(80s, 100s]` for it
+    // to have missed, and the next movement that does cross one resolves it.
+    await h.unmount();
+  });
+
+  it('skips certification entirely when the target is already inside the frontier', async () => {
+    const reader = barReader(PENDING_BARS);
+    const certified = { ...session(), pendingOrderFrontierUtcMs: T0 + 600_000 };
+    const h = await mountController([certified], new RepositoryStub([certified]), async () => reader);
+    await select(h);
+    const readsBefore = reader.reads.length;
+
+    let outcome!: ForwardResolution;
+    await act(async () => { outcome = await h.runtime.resolveForward(T0, T0 + 120_000); });
+
+    expect(outcome).toEqual({ kind: 'proceed' });
+    // Already-certified history needs neither a reader query nor a write.
+    expect(reader.reads).toHaveLength(readsBefore);
+    expect(h.repository.frontierCalls).toHaveLength(0);
+    await h.unmount();
+  });
+
+  /**
+   * CREATE WINS. Its write moves the revision, so the frontier command this
+   * movement had planned is stale. The controller must not retry it blindly:
+   * it re-reads, discovers the working order, and scans it before anything is
+   * allowed to publish.
+   */
+  it('reclassifies and scans when a CREATE wins the lock before the frontier write', async () => {
+    const reader = barReader(PENDING_BARS);
+    const h = await mountController([session()], new RepositoryStub([session()]), async () => reader);
+    await select(h);
+    // The concurrent CREATE lands between this movement's classification and
+    // its certification write.
+    h.repository.frontierHook = () => {
+      h.repository.replace(orderSession());
+      h.repository.frontierHook = undefined;
+    };
+
+    let outcome!: ForwardResolution;
+    await act(async () => { outcome = await h.runtime.resolveForward(T0, T0 + 120_000); });
+
+    // The order existed from T0 and its trigger lies inside the interval, so
+    // the movement settles at that execution rather than publishing past it.
+    expect(outcome).toEqual({ kind: 'settled', cursorUtcMs: TRIGGER_UTC_MS });
+    expect(h.repository.fillCalls).toHaveLength(1);
+    await h.unmount();
+  });
+
+  /**
+   * A satisfied frontier postcondition proves the FRONTIER and nothing else.
+   * These two pin that it can never authorize publication on its own.
+   */
+  it('settles on a durable fill discovered only after the frontier reported success', async () => {
+    const reader = barReader(FLAT_BARS);
+    const h = await mountController([session()], new RepositoryStub([session()]), async () => reader);
+    await select(h);
+    h.repository.frontierHook = () => {
+      // Another writer certified further AND committed a fill inside `(A,B]`.
+      h.repository.replace({ ...remotelyFilledSession(), pendingOrderFrontierUtcMs: T0 + 600_000 });
+      h.repository.frontierHook = undefined;
+    };
+
+    let outcome!: ForwardResolution;
+    await act(async () => { outcome = await h.runtime.resolveForward(T0, T0 + 120_000); });
+
+    expect(outcome).toEqual({ kind: 'settled', cursorUtcMs: TRIGGER_UTC_MS });
+    await h.unmount();
+  });
+
+  it('never proceeds on the frontier alone when authority moved without a revision change', async () => {
+    const reader = barReader(PENDING_BARS);
+    const h = await mountController([session()], new RepositoryStub([session()]), async () => reader);
+    await select(h);
+    // Selection authority moves WITHOUT the session bytes changing at all, so a
+    // rule keyed on revision inequality would sail straight past it.
+    h.repository.frontierHook = () => {
+      void h.state().leaveSession();
+      h.repository.frontierHook = undefined;
+    };
+
+    let outcome!: ForwardResolution;
+    await act(async () => { outcome = await h.runtime.resolveForward(T0, T0 + 120_000); });
+
+    expect(outcome).toEqual({ kind: 'abort' });
+    await h.unmount();
+  });
+
+  /**
+   * The certification floor is the DURABLE frontier, never the in-memory scan
+   * watermark. A watermark standing ABOVE the frontier would silently skip
+   * `(F, watermark]` and lose a trigger nobody ever certified.
+   */
+  it('scans a working order from the durable frontier, not from a higher watermark', async () => {
+    const reader = barReader(PENDING_BARS);
+    // Created far back, with the frontier still at its creation instant.
+    const stored = orderSessionAt(SID, T0 - 60_000, T0 - 60_000, ORDER_PRICE);
+    const h = await mountController([stored], new RepositoryStub([stored]), async () => reader);
+    await select(h);
+
+    let outcome!: ForwardResolution;
+    await act(async () => { outcome = await h.runtime.resolveForward(T0 + 120_000, T0 + 180_000); });
+
+    // The scan floors at the frontier `T0 - 60_000`, so the earlier trigger at
+    // T0 + 60_000 is found even though the movement itself starts after it.
+    expect(reader.reads[0].fromUtcMs).toBe(T0 - 60_000 - 60_000 + 1);
+    expect(h.repository.fillCalls).toHaveLength(1);
+    // The execution is canonically true and is committed, but it lies before
+    // the interval, so the movement aborts rather than inventing a rewind.
+    expect(outcome).toEqual({ kind: 'abort' });
+    await h.unmount();
+  });
+
+  it('resumes a stored cursor behind the frontier without teleporting or lowering it', async () => {
+    const reader = barReader(PENDING_BARS);
+    // A frontier committed before a publication that then failed, leaving the
+    // durable cursor behind it. Both facts are legitimate and must survive.
+    const stored = { ...session(), cursorUtcMs: T0, pendingOrderFrontierUtcMs: T0 + 600_000 };
+    const h = await mountController([stored], new RepositoryStub([stored]), async () => reader);
+    await select(h);
+
+    expect(h.state().activeSession?.cursorUtcMs).toBe(T0);
+    expect(h.state().activeSession?.pendingOrderFrontierUtcMs).toBe(T0 + 600_000);
+    expect(h.repository.frontierCalls).toHaveLength(0);
+    // Re-crossing already-certified history writes nothing.
+    let outcome!: ForwardResolution;
+    await act(async () => { outcome = await h.runtime.resolveForward(T0, T0 + 120_000); });
+    expect(outcome).toEqual({ kind: 'proceed' });
+    expect(h.repository.frontierCalls).toHaveLength(0);
+    expect(storedFrontier(h)).toBe(T0 + 600_000);
+    await h.unmount();
+  });
+
+  it('aborts without publishing when certification cannot be established', async () => {
+    const reader = barReader(PENDING_BARS);
+    const h = await mountController([session()], new RepositoryStub([session()]), async () => reader);
+    await select(h);
+    h.repository.frontierQueue.push(Promise.resolve({ ok: false, code: 'outcome_unknown', message: 'unknown' }));
+    h.repository.frontierQueue.push(Promise.resolve({ ok: false, code: 'outcome_unknown', message: 'unknown' }));
+
+    let outcome!: ForwardResolution;
+    await act(async () => { outcome = await h.runtime.resolveForward(T0, T0 + 120_000); });
+
+    // Ambiguity twice over is never resolved into a publication.
+    expect(outcome).toEqual({ kind: 'abort' });
+    expect(storedFrontier(h)).toBe(T0);
+    await h.unmount();
+  });
+});
+
+/**
+ * B2e-c4 — a session another writer COMPLETES mid-movement.
+ *
+ * Completion is a legitimate concurrent transition, not damage. The frontier
+ * command truthfully refuses to certify a completed session, and the controller
+ * must read that as "re-classify me", never as a hard failure: a completed
+ * session stays navigable, and a durable fill inside the interval still wins.
+ */
+describe('B2e-c4 — concurrent completion during certification', () => {
+  /** Completes the stored session exactly once, from inside the frontier command. */
+  const completeMidFlight = (h: { repository: RepositoryStub }, extra: Partial<BacktestSession> = {}) => {
+    h.repository.frontierHook = () => {
+      const current = h.repository.sessions.find((item) => item.sessionId === SID)!;
+      h.repository.replace({ ...current, ...extra, status: 'completed', revision: current.revision + 1 });
+      h.repository.frontierHook = undefined;
+    };
+  };
+
+  it('proceeds through an inert completed session instead of safety-blocking', async () => {
+    const reader = barReader(PENDING_BARS);
+    const h = await mountController([session()], new RepositoryStub([session()]), async () => reader);
+    await select(h);
+    // Classification saw an ACTIVE order-free session and a crossed canonical
+    // close, so certification is required — and the completion lands first.
+    completeMidFlight(h);
+
+    let outcome!: ForwardResolution;
+    await act(async () => { outcome = await h.runtime.resolveForward(T0, T0 + 120_000); });
+
+    // The refused certification is reclassified, not reported as damage. A
+    // completed session can hold no working order and can never acquire one, so
+    // there is nothing left to certify and navigation continues.
+    expect(outcome).toEqual({ kind: 'proceed' });
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(h.state().error).toBeNull();
+    // Exactly one certification attempt: the reclassification must not retry it.
+    expect(h.repository.frontierCalls).toHaveLength(1);
+    expect(storedFrontier(h)).toBe(T0);
+    await h.unmount();
+  });
+
+  /**
+   * A session that is genuinely COMPLETED and still carries its durable pending
+   * fill at `TRIGGER_UTC_MS`.
+   *
+   * Built the only way the domain actually permits: the pending fill opens the
+   * position, a closing Exit returns it to flat, and only THEN does completion
+   * apply — mirroring the repository's own completion transform. Forcing
+   * `status: 'completed'` onto the still-open filled session would produce bytes
+   * the reader rejects outright, so the race would never be reachable.
+   */
+  const completedWithDurableFill = (): BacktestSession => {
+    const filled = remotelyFilledSession();
+    const exitUtcMs = TRIGGER_UTC_MS + 60_000;
+    const closed = appendBacktestAction(filled, {
+      actionVersion: 1, actionId: '88888888-8888-4888-8888-888888888888',
+      tradeId: '77777777-7777-4777-8777-777777777777', sessionId: SID, sequence: 2, kind: 'exit', quantity: 1,
+      fill: {
+        decisionUtcMs: exitUtcMs, sourceBarStartUtcMs: TRIGGER_UTC_MS,
+        sourceBarCloseUtcMs: exitUtcMs, price: 150, basis: 'revealed_1m_close',
+      },
+      clientCreatedAt: ISO,
+    }, { cursorUtcMs: exitUtcMs, displayTimeframe: '1m', speed: 1 }, '2026-08-14T12:04:00.000Z');
+    // The released completion transform, applied to a session that is genuinely
+    // flat and whose cursor is not behind the canonical high-water.
+    return {
+      ...closed, cursorUtcMs: exitUtcMs, status: 'completed',
+      revision: closed.revision + 1, updatedAt: '2026-08-14T12:05:00.000Z',
+    };
+  };
+
+  it('still settles on a durable fill when the completed session contains one', async () => {
+    const reader = barReader(PENDING_BARS);
+    const h = await mountController([session()], new RepositoryStub([session()]), async () => reader);
+    await select(h);
+    const completed = completedWithDurableFill();
+    // The fixture must be a state production could actually return: the reader
+    // validates every stored session, so an unreachable one would prove nothing.
+    expect(validateBacktestSession(completed)).toBe(true);
+    expect(projectBacktestSession(completed, Number.MAX_SAFE_INTEGER).openAggregate).toBeNull();
+    // ...and it still carries the durable fill this movement must settle on.
+    expect(earliestPendingFillDecisionUtcMs(completed, T0, T0 + 120_000)).toBe(TRIGGER_UTC_MS);
+
+    // The same race, but the winning writer's session also carries that fill.
+    h.repository.frontierHook = () => {
+      h.repository.replace(completed);
+      h.repository.frontierHook = undefined;
+    };
+
+    let outcome!: ForwardResolution;
+    await act(async () => { outcome = await h.runtime.resolveForward(T0, T0 + 120_000); });
+
+    // Completed status must NOT short-circuit durable-fill precedence: the
+    // execution the shared session already contains still settles the interval.
+    expect(outcome).toEqual({ kind: 'settled', cursorUtcMs: TRIGGER_UTC_MS });
+    expect(h.state().safetyBlocked).toBe(false);
+    await h.unmount();
+  });
+
+  it('keeps failing closed on results that are genuinely not reclassifiable', async () => {
+    const reader = barReader(PENDING_BARS);
+    const h = await mountController([session()], new RepositoryStub([session()]), async () => reader);
+    await select(h);
+    // Damaged storage is not a race and must never be reclassified away.
+    h.repository.frontierQueue.push(Promise.resolve({ ok: false, code: 'corrupt', message: 'corrupt' }));
+
+    let outcome!: ForwardResolution;
+    await act(async () => { outcome = await h.runtime.resolveForward(T0, T0 + 120_000); });
+
+    expect(outcome).toEqual({ kind: 'abort' });
+    expect(h.state().safetyBlocked).toBe(true);
     await h.unmount();
   });
 });

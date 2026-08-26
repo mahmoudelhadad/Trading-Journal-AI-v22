@@ -209,7 +209,7 @@ describe('BacktestSessionRepository', () => {
   it('preserves and reports malformed, unknown-schema, and owner-mismatched raw bytes', async () => {
     for (const [raw, code] of [
       ['{broken', 'corrupt'],
-      [JSON.stringify({ schemaVersion: 3, ownerUserId: OWNER, sessions: {} }), 'unsupported_schema'],
+      [JSON.stringify({ schemaVersion: 4, ownerUserId: OWNER, sessions: {} }), 'unsupported_schema'],
       [JSON.stringify({ schemaVersion: 1, ownerUserId: OTHER, sessions: {} }), 'owner_mismatch'],
     ] as const) {
       const h = setup(); h.storage.values.set(h.key, raw);
@@ -489,7 +489,7 @@ describe('Released v1.8.0 repository characterization (B2c Phase 0)', () => {
     expect(listed.ok).toBe(true);
     if (!listed.ok) return;
     const reloaded = listed.value[0];
-    expect(reloaded.schemaVersion).toBe(2);
+    expect(reloaded.schemaVersion).toBe(3);
     expect(reloaded.orderEvents).toEqual([]);
     expect(reloaded.actions.map((entry) => entry.actionVersion)).toEqual([1, 1]);
     expect(reloaded.actions).toEqual(JSON.parse(JSON.stringify(scaleIn)));
@@ -552,7 +552,7 @@ describe('B2c Phase 2 — repository accepts legal scaled histories unchanged', 
     if (!listed.ok) return;
     expect(listed.value[0]).toEqual(final.value);
     const envelope = JSON.parse(h.storage.values.get(h.key)!);
-    expect(envelope.schemaVersion).toBe(2);
+    expect(envelope.schemaVersion).toBe(3);
     expect(Object.keys(envelope).sort()).toEqual(['ownerUserId', 'schemaVersion', 'sessions']);
     expect(envelope.sessions[SID].actions.map((entry: BacktestAction) => entry.actionVersion)).toEqual([1, 1, 1, 1]);
 
@@ -950,7 +950,7 @@ describe('B2e-b1 — versioned reader', () => {
     const listed = await h.repository.listSessions();
     expect(listed.ok).toBe(true);
     if (!listed.ok) return;
-    expect(listed.value[0].schemaVersion).toBe(2);
+    expect(listed.value[0].schemaVersion).toBe(3);
     expect(listed.value[0].orderEvents).toEqual([]);
     // Representation only: every released trading fact survives untouched.
     expect(listed.value[0].revision).toBe(2);
@@ -1005,7 +1005,7 @@ describe('B2e-b1 — versioned reader', () => {
   });
 
   it('classifies an unknown version as unsupported and a versionless root as corrupt', async () => {
-    for (const [schemaVersion, code] of [[3, 'unsupported_schema'], [0, 'unsupported_schema'],
+    for (const [schemaVersion, code] of [[4, 'unsupported_schema'], [0, 'unsupported_schema'],
       ['2', 'corrupt'], [undefined, 'corrupt']] as const) {
       const h = setup();
       // An unknown version is reported before its key set is judged, so a future
@@ -1046,10 +1046,10 @@ describe('B2e-b1 — first mutation upgrades the whole envelope', () => {
     expect(saved.ok).toBe(true);
 
     const envelope = JSON.parse(h.storage.values.get(h.key)!);
-    expect(envelope.schemaVersion).toBe(2);
+    expect(envelope.schemaVersion).toBe(3);
     expect(Object.keys(envelope).sort()).toEqual(['ownerUserId', 'schemaVersion', 'sessions']);
     for (const stored of Object.values<Record<string, unknown>>(envelope.sessions)) {
-      expect(stored.schemaVersion).toBe(2);
+      expect(stored.schemaVersion).toBe(3);
       expect(stored.orderEvents).toEqual([]);
     }
     // Only the mutated session advances; representation upgrade is not a change.
@@ -1062,7 +1062,7 @@ describe('B2e-b1 — first mutation upgrades the whole envelope', () => {
     const h = setup();
     expect((await h.repository.createSession(makeSession())).ok).toBe(true);
     const envelope = JSON.parse(h.storage.values.get(h.key)!);
-    expect(envelope.schemaVersion).toBe(2);
+    expect(envelope.schemaVersion).toBe(3);
     expect(envelope.sessions[SID].orderEvents).toEqual([]);
   });
 
@@ -1071,9 +1071,9 @@ describe('B2e-b1 — first mutation upgrades the whole envelope', () => {
     h.storage.values.set(h.key, legacyV1Envelope({ [OTHER_SID]: legacyV1Session({ sessionId: OTHER_SID, actions: [] }) }));
     expect((await h.repository.createSession(makeSession())).ok).toBe(true);
     const envelope = JSON.parse(h.storage.values.get(h.key)!);
-    expect(envelope.schemaVersion).toBe(2);
+    expect(envelope.schemaVersion).toBe(3);
     expect(Object.keys(envelope.sessions).sort()).toEqual([SID, OTHER_SID].sort());
-    for (const stored of Object.values<Record<string, unknown>>(envelope.sessions)) expect(stored.schemaVersion).toBe(2);
+    for (const stored of Object.values<Record<string, unknown>>(envelope.sessions)) expect(stored.schemaVersion).toBe(3);
   });
 });
 
@@ -1106,14 +1106,14 @@ describe('B2e-b1 — cross-bundle storage contract', () => {
     expect(BACKTEST_SESSIONS_LOCK_NAME).toBe('trading-journal-ai-backtest-sessions:mutation:v1');
   });
 
-  it('stamps envelope schemaVersion 2 so a v1-only bundle fails closed on it', async () => {
+  it('stamps envelope schemaVersion 3 so a v1/v2-only bundle fails closed on it', async () => {
     const h = setup();
     expect((await h.repository.createSession(makeSession())).ok).toBe(true);
     const stored = JSON.parse(h.storage.values.get(h.key)!);
     // A released v1 bundle rejects any envelope whose version is not 1, before
     // it inspects a session and before it can write.
     expect(stored.schemaVersion).not.toBe(1);
-    expect(stored.schemaVersion).toBe(2);
+    expect(stored.schemaVersion).toBe(3);
   });
 });
 
@@ -1166,9 +1166,14 @@ describe('B2e-b2 — repository place command', () => {
     const h = await withWorkingOrder(setup());
     expect(await h.repository.placePendingOrder(SID, 2, order({ orderId: OID_2 }), progress(), ISO))
       .toMatchObject({ ok: false, code: 'invalid_order' });
-    // Rewound under the COMBINED authority: this session has no actions at all.
+    // B2e-c4 supersedes the released code for this one case. The cursor is both
+    // rewound under the combined authority AND behind the certified frontier,
+    // and the repository decides the frontier BEFORE the revision check, so the
+    // narrower, more specific placement code is what the caller sees. It is not
+    // 'stale_revision' — the revision matches exactly — and not 'invalid_order',
+    // because the order's own terms are perfectly valid.
     expect(await h.repository.placePendingOrder(SID, 2, order({ orderId: OID_2 }), progress(T0 - 60_000), ISO))
-      .toMatchObject({ ok: false, code: 'invalid_order' });
+      .toMatchObject({ ok: false, code: 'behind_frontier' });
     expect(storedSession(h).revision).toBe(2);
 
     const open = setup();
@@ -1247,8 +1252,12 @@ describe('B2e-b2 — repository place command', () => {
 describe('B2e-b2 — repository cancel command', () => {
   it('appends one CANCELLED event, one revision and the supplied progress', async () => {
     const h = await withWorkingOrder(setup());
-    const cancelled = await h.repository.cancelPendingOrder(SID, 2, OID, progress(T0 + 60_000), '2026-08-14T12:06:00.000Z');
-    expect(cancelled.ok && cancelled.value.revision).toBe(3);
+    // B2e-c4: terminalizing forward of the frontier must be certified first, so
+    // the caller advances it through the cancellation instant and only then
+    // cancels. Both writes are ordinary revisions of the same session.
+    expect((await h.repository.advancePendingOrderFrontier(SID, 2, T0 + 60_000)).ok).toBe(true);
+    const cancelled = await h.repository.cancelPendingOrder(SID, 3, OID, progress(T0 + 60_000), '2026-08-14T12:06:00.000Z');
+    expect(cancelled.ok && cancelled.value.revision).toBe(4);
     const stored = storedSession(h);
     expect(stored.orderEvents).toEqual([
       { kind: 'created', orderId: OID, eventUtcMs: T0, type: 'buy_stop', price: 100.25, quantity: 2 },
@@ -1284,34 +1293,39 @@ describe('B2e-b2 — repository cancel command', () => {
 
   it('recovers an outcome_unknown cancel retry only at its own captured cursor', async () => {
     const h = await withWorkingOrder(setup());
+    // Certify through the cancellation instant first, so the cancel itself is
+    // eligible and this test measures recovery ordering rather than the fence.
+    expect((await h.repository.advancePendingOrderFrontier(SID, 2, T0 + 120_000)).ok).toBe(true);
     const original = h.storage.getItem.bind(h.storage);
     let reads = 0;
     h.storage.getItem = (key: string) => { reads += 1; if (reads === 2) throw new Error('read'); return original(key); };
-    expect(await h.repository.cancelPendingOrder(SID, 2, OID, progress(T0 + 60_000), ISO))
+    expect(await h.repository.cancelPendingOrder(SID, 3, OID, progress(T0 + 60_000), ISO))
       .toMatchObject({ ok: false, code: 'outcome_unknown' });
     h.storage.getItem = original;
-    expect(storedSession(h).revision).toBe(3);
+    expect(storedSession(h).revision).toBe(4);
     const writes = h.storage.writes;
 
     // Recovery precedes the revision check, exactly as for place.
-    const retry = await h.repository.cancelPendingOrder(SID, 2, OID, progress(T0 + 60_000), ISO);
+    const retry = await h.repository.cancelPendingOrder(SID, 3, OID, progress(T0 + 60_000), ISO);
     expect(retry).toMatchObject({ ok: true, idempotent: true });
     expect(h.storage.writes).toBe(writes);
-    expect(storedSession(h).revision).toBe(3);
+    expect(storedSession(h).revision).toBe(4);
     expect(storedSession(h).orderEvents).toHaveLength(2);
 
     // A cancellation that exists at ANOTHER instant is a different outcome and
-    // is never reported as this caller's success.
-    expect(await h.repository.cancelPendingOrder(SID, 3, OID, progress(T0 + 120_000), ISO))
+    // is never reported as this caller's success. Recovery classification still
+    // precedes the frontier guard, so this is 'invalid_order' rather than
+    // anything the frontier has to say.
+    expect(await h.repository.cancelPendingOrder(SID, 4, OID, progress(T0 + 120_000), ISO))
       .toMatchObject({ ok: false, code: 'invalid_order' });
-    expect(storedSession(h).revision).toBe(3);
+    expect(storedSession(h).revision).toBe(4);
 
     // The same non-matching terminal, now with a STALE revision too: the
-    // terminal-state determination precedes the revision check, exactly as the
-    // exact-retry recognition above does.
+    // terminal-state determination precedes both the frontier guard and the
+    // revision check, exactly as the exact-retry recognition above does.
     expect(await h.repository.cancelPendingOrder(SID, 2, OID, progress(T0 + 120_000), ISO))
       .toMatchObject({ ok: false, code: 'invalid_order' });
-    expect(storedSession(h).revision).toBe(3);
+    expect(storedSession(h).revision).toBe(4);
   });
 
   it('rejects mismatched and unknown cancels on a completed session, while honouring an exact recovery', async () => {
@@ -1741,5 +1755,214 @@ describe('B2e-b3 — repository pending fill command', () => {
     expect(await h.repository.completeSession(SID, 3, progress(FILL_BAR_CLOSE), ISO))
       .toMatchObject({ ok: false, code: 'invalid_session' });
     expect(storedSession(h).revision).toBe(3);
+  });
+});
+
+describe('B2e-c4 — frontier command', () => {
+  it('advances once, bumping the CAS token while preserving recency and every other field', async () => {
+    const h = setup();
+    await h.repository.createSession(makeSession());
+    const before = storedSession(h);
+    const advanced = await h.repository.advancePendingOrderFrontier(SID, 1, T0 + 120_000);
+    expect(advanced).toMatchObject({ ok: true });
+    const after = storedSession(h);
+    expect(after.pendingOrderFrontierUtcMs).toBe(T0 + 120_000);
+    // revision moves because these bytes changed and a concurrent writer must
+    // be able to detect that; updatedAt does NOT, because background
+    // certification is not user-visible content recency.
+    expect(after.revision).toBe(before.revision + 1);
+    expect(after.updatedAt).toBe(before.updatedAt);
+    // Nothing else moves: no cursor, no action, no order event, no sequence.
+    expect(after.cursorUtcMs).toBe(before.cursorUtcMs);
+    expect(after.displayTimeframe).toBe(before.displayTimeframe);
+    expect(after.speed).toBe(before.speed);
+    expect(after.actions).toEqual(before.actions);
+    expect(after.orderEvents).toEqual(before.orderEvents);
+    expect(after.status).toBe(before.status);
+    expect(after.startedAtReplayUtcMs).toBe(before.startedAtReplayUtcMs);
+  });
+
+  it('is idempotent when the frontier already covers the target, with no write at all', async () => {
+    const h = setup();
+    await h.repository.createSession(makeSession());
+    expect((await h.repository.advancePendingOrderFrontier(SID, 1, T0 + 120_000)).ok).toBe(true);
+    const raw = h.storage.values.get(h.key);
+    const writes = h.storage.writes;
+
+    // Equal and lower targets are both already satisfied. The postcondition
+    // holds, so this is a truthful success — recovered from, not repeated.
+    for (const target of [T0 + 120_000, T0 + 60_000, 0]) {
+      const result = await h.repository.advancePendingOrderFrontier(SID, 999, target);
+      expect(result, String(target)).toMatchObject({ ok: true, idempotent: true });
+    }
+    // Decided BEFORE the revision check, so an ambiguous write that actually
+    // landed is still recognizable by a caller holding a stale revision.
+    expect(h.storage.writes).toBe(writes);
+    expect(h.storage.values.get(h.key)).toBe(raw);
+    expect(storedSession(h).revision).toBe(2);
+  });
+
+  it('rejects a real advance on a stale revision, a completed session and a bad target', async () => {
+    const h = setup();
+    await h.repository.createSession(makeSession());
+    const raw = h.storage.values.get(h.key);
+    expect(await h.repository.advancePendingOrderFrontier(SID, 99, T0 + 60_000))
+      .toMatchObject({ ok: false, code: 'stale_revision' });
+    for (const target of [-1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 2]) {
+      expect(await h.repository.advancePendingOrderFrontier(SID, 1, target), String(target))
+        .toMatchObject({ ok: false, code: 'invalid_session' });
+    }
+    expect(await h.repository.advancePendingOrderFrontier('11111111-1111-4111-8111-11111111ffff', 1, T0))
+      .toMatchObject({ ok: false, code: 'not_found' });
+    expect(h.storage.values.get(h.key)).toBe(raw);
+
+    expect((await h.repository.completeSession(SID, 1, progress(), ISO)).ok).toBe(true);
+    expect(await h.repository.advancePendingOrderFrontier(SID, 2, T0 + 60_000))
+      .toMatchObject({ ok: false, code: 'invalid_session' });
+  });
+});
+
+describe('B2e-c4 — placement admission and cancellation certification', () => {
+  it('refuses placement behind the frontier and admits it exactly at the frontier', async () => {
+    const h = setup();
+    await h.repository.createSession(makeSession());
+    expect((await h.repository.advancePendingOrderFrontier(SID, 1, T0 + 120_000)).ok).toBe(true);
+    const raw = h.storage.values.get(h.key);
+
+    // Behind: neither 'stale_revision' (the revision matches exactly) nor
+    // 'invalid_order' (these terms are canonical) would be truthful.
+    expect(await h.repository.placePendingOrder(SID, 2, order(), progress(T0 + 119_999), ISO))
+      .toMatchObject({ ok: false, code: 'behind_frontier' });
+    expect(h.storage.values.get(h.key)).toBe(raw);
+    expect(storedSession(h).orderEvents).toEqual([]);
+
+    // Exactly AT the frontier is legal, and the creation instant is stored as
+    // issued — never rebased forward to hide the conflict.
+    expect((await h.repository.placePendingOrder(SID, 2, order(), progress(T0 + 120_000), ISO)).ok).toBe(true);
+    expect(storedSession(h).orderEvents[0]).toMatchObject({ kind: 'created', eventUtcMs: T0 + 120_000 });
+  });
+
+  it('recovers an exact placement retry even after the frontier moved past its cursor', async () => {
+    const h = setup();
+    await h.repository.createSession(makeSession());
+    expect((await h.repository.placePendingOrder(SID, 1, order(), progress(), ISO)).ok).toBe(true);
+    // The order landed at T0; certification then carried the frontier well past
+    // it, which is exactly what a no-trigger scan of its lifetime does.
+    expect((await h.repository.advancePendingOrderFrontier(SID, 2, T0 + 600_000)).ok).toBe(true);
+    const raw = h.storage.values.get(h.key);
+
+    // A caller retrying an ambiguous placement must still be recognized: exact
+    // duplicate recovery is decided BEFORE the frontier guard and before the
+    // revision check, so a landed write is never re-reported as a conflict.
+    expect(await h.repository.placePendingOrder(SID, 1, order(), progress(), ISO))
+      .toMatchObject({ ok: true, idempotent: true });
+    expect(h.storage.values.get(h.key)).toBe(raw);
+    // A DIVERGENT command under the same id is still a collision, not a
+    // frontier verdict and never an idempotent success.
+    expect(await h.repository.placePendingOrder(SID, 1, order({ price: 100.5 }), progress(), ISO))
+      .toMatchObject({ ok: false, code: 'id_collision' });
+  });
+
+  it('refuses to terminalize a lifetime beyond the certified frontier', async () => {
+    const h = await withWorkingOrder(setup());
+    const raw = h.storage.values.get(h.key);
+    const writes = h.storage.writes;
+
+    // The order was created at T0 with the frontier still there, so the closes
+    // inside `(T0, T0+60s]` were never resolved. CANCELLED is terminal, so a
+    // bare cancellation there could bury a real trigger permanently.
+    expect(await h.repository.cancelPendingOrder(SID, 2, OID, progress(T0 + 60_000), ISO))
+      .toMatchObject({ ok: false, code: 'frontier_unresolved' });
+    expect(h.storage.writes).toBe(writes);
+    expect(h.storage.values.get(h.key)).toBe(raw);
+    expect(storedSession(h).orderEvents).toHaveLength(1);
+    expect(storedSession(h).revision).toBe(2);
+
+    // Certified through K, the very same command is eligible.
+    expect((await h.repository.advancePendingOrderFrontier(SID, 2, T0 + 60_000)).ok).toBe(true);
+    expect((await h.repository.cancelPendingOrder(SID, 3, OID, progress(T0 + 60_000), ISO)).ok).toBe(true);
+    expect(storedSession(h).orderEvents[1]).toMatchObject({ kind: 'cancelled', eventUtcMs: T0 + 60_000 });
+  });
+});
+
+describe('B2e-c4 — v1/v2/v3 byte language', () => {
+  const v2Session = (overrides: Record<string, unknown> = {}) => ({
+    schemaVersion: 2, sessionId: SID,
+    series: { root: 'NQ', expiryYear: 2026, expiryMonth: 9, timeframe: '1m' },
+    status: 'active', createdAt: ISO, updatedAt: V1_UPDATED_AT,
+    startedAtReplayUtcMs: T0, cursorUtcMs: T0, displayTimeframe: '1m', speed: 1,
+    revision: 1, actions: [], orderEvents: [], ...overrides,
+  });
+  const envelope = (sessions: Readonly<Record<string, unknown>>, schemaVersion: unknown) =>
+    JSON.stringify({ schemaVersion, ownerUserId: OWNER, sessions });
+
+  it('reads a v2 envelope and upgrades it in memory without writing a byte', async () => {
+    const h = setup();
+    const raw = envelope({ [SID]: v2Session({ cursorUtcMs: T0 + 300_000 }) }, 2);
+    h.storage.values.set(h.key, raw);
+    const writes = h.storage.writes;
+
+    const listed = await h.repository.listSessions();
+    expect(listed.ok && listed.value[0].schemaVersion).toBe(3);
+    expect(listed.ok && listed.value[0].pendingOrderFrontierUtcMs).toBe(T0 + 300_000);
+    // Reading NEVER rewrites: the stored bytes are still exactly v2.
+    expect(h.storage.writes).toBe(writes);
+    expect(h.storage.values.get(h.key)).toBe(raw);
+  });
+
+  it('rewrites the WHOLE envelope as v3 on the first real mutation, from either legacy version', async () => {
+    for (const [version, session, revision] of [[1, legacyV1Session(), 2], [2, v2Session(), 1]] as const) {
+      const h = setup();
+      const other = '22222222-2222-4222-8222-222222222222';
+      h.storage.values.set(h.key, envelope({
+        [SID]: session, [other]: { ...session, sessionId: other, revision: 1, actions: [] },
+      }, version));
+
+      expect((await h.repository.saveProgress(SID, revision, progress(T0 + 60_000), '2026-08-14T12:09:00.000Z')).ok, String(version)).toBe(true);
+      const written = JSON.parse(h.storage.values.get(h.key)!);
+      expect(written.schemaVersion, String(version)).toBe(3);
+      expect(Object.keys(written).sort()).toEqual(['ownerUserId', 'schemaVersion', 'sessions']);
+      // EVERY session becomes exact v3 bytes, including the untouched one —
+      // whose revision and recency are preserved exactly as stored.
+      for (const stored of Object.values<Record<string, unknown>>(written.sessions)) {
+        expect(stored.schemaVersion, String(version)).toBe(3);
+        expect(typeof stored.pendingOrderFrontierUtcMs).toBe('number');
+      }
+      expect(written.sessions[other]).toMatchObject({ revision: 1, updatedAt: V1_UPDATED_AT, cursorUtcMs: T0, actions: [] });
+    }
+  });
+
+  it('never reinterprets malformed legacy bytes as the current language', async () => {
+    // A v2 record carrying a frontier is not v2, and a v3 record missing one is
+    // not v3. Each version is judged only in its own exact language.
+    for (const [version, session] of [
+      [2, v2Session({ pendingOrderFrontierUtcMs: T0 })],
+      [3, v2Session({ schemaVersion: 3 })],
+      [3, { ...v2Session({ schemaVersion: 3 }), pendingOrderFrontierUtcMs: -1 }],
+      [1, { ...legacyV1Session(), orderEvents: [] }],
+    ] as const) {
+      const h = setup();
+      h.storage.values.set(h.key, envelope({ [SID]: session }, version));
+      expect(await h.repository.listSessions(), JSON.stringify(session).slice(0, 40))
+        .toMatchObject({ ok: false, code: 'corrupt' });
+    }
+  });
+
+  it('fails a stale reader closed on v3 bytes rather than letting it clobber them', async () => {
+    const h = setup();
+    await h.repository.createSession(makeSession());
+    const v3Raw = h.storage.values.get(h.key)!;
+    // A bundle that predates v3 recognizes only its own versions, so the shared
+    // storage key and Web Lock leave it able to see the newer language and stop.
+    expect(JSON.parse(v3Raw).schemaVersion).toBe(3);
+    const stale = createBacktestSessionRepository(h.scope, {
+      runExclusive: async (_name, task) => task(),
+    });
+    // Same repository, but proving the reader's own contract: an unknown FUTURE
+    // version is unsupported rather than corrupt, so nothing overwrites it.
+    h.storage.values.set(h.key, envelope({}, 4));
+    expect(await stale.listSessions()).toMatchObject({ ok: false, code: 'unsupported_schema' });
+    expect(await stale.saveProgress(SID, 1, progress(), ISO)).toMatchObject({ ok: false, code: 'unsupported_schema' });
+    expect(h.storage.values.get(h.key)).toBe(envelope({}, 4));
   });
 });

@@ -4,7 +4,7 @@ import {
   canonicalActionEqual, createBacktestSession, projectBacktestSession, sameSessionSeries, validateInitialStop,
   workingPendingOrders, type PendingOrderFill,
 } from '@calculations/backtestSession.js';
-import { scanPendingOrderForward } from '@services/pendingOrderResolver.js';
+import { findLatestCanonicalClose, scanPendingOrderForward } from '@services/pendingOrderResolver.js';
 import {
   createBacktestSessionRepository, type BacktestPendingFillFailureCode,
   type BacktestPendingOrderCommands, type BacktestSessionRepository,
@@ -78,7 +78,15 @@ export interface ReplaySessionsState {
   recover(): Promise<void>;
 }
 
-const resultMessage = (code: BacktestPendingFillFailureCode) => ({
+/**
+ * Every code any Replay command can surface. The place and cancel surfaces are
+ * declared apart from the fill surface in the repository, so the union is
+ * restated here rather than inherited from one of them.
+ */
+type ReplayFailureCode =
+  | BacktestPendingFillFailureCode | 'behind_frontier' | 'frontier_unresolved';
+
+const resultMessage = (code: ReplayFailureCode) => ({
   stale_revision: 'This session changed in another tab. Reload the session before continuing.',
   outcome_unknown: 'The save outcome is unknown. Reload the session to resolve it safely.',
   id_collision: 'A saved action identity conflicts with this command. The session is safety-blocked.',
@@ -96,6 +104,8 @@ const resultMessage = (code: BacktestPendingFillFailureCode) => ({
   invalid_action: 'The simulated action is invalid.',
   invalid_order: 'The pending order is not valid for this command.',
   pending_trigger_mismatch: 'The pending order no longer resolves against the scanned bar.',
+  behind_frontier: 'The Replay cursor is behind resolved pending-order history.',
+  frontier_unresolved: 'Pending history is not resolved through that instant yet.',
 }[code] ?? code);
 
 export const REPLAY_CHECKPOINT_INTERVAL_MS = 1000;
@@ -171,10 +181,6 @@ export function earliestPendingFillDecisionUtcMs(
  * scope structural rather than a property of how ids happen to be minted.
  */
 type ScannedThrough = Map<string, Map<string, number>>;
-
-function scannedThroughUtcMs(scanned: ScannedThrough, sessionId: string, orderId: string): number | undefined {
-  return scanned.get(sessionId)?.get(orderId);
-}
 
 function recordScannedThrough(scanned: ScannedThrough, sessionId: string, orderId: string, cursorUtcMs: number): void {
   const perSession = scanned.get(sessionId) ?? new Map<string, number>();
@@ -323,7 +329,7 @@ export function useReplaySessions(
 
   // Reads the runtime through its ref so this stays identity-stable for the
   // hook's whole life; the forward resolver depends on it.
-  const hardFail = useCallback((code: BacktestPendingFillFailureCode, pendingRecovery: PendingRecovery | null = null) => {
+  const hardFail = useCallback((code: ReplayFailureCode, pendingRecovery: PendingRecovery | null = null) => {
     runtimeRef.current.pause();
     runtimeRef.current.setSessionSafetyBlock(true);
     setSafetyBlocked(true);
@@ -476,18 +482,28 @@ export function useReplaySessions(
    * publish straight past it. Local session state is never the authority for
    * whether an order exists; the repository is, and it is read HERE.
    *
-   * ── WHAT THIS DOES NOT ESTABLISH ───────────────────────────────
-   * A fresh read plus a creation-floored rescan does NOT linearize this
-   * movement against a pending-order CREATE committed by another tab AFTER the
-   * read and BEFORE c2 publishes the target: no such ordering exists in the
-   * repository, because a forward move leaves no durable record and CREATE is
-   * fenced only against the canonical execution high-water mark, never against
-   * stored progress. The guarantee here is strictly narrower: once this
-   * controller OBSERVES a working order, that order's unscanned lifetime is
-   * scanned from CREATED, so a trigger crossed during such a race is DETECTED
-   * on a later interval rather than permanently forgotten. Closing the race
-   * itself is a later cross-tab linearization checkpoint, which must land
-   * before any user-reachable pending-order creation command is exposed.
+   * ── WHAT B2e-c4 ESTABLISHES ────────────────────────────────────
+   * The target is never published until every canonical trigger OPPORTUNITY the
+   * movement crosses has been durably certified. An interval containing no
+   * canonical bar close crosses no opportunity, so it publishes with no write at
+   * all; an interval containing one or more closes must resolve them and raise
+   * the durable frontier first. A CREATE therefore cannot be admitted behind
+   * history that was certified without it, and a CANCEL cannot terminalize a
+   * lifetime whose opportunities were never resolved.
+   *
+   * This is NOT a claim that every raw sub-bar cursor movement is serialized
+   * against every CREATE. When no canonical close exists in the crossed
+   * interval, a concurrent CREATE inside it COMMUTES with the movement for
+   * execution semantics — there was no trigger opportunity to miss — and no
+   * repository ordering is imposed for it.
+   *
+   * ── WHY EVERY OUTCOME IS RE-CLASSIFIED ─────────────────────────
+   * A satisfied frontier postcondition proves the FRONTIER and nothing else. It
+   * is never evidence that the session still carries the semantics classified
+   * before the command ran, so `classifyForward` is re-entered after every
+   * frontier result and every recovery read — including when the revision did
+   * not change, because owner and selection authority can invalidate this
+   * operation without touching the session at all.
    */
   const resolveForwardMovement = useCallback(async (
     previousCursorUtcMs: number,
@@ -497,6 +513,10 @@ export function useReplaySessions(
     const captured = activeRef.current;
     if (captured === null) return FORWARD_ABORT;
     const sessionId = captured.sessionId;
+    // Read out here rather than through `captured` inside the pipeline below:
+    // `classifyForward` is a hoisted declaration, so the null-narrowing above
+    // does not reach it.
+    const capturedSeries = captured.series;
     const generation = ownerGeneration.current;
     const selection = selectionAuthority.current;
     const isCurrent = () => generation === ownerGeneration.current
@@ -528,68 +548,188 @@ export function useReplaySessions(
     };
 
     const snapshotNow = runtimeNow.getSnapshot();
-    if (!sameSessionSeries(fresh.series, captured.series) || !sameSessionSeries(fresh.series, snapshotNow.series)) {
-      publishFresh(fresh);
-      return FORWARD_ABORT;
-    }
 
-    // A fill another writer already made durable settles this interval outright.
-    const remote = earliestPendingFillDecisionUtcMs(fresh, previousCursorUtcMs, targetCursorUtcMs);
-    if (remote !== null) { publishFresh(fresh); return { kind: 'settled', cursorUtcMs: remote }; }
+    /**
+     * Advance the durable frontier to `target`, then RE-CLASSIFY whatever came
+     * back. The recursion is bounded by `attempt`: at most one reclassification
+     * round follows a contended or ambiguous outcome, so a contended session
+     * cannot spin at the playback cadence.
+     */
+    const certifyThrough = async (
+      session: BacktestSession, target: number, attempt: number,
+    ): Promise<ForwardResolution> => {
+      const result = await repositoryRef.current.advancePendingOrderFrontier(
+        session.sessionId, session.revision, target,
+      );
+      if (!isCurrent()) return FORWARD_ABORT;
+      if (!result.ok) {
+        // Contended, ambiguous, or overtaken by a terminal transition. All three
+        // are RECLASSIFIABLE: one fresh read, then the SAME full classification —
+        // never a blind retry against a stale proof.
+        //
+        // 'invalid_session' is here because the command refuses to certify a
+        // COMPLETED session, and another writer may legitimately have completed
+        // this one between the classification above and this write. That is a
+        // race, not damage: the fresh session decides whether this movement
+        // settles on a durable fill, proceeds through inert history, or aborts.
+        // Narrowed to THIS command deliberately — every other command keeps
+        // treating 'invalid_session' as the hard failure it is there.
+        const reclassifiable = result.code === 'stale_revision'
+          || result.code === 'outcome_unknown' || result.code === 'invalid_session';
+        if (attempt >= 1 || !reclassifiable) {
+          // A reclassifiable code is contention, not damage, so exhausting the
+          // one permitted round simply abandons this interval; the next one
+          // starts from a fresh read. Only a genuinely unrecoverable code —
+          // corrupt bytes, an unsupported schema, a failed write — blocks.
+          if (!reclassifiable) hardFail(result.code);
+          return FORWARD_ABORT;
+        }
+        const relisted = await repositoryRef.current.listSessions();
+        if (!isCurrent()) return FORWARD_ABORT;
+        if (!relisted.ok) { hardFail(relisted.code); return FORWARD_ABORT; }
+        const refreshed = relisted.value.find((item) => item.sessionId === sessionId);
+        if (refreshed === undefined) { hardFail('not_found'); return FORWARD_ABORT; }
+        return classifyForward(refreshed, attempt + 1);
+      }
+      // Success — including the idempotent `F >= target` path, which proves the
+      // frontier and NOTHING about the rest of the session.
+      return classifyForward(result.value, attempt + 1);
+    };
 
-    const working = workingPendingOrders(fresh);
-    // Within THIS session an order that is no longer working cannot be
-    // re-created under the same id, so its watermark can only accumulate.
-    // Dropped here rather than on each terminal path, so a terminal state
-    // reached by ANOTHER writer prunes it too. Only this session's entries are
-    // inspected — the same orderId in a different session is untouched.
-    pruneScannedThrough(scannedThrough.current, sessionId, working);
-    publishFresh(fresh);
-    // Valid storage cannot hold two working orders at once.
-    if (working.length > 1) { hardFail('corrupt'); return FORWARD_ABORT; }
-    if (working.length === 0) return FORWARD_PROCEED;
-    const order = working[0];
+    /**
+     * Certify an interval that no order is working across: PROCEED untouched
+     * when it holds no canonical close, otherwise raise the frontier first.
+     */
+    const certifyOrderFree = async (
+      session: BacktestSession, reader: HistoricalBarReader, attempt: number,
+    ): Promise<ForwardResolution> => {
+      const evidence = await findLatestCanonicalClose(reader, {
+        series: session.series,
+        fromCursorUtcMs: session.pendingOrderFrontierUtcMs,
+        toCursorUtcMs: targetCursorUtcMs,
+      });
+      if (!isCurrent()) return FORWARD_ABORT;
+      if (evidence.kind === 'failed') return FORWARD_ABORT;
+      if (evidence.kind === 'no_close') return FORWARD_PROCEED;
+      return certifyThrough(session, targetCursorUtcMs, attempt);
+    };
 
-    const openReader = openReaderRef.current;
-    if (openReader === null) return FORWARD_ABORT;
-    let reader: HistoricalBarReader;
-    try { reader = await openReader(); } catch { return FORWARD_ABORT; }
-    if (!isCurrent()) return FORWARD_ABORT;
-    const scan = await scanPendingOrderForward(reader, {
-      series: fresh.series,
-      order,
-      previousCursorUtcMs: scannedThroughUtcMs(scannedThrough.current, sessionId, order.orderId) ?? order.createdAtUtcMs,
-      targetCursorUtcMs,
-    });
-    if (!isCurrent()) return FORWARD_ABORT;
-    if (scan.kind === 'failed') return FORWARD_ABORT;
-    if (scan.kind === 'no_trigger') {
-      recordScannedThrough(scannedThrough.current, sessionId, order.orderId, targetCursorUtcMs);
-      return FORWARD_PROCEED;
-    }
+    /**
+     * The ONE semantic classification pipeline. Every path into a forward
+     * decision runs through it, so no outcome can be reached on the strength of
+     * a frontier postcondition alone.
+     */
+    async function classifyForward(session: BacktestSession, attempt: number): Promise<ForwardResolution> {
+      // Authority first: owner, selection and active-session identity can all
+      // invalidate this operation WITHOUT the session revision moving.
+      if (!isCurrent()) return FORWARD_ABORT;
+      if (!sameSessionSeries(session.series, capturedSeries)
+        || !sameSessionSeries(session.series, snapshotNow.series)) {
+        publishFresh(session);
+        return FORWARD_ABORT;
+      }
+      publishFresh(session);
 
-    const commit = await commitPendingFill(
-      fresh, order.orderId, scan.bar,
-      { displayTimeframe: snapshotNow.timeframe, speed: snapshotNow.speed }, isCurrent,
-    );
-    if (commit.kind === 'abandoned') return FORWARD_ABORT;
-    if (commit.kind === 'reclassify') {
+      // A fill another writer already made durable settles this interval
+      // outright. Checked before the working set, because "no order is working"
+      // is not the same claim as "nothing executed".
+      const remote = earliestPendingFillDecisionUtcMs(session, previousCursorUtcMs, targetCursorUtcMs);
+      if (remote !== null) return { kind: 'settled', cursorUtcMs: remote };
+
+      // A COMPLETED session is navigable but permanently inert: completion
+      // requires no working order, and placement requires an ACTIVE session, so
+      // it can neither hold nor ever acquire one. Nothing remains to certify and
+      // nothing a frontier write could protect, so movement proceeds on that
+      // proof — never on the frontier — and never writes. Refusing to move would
+      // make a finished session unreadable rather than safer.
+      if (session.status !== 'active') return FORWARD_PROCEED;
+
+      const working = workingPendingOrders(session);
+      // Within THIS session an order that is no longer working cannot be
+      // re-created under the same id, so its watermark can only accumulate.
+      // Dropped here rather than on each terminal path, so a terminal state
+      // reached by ANOTHER writer prunes it too. Only this session's entries are
+      // inspected — the same orderId in a different session is untouched.
+      pruneScannedThrough(scannedThrough.current, sessionId, working);
+      // Valid storage cannot hold two working orders at once.
+      if (working.length > 1) { hardFail('corrupt'); return FORWARD_ABORT; }
+
+      const frontier = session.pendingOrderFrontierUtcMs;
+      // Already certified through the target: nothing crossed here is unresolved,
+      // whether or not an order is working. No scan and no write.
+      if (targetCursorUtcMs <= frontier) return FORWARD_PROCEED;
+
+      const openReader = openReaderRef.current;
+      if (openReader === null) return FORWARD_ABORT;
+      let reader: HistoricalBarReader;
+      try { reader = await openReader(); } catch { return FORWARD_ABORT; }
+      if (!isCurrent()) return FORWARD_ABORT;
+
+      // No order exists, so the only question is whether this movement crosses a
+      // trigger opportunity at all. If it does not, it commutes with any
+      // concurrent CREATE and needs no durable ordering.
+      if (working.length === 0) return certifyOrderFree(session, reader, attempt);
+
+      const order = working[0];
+      // The certification floor is the DURABLE frontier, never the in-memory
+      // watermark: that watermark records only this controller's own completed
+      // scans and may sit ABOVE the frontier, which would silently skip
+      // `(F, scannedThrough]` and lose a trigger nobody ever certified.
+      const scan = await scanPendingOrderForward(reader, {
+        series: session.series, order,
+        previousCursorUtcMs: frontier,
+        targetCursorUtcMs,
+      });
+      if (!isCurrent()) return FORWARD_ABORT;
+      if (scan.kind === 'failed') return FORWARD_ABORT;
+      if (scan.kind === 'no_trigger') {
+        recordScannedThrough(scannedThrough.current, sessionId, order.orderId, targetCursorUtcMs);
+        // Proven not to trigger — but the frontier may only advance over an
+        // interval that actually contained an opportunity to resolve.
+        const evidence = await findLatestCanonicalClose(reader, {
+          series: session.series, fromCursorUtcMs: frontier, toCursorUtcMs: targetCursorUtcMs,
+        });
+        if (!isCurrent()) return FORWARD_ABORT;
+        if (evidence.kind === 'failed') return FORWARD_ABORT;
+        if (evidence.kind === 'no_close') return FORWARD_PROCEED;
+        return certifyThrough(session, targetCursorUtcMs, attempt);
+      }
+
+      const commit = await commitPendingFill(
+        session, order.orderId, scan.bar,
+        { displayTimeframe: snapshotNow.timeframe, speed: snapshotNow.speed }, isCurrent,
+      );
+      if (commit.kind === 'abandoned') return FORWARD_ABORT;
+      // The fill folded the frontier through its own decision instant inside the
+      // same atomic write, so no separate certification is needed here.
+      if (commit.kind === 'reclassify') {
+        // Another writer terminalized the order, or its terms diverged. The
+        // candidate bar was chosen against the terms this attempt started from,
+        // so it is NEVER replayed against different ones and no second fill is
+        // attempted — the caller simply re-reasons from the durable state that
+        // won. Certification of an order-free remainder is still required.
+        publishFresh(commit.session);
+        const settled = earliestPendingFillDecisionUtcMs(commit.session, previousCursorUtcMs, targetCursorUtcMs);
+        if (settled !== null) return { kind: 'settled', cursorUtcMs: settled };
+        if (workingPendingOrders(commit.session).length > 0) return FORWARD_ABORT;
+        if (commit.session.status !== 'active') return FORWARD_PROCEED;
+        if (targetCursorUtcMs <= commit.session.pendingOrderFrontierUtcMs) return FORWARD_PROCEED;
+        return certifyOrderFree(commit.session, reader, attempt);
+      }
+      forgetScannedThrough(scannedThrough.current, sessionId, order.orderId);
       publishFresh(commit.session);
-      const settled = earliestPendingFillDecisionUtcMs(commit.session, previousCursorUtcMs, targetCursorUtcMs);
-      if (settled !== null) return { kind: 'settled', cursorUtcMs: settled };
-      return workingPendingOrders(commit.session).length === 0 ? FORWARD_PROCEED : FORWARD_ABORT;
+      // A trigger at or before the already-published cursor is the late-detection
+      // path for a CREATE this controller could not have observed in time. The
+      // execution is canonically true and is committed, but c2 correctly refuses a
+      // settled cursor outside `(A,B]`, and rewinding the runtime to it would
+      // invent a movement nobody requested — so the movement simply aborts and the
+      // runtime stays where it already is.
+      return commit.decisionUtcMs > previousCursorUtcMs && commit.decisionUtcMs <= targetCursorUtcMs
+        ? { kind: 'settled', cursorUtcMs: commit.decisionUtcMs }
+        : FORWARD_ABORT;
     }
-    forgetScannedThrough(scannedThrough.current, sessionId, order.orderId);
-    publishFresh(commit.session);
-    // A trigger at or before the already-published cursor is the late-detection
-    // path for a CREATE this controller could not have observed in time. The
-    // execution is canonically true and is committed, but c2 correctly refuses a
-    // settled cursor outside `(A,B]`, and rewinding the runtime to it would
-    // invent a movement nobody requested — so the movement simply aborts and the
-    // runtime stays where it already is.
-    return commit.decisionUtcMs > previousCursorUtcMs && commit.decisionUtcMs <= targetCursorUtcMs
-      ? { kind: 'settled', cursorUtcMs: commit.decisionUtcMs }
-      : FORWARD_ABORT;
+
+    return classifyForward(fresh, 0);
   }, [adopt, commitPendingFill, hardFail]);
 
   /**
@@ -627,8 +767,9 @@ export function useReplaySessions(
    *
    * `resumeSession` is deliberately resolver-free, so a stored cursor B would
    * otherwise be published without ever asking whether the working order placed
-   * at C triggered somewhere in `(C, B]`. There is no persisted
-   * `resolvedThrough`, so the scan always covers the order's whole lifetime.
+   * at C triggered somewhere in `(C, B]`. Certification starts from the durable
+   * pending-order frontier, with c1 applying the CREATED lower bound, so only
+   * the order's UNCERTIFIED remainder is scanned.
    *
    * Returns the session to resume — whose own cursor IS the fill instant when
    * one was committed — or null, which means the caller must NOT resume at all.
@@ -638,27 +779,54 @@ export function useReplaySessions(
   ): Promise<BacktestSession | null> => {
     const working = workingPendingOrders(stored);
     if (working.length > 1) { hardFail('corrupt'); return null; }
+    // With nothing working, resuming needs no certification at all. Exposing the
+    // stored cursor R publishes no NEW resolution, and a pending order created
+    // there would carry `C = R`, which B2e-a's temporal guard already makes
+    // ineligible for every close at or before it. The frontier may therefore sit
+    // behind R — truthfully, since nothing certified that span — and the next
+    // forward movement certifies `(F, B]` as usual.
     if (working.length === 0) return stored;
-    const order = working[0];
+    const frontier = stored.pendingOrderFrontierUtcMs;
+    // The order's whole eligible lifetime is already certified; nothing in it
+    // can be unresolved, so neither a scan nor a write is warranted.
+    if (stored.cursorUtcMs <= frontier) return stored;
+
     const openReader = openReaderRef.current;
     if (openReader === null) return null;
     let reader: HistoricalBarReader;
     try { reader = await openReader(); } catch { return null; }
     if (!isCurrent()) return null;
+
+    const certify = async (session: BacktestSession): Promise<BacktestSession | null> => {
+      const advanced = await repositoryRef.current.advancePendingOrderFrontier(
+        session.sessionId, session.revision, session.cursorUtcMs,
+      );
+      if (!isCurrent()) return null;
+      if (!advanced.ok) { if (advanced.code !== 'stale_revision') hardFail(advanced.code); return null; }
+      return advanced.value;
+    };
+
+    const order = working[0];
     const scan = await scanPendingOrderForward(reader, {
       series: stored.series,
       order,
-      // The CREATED instant itself, so the effective window is exactly `(C, B]`:
-      // the bar the order was created inside is excluded and the bar STARTING at
-      // C, which closes after it, is the first eligible one.
-      previousCursorUtcMs: order.createdAtUtcMs,
+      // The DURABLE frontier, so the effective window is exactly the uncertified
+      // remainder of this order's eligible lifetime: c1 raises it to
+      // `max(F, createdAt)` itself, which excludes the bar the order was created
+      // inside and admits the bar STARTING at C.
+      previousCursorUtcMs: frontier,
       targetCursorUtcMs: stored.cursorUtcMs,
     });
     if (!isCurrent()) return null;
     if (scan.kind === 'failed') return null;
     if (scan.kind === 'no_trigger') {
       recordScannedThrough(scannedThrough.current, stored.sessionId, order.orderId, stored.cursorUtcMs);
-      return stored;
+      const evidence = await findLatestCanonicalClose(reader, {
+        series: stored.series, fromCursorUtcMs: frontier, toCursorUtcMs: stored.cursorUtcMs,
+      });
+      if (!isCurrent()) return null;
+      if (evidence.kind === 'failed') return null;
+      return evidence.kind === 'no_close' ? stored : certify(stored);
     }
     const commit = await commitPendingFill(
       stored, order.orderId, scan.bar,

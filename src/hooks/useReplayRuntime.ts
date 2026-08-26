@@ -9,6 +9,9 @@ export function useReplayRuntime() {
   useEffect(() => { runtime.attach(); return () => runtime.detach(); }, [runtime]);
   const snapshot = useSyncExternalStore(runtime.subscribe, runtime.getSnapshot, runtime.getSnapshot);
   const importNinjaTrader = useCallback((request: ReplayImportRequest) => composition.importNinjaTrader(request), [composition]);
+  // The composition's memoized reader, surfaced for the session controller's
+  // pending-order resolution. No second market-data connection is opened.
+  const openReader = useCallback(() => composition.openReader(), [composition]);
   return {
     snapshot,
     actions: {
@@ -22,5 +25,6 @@ export function useReplayRuntime() {
       importNinjaTrader,
     },
     runtime,
+    openReader,
   };
 }

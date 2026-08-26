@@ -9,6 +9,19 @@ import type { ReplayImportRequest, ReplayImportResult } from '@apptypes/replay.j
 
 export interface ReplayComposition {
   runtime: ReplayRuntime;
+  /**
+   * The composition's ONE memoized canonical reader, exposed so a second
+   * canonical-market-data consumer — B2e-c3's pending-order resolution — reads
+   * through the same IndexedDB handle the runtime already opened.
+   *
+   * It is surfaced HERE, on the composition root, rather than on `ReplayRuntime`:
+   * the runtime's public surface is a closed contract, and a reader on it would
+   * widen that contract for a concern the runtime deliberately knows nothing
+   * about. Exposing the existing memo also keeps the connection count at one —
+   * `openMarketDataDb` is not memoized globally, so a second caller opening its
+   * own handle would contend on version changes.
+   */
+  openReader(): Promise<HistoricalBarReader>;
   importNinjaTrader(request: ReplayImportRequest): Promise<ReplayImportResult>;
 }
 
@@ -45,6 +58,7 @@ export function createReplayComposition(
 
   return {
     runtime,
+    openReader,
     async importNinjaTrader(request) {
       const expiry = normalizeExpiry(request.expiryText);
       if (expiry === null) return { ok: false, message: 'Contract expiry must use MM-YY notation.' };

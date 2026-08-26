@@ -1,23 +1,30 @@
 import React, { act, useSyncExternalStore } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { appendBacktestAction, createBacktestSession } from '@calculations/backtestSession.js';
+import {
+  appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated, appendPendingOrderFill,
+  createBacktestSession, workingPendingOrders, type PendingOrderFill, type PendingOrderPlacement,
+} from '@calculations/backtestSession.js';
 import { submitReplayEntryIntent } from '@components/replay/ReplayTradingPanel.js';
 import {
   REPLAY_CHECKPOINT_INTERVAL_MS, buildCanonicalReplayAction, captureReplayProgress, coalesceReplayCheckpoint,
-  resolvePendingActionRecovery, shouldPersistReplayCheckpoint,
+  earliestPendingFillDecisionUtcMs, resolvePendingActionRecovery, samePendingOrderTerms, shouldPersistReplayCheckpoint,
   useReplaySessions, type ReplaySessionsState,
 } from './useReplaySessions.js';
 import { UserStorageProvider } from '@contexts/UserStorageContext.js';
 import { createUserStorageScope, type RawStorage, type UserStorageScope } from '@services/storageNamespace.js';
 import {
   BACKTEST_SESSIONS_STORAGE_KEY, createBacktestSessionRepository,
+  type BacktestPendingFillResult, type BacktestPendingOrderCommands, type BacktestPendingOrderResult,
   type BacktestSessionRepository, type BacktestRepositoryResult,
 } from '@services/backtestSessionRepository.js';
-import type { ReplayRuntime } from '@services/replayRuntime.js';
+import type { ForwardResolution, ForwardResolver, ReplayRuntime } from '@services/replayRuntime.js';
 import { createReplayRuntime } from '@services/replayRuntime.js';
-import type { HistoricalAvailability, HistoricalBarReader, HistoricalReadResult } from '@services/historicalBarReader.js';
+import type {
+  HistoricalAvailability, HistoricalBarReader, HistoricalReadRequest, HistoricalReadResult,
+} from '@services/historicalBarReader.js';
 import type { HistoricalBar, HistoricalSeriesIdentity } from '@apptypes/marketData.js';
+import type { PendingOrderCreatedEvent } from '@apptypes/pendingOrder.js';
 import type { BacktestAction, BacktestEntryAction, BacktestSession, SessionProgress } from '@apptypes/backtestSession.js';
 import type { ReplaySnapshot } from '@apptypes/replay.js';
 
@@ -76,7 +83,88 @@ const TestUserStorageProvider = UserStorageProvider as React.ComponentType<{
   children?: React.ReactNode;
 }>;
 
-class RepositoryStub implements BacktestSessionRepository {
+/**
+ * B2e-c3 pending-order fixtures. `buy_limit` triggers on `bar.l < price`, so a
+ * low of 99 triggers at 100 and a low of 120 does not.
+ *
+ * The bar CLOSING at the creation instant is deliberately a triggering one: it
+ * must never be selected, which is what pins the `(C, B]` lower bound.
+ */
+const OID = '44444444-4444-4444-8444-444444444444';
+const ORDER_PRICE = 100;
+const pendingBar = (t: number, low: number): HistoricalBar => ({ t, o: 150, h: 200, l: low, c: 150, v: 1 });
+const PENDING_BARS: HistoricalBar[] = [
+  pendingBar(T0 - 60_000, 99), pendingBar(T0, 99), pendingBar(T0 + 60_000, 120),
+  pendingBar(T0 + 120_000, 120), pendingBar(T0 + 180_000, 120), pendingBar(T0 + 240_000, 120),
+];
+const FLAT_BARS: HistoricalBar[] = PENDING_BARS.map((bar) => ({ ...bar, l: 120 }));
+/** The trigger produced by `PENDING_BARS[1]`: the bar starting at C, closing one minute later. */
+const TRIGGER_UTC_MS = T0 + 60_000;
+
+/**
+ * A session holding ONE working pending order. `sessionId` and `price` are
+ * parameters because an orderId is unique only WITHIN a session, so two distinct
+ * sessions may legally carry the SAME orderId on different terms.
+ */
+function orderSessionAt(
+  sessionId: string, cursorUtcMs: number, createdAtUtcMs: number, price: number,
+): BacktestSession {
+  const placed = appendPendingOrderCreated(
+    createBacktestSession({
+      sessionId, series: session().series,
+      progress: { cursorUtcMs: createdAtUtcMs, displayTimeframe: '1m', speed: 1 }, createdAt: ISO,
+    }),
+    { orderId: OID, type: 'buy_limit', price, quantity: 1 },
+    { cursorUtcMs: createdAtUtcMs, displayTimeframe: '1m', speed: 1 }, ISO,
+  );
+  return cursorUtcMs === createdAtUtcMs
+    ? placed
+    : { ...placed, cursorUtcMs, revision: placed.revision + 1, updatedAt: '2026-08-14T12:01:00.000Z' };
+}
+
+function orderSession(cursorUtcMs = T0, createdAtUtcMs = T0): BacktestSession {
+  return orderSessionAt(SID, cursorUtcMs, createdAtUtcMs, ORDER_PRICE);
+}
+
+/** A session with no pending-order history at all, on the same canonical series. */
+function plainSessionAt(sessionId: string, cursorUtcMs: number): BacktestSession {
+  return createBacktestSession({
+    sessionId, series: session().series,
+    progress: { cursorUtcMs, displayTimeframe: '1m', speed: 1 }, createdAt: ISO,
+  });
+}
+
+function remotelyFilledSession(): BacktestSession {
+  return appendPendingOrderFill(orderSession(), {
+    orderId: OID, bar: PENDING_BARS[1],
+    actionId: '66666666-6666-4666-8666-666666666666',
+    tradeId: '77777777-7777-4777-8777-777777777777',
+    clientCreatedAt: ISO, displayTimeframe: '1m', speed: 1,
+  }, '2026-08-14T12:03:00.000Z');
+}
+
+function cancelledOrderSession(): BacktestSession {
+  return appendPendingOrderCancelled(orderSession(), OID, { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, '2026-08-14T12:04:00.000Z');
+}
+
+interface RecordingReader extends HistoricalBarReader { reads: HistoricalReadRequest[] }
+
+function barReader(bars: HistoricalBar[], failReads = false): RecordingReader {
+  const reads: HistoricalReadRequest[] = [];
+  return {
+    reads,
+    async getLocalAvailability(): Promise<HistoricalAvailability> {
+      return { available: true, observedFirstUtcMs: bars[0].t, observedLastUtcMs: bars[bars.length - 1].t, observedDays: ['2023-11-14'] };
+    },
+    async readBars(request: HistoricalReadRequest): Promise<HistoricalReadResult> {
+      reads.push(request);
+      if (failReads) return { ok: false, reason: 'read_failed', message: 'read_failed' };
+      return productionRead(bars.filter((bar) => bar.t >= request.fromUtcMs && bar.t < request.toUtcMs));
+    },
+  };
+}
+
+class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderCommands {
   sessions: BacktestSession[];
   listCalls = 0;
   createCalls: BacktestSession[] = [];
@@ -87,6 +175,10 @@ class RepositoryStub implements BacktestSessionRepository {
   saveQueue: Array<Promise<BacktestRepositoryResult<BacktestSession>>> = [];
   appendQueue: Array<Promise<BacktestRepositoryResult<BacktestSession>>> = [];
   completeQueue: Array<Promise<BacktestRepositoryResult<BacktestSession>>> = [];
+  fillCalls: Array<{ sessionId: string; expectedRevision: number; command: PendingOrderFill }> = [];
+  fillQueue: Array<Promise<BacktestPendingFillResult>> = [];
+  /** Runs INSIDE the fill command, so a concurrent writer can be simulated mid-flight. */
+  fillHook: ((command: PendingOrderFill) => void) | undefined = undefined;
 
   constructor(sessions: BacktestSession[]) { this.sessions = clone(sessions); }
 
@@ -121,6 +213,33 @@ class RepositoryStub implements BacktestSessionRepository {
     const queued = this.completeQueue.shift(); if (queued) return queued;
     const current = this.sessions.find((item) => item.sessionId === sessionId)!;
     const next: BacktestSession = { ...current, ...progress, status: 'completed', revision: current.revision + 1, updatedAt };
+    this.replace(next); return { ok: true as const, value: clone(next) };
+  }
+
+  async placePendingOrder(sessionId: string, _expectedRevision: number, order: PendingOrderPlacement, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingOrderResult> {
+    const current = this.sessions.find((item) => item.sessionId === sessionId)!;
+    const next = appendPendingOrderCreated(current, order, progress, updatedAt);
+    this.replace(next); return { ok: true as const, value: clone(next) };
+  }
+
+  async cancelPendingOrder(sessionId: string, _expectedRevision: number, orderId: string, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingOrderResult> {
+    const current = this.sessions.find((item) => item.sessionId === sessionId)!;
+    const next = appendPendingOrderCancelled(current, orderId, progress, updatedAt);
+    this.replace(next); return { ok: true as const, value: clone(next) };
+  }
+
+  async appendPendingFill(sessionId: string, expectedRevision: number, command: PendingOrderFill, updatedAt: string): Promise<BacktestPendingFillResult> {
+    this.fillCalls.push({ sessionId, expectedRevision, command: clone(command) });
+    const hook = this.fillHook; if (hook !== undefined) hook(clone(command));
+    const queued = this.fillQueue.shift(); if (queued) return queued;
+    const current = this.sessions.find((item) => item.sessionId === sessionId)!;
+    // The exact-pair idempotency the real command decides ahead of its revision
+    // check. Its full ordering is pinned by the repository's own suite; this
+    // double reproduces only the branch a recovery retry depends on.
+    if (current.orderEvents.some((event) => event.kind === 'filled' && event.orderId === command.orderId && event.actionId === command.actionId)) {
+      return { ok: true as const, value: clone(current), idempotent: true };
+    }
+    const next = appendPendingOrderFill(current, command, updatedAt);
     this.replace(next); return { ok: true as const, value: clone(next) };
   }
 
@@ -159,6 +278,17 @@ class RuntimeStub {
   releaseCanonicalCommand = vi.fn(() => { this.releases += 1; this.snapshot = { ...this.snapshot, canonicalBarrier: null }; });
   setSessionSafetyBlock = vi.fn();
   setSessionMutationBlocked = vi.fn();
+  forwardResolver: ForwardResolver | null = null;
+  forwardResolverCalls: Array<ForwardResolver | null> = [];
+  setForwardResolver = vi.fn((resolver: ForwardResolver | null) => {
+    this.forwardResolver = resolver; this.forwardResolverCalls.push(resolver);
+  });
+  /** Invoke the installed port exactly as c2 would, with its barrier already held. */
+  resolveForward(previousCursorUtcMs: number, targetCursorUtcMs: number): Promise<ForwardResolution> {
+    this.snapshot = { ...this.snapshot, canonicalBarrier: 'pending_fill' };
+    return this.forwardResolver!(previousCursorUtcMs, targetCursorUtcMs)
+      .finally(() => { this.snapshot = { ...this.snapshot, canonicalBarrier: null }; });
+  }
   setSessionSeriesLock = vi.fn((series: BacktestSession['series'] | null) => { this.locks.push(series === null ? null : clone(series)); });
   setTimeframe = vi.fn((timeframe: ReplaySnapshot['timeframe']) => { this.snapshot = { ...this.snapshot, timeframe }; });
   setSpeed = vi.fn((speed: number) => { this.snapshot = { ...this.snapshot, speed: speed as ReplaySnapshot['speed'] }; return true; });
@@ -196,6 +326,7 @@ function installMinimalDom(): Element {
 async function mountController(
   initialSessions: BacktestSession[] = [session()],
   initialRepository = new RepositoryStub(initialSessions),
+  openReader?: () => Promise<HistoricalBarReader>,
 ): Promise<MountedHarness> {
   const runtime = new RuntimeStub(snapshot({ series: clone(initialSessions[0].series), nowUtcMs: initialSessions[0].cursorUtcMs }));
   let repository = initialRepository;
@@ -205,7 +336,7 @@ async function mountController(
   let currentSnapshot = runtime.snapshot;
   let currentState!: ReplaySessionsState;
   const root: Root = createRoot(installMinimalDom());
-  function Probe() { currentState = useReplaySessions(runtime as unknown as ReplayRuntime, currentSnapshot, { repository }); return null; }
+  function Probe() { currentState = useReplaySessions(runtime as unknown as ReplayRuntime, currentSnapshot, { repository, openReader }); return null; }
   const renderTree = async () => {
     await act(async () => {
       root.render(React.createElement(TestUserStorageProvider, { scope }, React.createElement(Probe)));
@@ -230,7 +361,10 @@ async function mountController(
   };
 }
 
-interface ProductionMountedHarness<T extends BacktestSessionRepository = RepositoryStub> {
+/** The full port the controller now depends on: the released commands plus the pending-order ones. */
+type SessionRepositoryPort = BacktestSessionRepository & BacktestPendingOrderCommands;
+
+interface ProductionMountedHarness<T extends SessionRepositoryPort = RepositoryStub> {
   repository: T;
   runtime: ReplayRuntime;
   state(): ReplaySessionsState;
@@ -253,24 +387,25 @@ const productionRead = (bars: HistoricalBar[]): HistoricalReadResult => ({
 });
 
 async function mountProductionController(initial: BacktestSession): Promise<ProductionMountedHarness<RepositoryStub>>;
-async function mountProductionController<T extends BacktestSessionRepository>(
+async function mountProductionController<T extends SessionRepositoryPort>(
   initial: BacktestSession, suppliedRepository: T, suppliedScope?: UserStorageScope,
   suppliedReader?: HistoricalBarReader,
 ): Promise<ProductionMountedHarness<T>>;
 async function mountProductionController(
   initial: BacktestSession,
-  suppliedRepository?: BacktestSessionRepository,
+  suppliedRepository?: SessionRepositoryPort,
   suppliedScope?: UserStorageScope,
   suppliedReader?: HistoricalBarReader,
-): Promise<ProductionMountedHarness<BacktestSessionRepository>> {
+): Promise<ProductionMountedHarness<SessionRepositoryPort>> {
   const defaultReader: HistoricalBarReader = {
     getLocalAvailability: vi.fn(async () => productionAvailability),
     readBars: vi.fn(async () => productionRead(productionBars)),
   };
   const reader = suppliedReader ?? defaultReader;
+  const openReader = vi.fn(async () => reader);
   let frameId = 0;
   const runtime = createReplayRuntime({
-    openReader: vi.fn(async () => reader), monotonicNow: () => 0,
+    openReader, monotonicNow: () => 0,
     requestFrame: () => { frameId += 1; return frameId; }, cancelFrame: () => {},
     visibility: { isHidden: () => false, add: () => {}, remove: () => {} },
   });
@@ -282,7 +417,9 @@ async function mountProductionController(
   const root: Root = createRoot(installMinimalDom());
   function Probe() {
     const currentSnapshot = useSyncExternalStore(runtime.subscribe, runtime.getSnapshot, runtime.getSnapshot);
-    currentState = useReplaySessions(runtime, currentSnapshot, { repository });
+    // The composition's memoized reader — the SAME instance the runtime reads
+    // through. No second market-data connection exists in this composition.
+    currentState = useReplaySessions(runtime, currentSnapshot, { repository, openReader });
     return null;
   }
   await act(async () => {
@@ -1898,6 +2035,678 @@ describe('B2c Phase 5 — Complete never bypasses or manufactures an Exit', () =
 
     await act(async () => { await h.state().complete(); });
     expect(h.repository.completeCalls).toHaveLength(1);
+    await h.unmount();
+  });
+});
+
+/**
+ * B2e-c3 — controller orchestration of forward pending-order resolution.
+ *
+ * ACCEPTED INTERIM LIMITATION, pinned by
+ * `does not permanently forget a trigger crossed by an order created after a
+ * fresh read` below: none of this linearizes a forward movement against a
+ * pending-order CREATE another tab commits after the fresh read and before the
+ * runtime publishes the target. A later cross-tab linearization checkpoint owns
+ * that race, and must land before any user-reachable pending-order creation
+ * command is exposed. What is proven here is narrower and different: a trigger
+ * crossed during such a race is DETECTED on a later interval rather than
+ * permanently forgotten.
+ */
+describe('B2e-c3 — forward resolver installation', () => {
+  it('installs one stable resolver on active-session presence alone', async () => {
+    const h = await mountController([session()]);
+    expect(h.runtime.forwardResolverCalls).toHaveLength(0);
+
+    await select(h);
+    expect(h.runtime.forwardResolverCalls).toHaveLength(1);
+    const installed = h.runtime.forwardResolver;
+    expect(typeof installed).toBe('function');
+    // No local working order, yet the port is installed: local state is never
+    // the authority for whether an order exists.
+    expect(workingPendingOrders(h.state().activeSession!)).toHaveLength(0);
+
+    await h.setSnapshot({ nowUtcMs: T0 + 1 });
+    await h.setSnapshot({});
+    expect(h.runtime.forwardResolverCalls).toHaveLength(1);
+    expect(h.runtime.forwardResolver).toBe(installed);
+
+    await act(async () => { await h.state().leaveSession(); });
+    expect(h.runtime.forwardResolverCalls).toHaveLength(2);
+    expect(h.runtime.forwardResolver).toBeNull();
+    await h.unmount();
+  });
+
+  it('keeps the same resolver installed across a locally committed fill', async () => {
+    const reader = barReader(PENDING_BARS);
+    const h = await mountController([session()], new RepositoryStub([session()]), async () => reader);
+    await select(h);
+    const installed = h.runtime.forwardResolver;
+
+    h.repository.replace(orderSession());
+    let outcome!: ForwardResolution;
+    await act(async () => { outcome = await h.runtime.resolveForward(T0, T0 + 120_000); });
+
+    expect(outcome).toEqual({ kind: 'settled', cursorUtcMs: TRIGGER_UTC_MS });
+    expect(h.state().activeSession?.orderEvents.some((event) => event.kind === 'filled')).toBe(true);
+    // The local working order is gone, and the port is untouched: an uninstall
+    // here would cancel the very reestablish this fill just settled.
+    expect(h.runtime.forwardResolverCalls).toHaveLength(1);
+    expect(h.runtime.forwardResolver).toBe(installed);
+    await h.unmount();
+  });
+});
+
+describe('B2e-c3 — fresh repository authority', () => {
+  it('scans an order the local snapshot has never seen', async () => {
+    const reader = barReader(PENDING_BARS);
+    const h = await mountController([session()], new RepositoryStub([session()]), async () => reader);
+    await select(h);
+    expect(workingPendingOrders(h.state().activeSession!)).toHaveLength(0);
+
+    h.repository.replace(orderSession());
+    let outcome!: ForwardResolution;
+    await act(async () => { outcome = await h.runtime.resolveForward(T0, T0 + 120_000); });
+
+    expect(reader.reads.length).toBeGreaterThan(0);
+    expect(h.repository.fillCalls).toHaveLength(1);
+    expect(h.repository.fillCalls[0].expectedRevision).toBe(orderSession().revision);
+    expect(outcome).toEqual({ kind: 'settled', cursorUtcMs: TRIGGER_UTC_MS });
+    await h.unmount();
+  });
+
+  it('settles on a fill another writer already made durable, without writing', async () => {
+    const reader = barReader(PENDING_BARS);
+    const h = await mountController([session()], new RepositoryStub([session()]), async () => reader);
+    await select(h);
+
+    h.repository.replace(remotelyFilledSession());
+    let outcome!: ForwardResolution;
+    await act(async () => { outcome = await h.runtime.resolveForward(T0, T0 + 120_000); });
+
+    expect(outcome).toEqual({ kind: 'settled', cursorUtcMs: TRIGGER_UTC_MS });
+    expect(h.repository.fillCalls).toHaveLength(0);
+    expect(reader.reads).toHaveLength(0);
+    await h.unmount();
+  });
+
+  it('proceeds past a durable fill outside the proposed interval', async () => {
+    const reader = barReader(PENDING_BARS);
+    const h = await mountController([session()], new RepositoryStub([session()]), async () => reader);
+    await select(h);
+    h.repository.replace(remotelyFilledSession());
+
+    let before!: ForwardResolution;
+    let after!: ForwardResolution;
+    await act(async () => { before = await h.runtime.resolveForward(TRIGGER_UTC_MS, TRIGGER_UTC_MS + 60_000); });
+    await act(async () => { after = await h.runtime.resolveForward(T0 - 120_000, T0 - 60_000); });
+
+    expect(before).toEqual({ kind: 'proceed' });
+    expect(after).toEqual({ kind: 'proceed' });
+    expect(h.repository.fillCalls).toHaveLength(0);
+    await h.unmount();
+  });
+
+  it('proceeds when another writer cancelled the order', async () => {
+    const reader = barReader(PENDING_BARS);
+    const h = await mountController([session()], new RepositoryStub([session()]), async () => reader);
+    await select(h);
+
+    h.repository.replace(cancelledOrderSession());
+    let outcome!: ForwardResolution;
+    await act(async () => { outcome = await h.runtime.resolveForward(T0, T0 + 120_000); });
+
+    expect(outcome).toEqual({ kind: 'proceed' });
+    expect(h.repository.fillCalls).toHaveLength(0);
+    expect(reader.reads).toHaveLength(0);
+    await h.unmount();
+  });
+
+  it('selects the earliest durable fill decision inside the interval', () => {
+    const filled = remotelyFilledSession();
+    expect(earliestPendingFillDecisionUtcMs(filled, T0, T0 + 120_000)).toBe(TRIGGER_UTC_MS);
+    expect(earliestPendingFillDecisionUtcMs(filled, TRIGGER_UTC_MS, T0 + 120_000)).toBeNull();
+    expect(earliestPendingFillDecisionUtcMs(filled, T0, TRIGGER_UTC_MS - 1)).toBeNull();
+    const twice: BacktestSession = {
+      ...filled,
+      actions: [...filled.actions, {
+        ...filled.actions[0], actionId: AID, tradeId: TID, sequence: 2,
+        fill: { ...filled.actions[0].fill, decisionUtcMs: T0 + 120_000 },
+      }],
+      orderEvents: [...filled.orderEvents, { kind: 'filled', orderId: OID, eventUtcMs: T0 + 120_000, actionId: AID }],
+    };
+    expect(earliestPendingFillDecisionUtcMs(twice, T0, T0 + 180_000)).toBe(TRIGGER_UTC_MS);
+  });
+});
+
+describe('B2e-c3 — working-order scan', () => {
+  it('proceeds on no trigger and scans incrementally thereafter', async () => {
+    const reader = barReader(FLAT_BARS);
+    const h = await mountController([session()], new RepositoryStub([session()]), async () => reader);
+    await select(h);
+    h.repository.replace(orderSession());
+
+    let first!: ForwardResolution;
+    let second!: ForwardResolution;
+    await act(async () => { first = await h.runtime.resolveForward(T0, T0 + 120_000); });
+    await act(async () => { second = await h.runtime.resolveForward(T0 + 120_000, T0 + 180_000); });
+
+    expect(first).toEqual({ kind: 'proceed' });
+    expect(second).toEqual({ kind: 'proceed' });
+    expect(h.repository.fillCalls).toHaveLength(0);
+    // First observation is floored at CREATED; afterwards the controller's own
+    // watermark makes the scan incremental.
+    expect(reader.reads[0].fromUtcMs).toBe(T0 - 60_000 + 1);
+    expect(reader.reads[1].fromUtcMs).toBe(T0 + 120_000 - 60_000 + 1);
+    await h.unmount();
+  });
+
+  it('aborts without writing when the scan fails', async () => {
+    const reader = barReader(PENDING_BARS, true);
+    const h = await mountController([session()], new RepositoryStub([session()]), async () => reader);
+    await select(h);
+    h.repository.replace(orderSession());
+
+    let outcome!: ForwardResolution;
+    await act(async () => { outcome = await h.runtime.resolveForward(T0, T0 + 120_000); });
+
+    expect(outcome).toEqual({ kind: 'abort' });
+    expect(h.repository.fillCalls).toHaveLength(0);
+    await h.unmount();
+  });
+
+  it('aborts when no canonical reader is available', async () => {
+    const h = await mountController([session()], new RepositoryStub([session()]));
+    await select(h);
+    h.repository.replace(orderSession());
+
+    let outcome!: ForwardResolution;
+    await act(async () => { outcome = await h.runtime.resolveForward(T0, T0 + 120_000); });
+
+    expect(outcome).toEqual({ kind: 'abort' });
+    expect(h.repository.fillCalls).toHaveLength(0);
+    await h.unmount();
+  });
+});
+
+describe('B2e-c3 — checkpoint handshake', () => {
+  it('cancels the queued checkpoint and reads only after the running mutation settles', async () => {
+    const reader = barReader(FLAT_BARS);
+    const h = await mountController([session()], new RepositoryStub([session()]), async () => reader);
+    await select(h);
+
+    const save = deferred<BacktestRepositoryResult<BacktestSession>>();
+    await startCheckpoint(h, T0 + 5_000, save);
+    expect(h.repository.saveCalls).toHaveLength(1);
+    // A second cursor change arms the coalesced timer the resolver must drop.
+    await h.setSnapshot({ nowUtcMs: T0 + 6_000 });
+
+    const listsBefore = h.repository.listCalls;
+    let outcome!: ForwardResolution;
+    await act(async () => {
+      const running = h.runtime.resolveForward(T0 + 6_000, T0 + 66_000);
+      await Promise.resolve();
+      // The fresh read has not happened yet: the resolver is behind the tail.
+      expect(h.repository.listCalls).toBe(listsBefore);
+      const saved = { ...h.repository.sessions[0], cursorUtcMs: T0 + 5_000, revision: 2 };
+      h.repository.replace(saved);
+      save.resolve({ ok: true, value: saved });
+      outcome = await running;
+    });
+
+    expect(h.repository.listCalls).toBe(listsBefore + 1);
+    expect(outcome).toEqual({ kind: 'proceed' });
+    // The armed checkpoint was dropped rather than written: nothing persisted a
+    // cursor while the movement was still being decided. Re-arming afterwards is
+    // the released cadence and is deliberately not suppressed here.
+    expect(h.repository.saveCalls).toHaveLength(1);
+    await h.unmount();
+  });
+
+  it('rejects createCurrentSession and recover while the forward barrier is held', async () => {
+    const h = await mountController([session()]);
+    await select(h);
+    await h.setSnapshot({ canonicalBarrier: 'pending_fill' });
+
+    const creates = h.repository.createCalls.length;
+    const lists = h.repository.listCalls;
+    await act(async () => { await h.state().createCurrentSession(); });
+    await act(async () => { await h.state().recover(); });
+
+    expect(h.repository.createCalls).toHaveLength(creates);
+    expect(h.repository.listCalls).toBe(lists);
+    await h.unmount();
+  });
+});
+
+describe('B2e-c3 — pending-fill identity and recovery', () => {
+  const staleRevision: BacktestPendingFillResult = { ok: false, code: 'stale_revision', message: 'stale_revision' };
+  const outcomeUnknown: BacktestPendingFillResult = { ok: false, code: 'outcome_unknown', message: 'outcome_unknown' };
+  const invalidOrder: BacktestPendingFillResult = { ok: false, code: 'invalid_order', message: 'invalid_order' };
+
+  async function withWorkingOrder(): Promise<MountedHarness> {
+    const reader = barReader(PENDING_BARS);
+    const h = await mountController([session()], new RepositoryStub([session()]), async () => reader);
+    await select(h);
+    h.repository.replace(orderSession());
+    return h;
+  }
+
+  function sameIdentity(h: MountedHarness) {
+    const [first, second] = h.repository.fillCalls;
+    expect(second.command.actionId).toBe(first.command.actionId);
+    expect(second.command.tradeId).toBe(first.command.tradeId);
+    expect(second.command.clientCreatedAt).toBe(first.command.clientCreatedAt);
+    expect(second.command.bar).toEqual(first.command.bar);
+  }
+
+  it('retries stale_revision exactly once with the identical command', async () => {
+    const h = await withWorkingOrder();
+    h.repository.fillQueue.push(Promise.resolve(staleRevision));
+
+    let outcome!: ForwardResolution;
+    await act(async () => { outcome = await h.runtime.resolveForward(T0, T0 + 120_000); });
+
+    expect(h.repository.fillCalls).toHaveLength(2);
+    sameIdentity(h);
+    expect(outcome).toEqual({ kind: 'settled', cursorUtcMs: TRIGGER_UTC_MS });
+    await h.unmount();
+  });
+
+  it('does not retry stale_revision once the order became terminal', async () => {
+    const h = await withWorkingOrder();
+    h.repository.fillQueue.push(Promise.resolve(staleRevision));
+    h.repository.fillHook = () => { h.repository.replace(cancelledOrderSession()); h.repository.fillHook = undefined; };
+
+    let outcome!: ForwardResolution;
+    await act(async () => { outcome = await h.runtime.resolveForward(T0, T0 + 120_000); });
+
+    expect(h.repository.fillCalls).toHaveLength(1);
+    expect(outcome).toEqual({ kind: 'proceed' });
+    expect(h.state().safetyBlocked).toBe(false);
+    await h.unmount();
+  });
+
+  it('safety-blocks on a second stale_revision', async () => {
+    const h = await withWorkingOrder();
+    h.repository.fillQueue.push(Promise.resolve(staleRevision), Promise.resolve(staleRevision));
+
+    let outcome!: ForwardResolution;
+    await act(async () => { outcome = await h.runtime.resolveForward(T0, T0 + 120_000); });
+
+    expect(h.repository.fillCalls).toHaveLength(2);
+    sameIdentity(h);
+    expect(outcome).toEqual({ kind: 'abort' });
+    expect(h.state().safetyBlocked).toBe(true);
+    await h.unmount();
+  });
+
+  it('recovers an outcome_unknown write that actually landed, without duplicating it', async () => {
+    const h = await withWorkingOrder();
+    h.repository.fillQueue.push(Promise.resolve(outcomeUnknown));
+    h.repository.fillHook = (command) => {
+      h.repository.replace(appendPendingOrderFill(orderSession(), command, '2026-08-14T12:05:00.000Z'));
+      h.repository.fillHook = undefined;
+    };
+
+    let outcome!: ForwardResolution;
+    await act(async () => { outcome = await h.runtime.resolveForward(T0, T0 + 120_000); });
+
+    expect(h.repository.fillCalls).toHaveLength(2);
+    sameIdentity(h);
+    expect(outcome).toEqual({ kind: 'settled', cursorUtcMs: TRIGGER_UTC_MS });
+    const durable = h.repository.sessions.find((item) => item.sessionId === SID)!;
+    expect(durable.actions).toHaveLength(1);
+    expect(durable.orderEvents.filter((event) => event.kind === 'filled')).toHaveLength(1);
+    await h.unmount();
+  });
+
+  it('performs the one real commit when an outcome_unknown write did not land', async () => {
+    const h = await withWorkingOrder();
+    h.repository.fillQueue.push(Promise.resolve(outcomeUnknown));
+
+    let outcome!: ForwardResolution;
+    await act(async () => { outcome = await h.runtime.resolveForward(T0, T0 + 120_000); });
+
+    expect(h.repository.fillCalls).toHaveLength(2);
+    sameIdentity(h);
+    expect(outcome).toEqual({ kind: 'settled', cursorUtcMs: TRIGGER_UTC_MS });
+    const durable = h.repository.sessions.find((item) => item.sessionId === SID)!;
+    expect(durable.actions).toHaveLength(1);
+    await h.unmount();
+  });
+
+  it('fails closed on an unresolved outcome_unknown and starts no second candidate', async () => {
+    const h = await withWorkingOrder();
+    h.repository.fillQueue.push(Promise.resolve(outcomeUnknown), Promise.resolve(outcomeUnknown));
+
+    let outcome!: ForwardResolution;
+    let again!: ForwardResolution;
+    await act(async () => { outcome = await h.runtime.resolveForward(T0, T0 + 120_000); });
+    await act(async () => { again = await h.runtime.resolveForward(T0, T0 + 120_000); });
+
+    expect(outcome).toEqual({ kind: 'abort' });
+    expect(again).toEqual({ kind: 'abort' });
+    // The ambiguous fill owns the session; no new identity is ever minted for it.
+    expect(h.repository.fillCalls).toHaveLength(2);
+    expect(h.state().safetyBlocked).toBe(true);
+    await h.unmount();
+  });
+
+  it('adopts a cancel that won the repository race, and never retries the fill', async () => {
+    const h = await withWorkingOrder();
+    h.repository.fillQueue.push(Promise.resolve(invalidOrder));
+    h.repository.fillHook = () => { h.repository.replace(cancelledOrderSession()); h.repository.fillHook = undefined; };
+
+    let outcome!: ForwardResolution;
+    await act(async () => { outcome = await h.runtime.resolveForward(T0, T0 + 120_000); });
+
+    expect(h.repository.fillCalls).toHaveLength(1);
+    expect(outcome).toEqual({ kind: 'proceed' });
+    expect(h.state().activeSession?.orderEvents.some((event) => event.kind === 'cancelled')).toBe(true);
+    await h.unmount();
+  });
+
+  it('settles on a fill that won the repository race under another identity', async () => {
+    const h = await withWorkingOrder();
+    h.repository.fillQueue.push(Promise.resolve(invalidOrder));
+    h.repository.fillHook = () => { h.repository.replace(remotelyFilledSession()); h.repository.fillHook = undefined; };
+
+    let outcome!: ForwardResolution;
+    await act(async () => { outcome = await h.runtime.resolveForward(T0, T0 + 120_000); });
+
+    expect(h.repository.fillCalls).toHaveLength(1);
+    expect(outcome).toEqual({ kind: 'settled', cursorUtcMs: TRIGGER_UTC_MS });
+    await h.unmount();
+  });
+});
+
+describe('B2e-c3 — late detection of a crossed trigger', () => {
+  it('does not permanently forget a trigger crossed by an order created after a fresh read', async () => {
+    // ACCEPTED INTERIM RACE. The first interval below is NOT protected: the
+    // controller read fresh state before the order existed, and no ordering
+    // between a forward movement and a concurrent CREATE exists to consult.
+    // What is proven is that the crossed trigger is found on the NEXT interval,
+    // because a first observation is always floored at CREATED.
+    const reader = barReader(PENDING_BARS);
+    const h = await mountController([session()], new RepositoryStub([session()]), async () => reader);
+    await select(h);
+
+    let unprotected!: ForwardResolution;
+    await act(async () => { unprotected = await h.runtime.resolveForward(T0, T0 + 120_000); });
+    expect(unprotected).toEqual({ kind: 'proceed' });
+
+    h.repository.replace(orderSession());
+    let detected!: ForwardResolution;
+    await act(async () => { detected = await h.runtime.resolveForward(T0 + 120_000, T0 + 180_000); });
+
+    // The trigger is at or before the already-published cursor, so the durable
+    // execution is committed but the movement aborts: c2 refuses a settled
+    // cursor outside `(A,B]`, and rewinding to it would invent a movement.
+    expect(h.repository.fillCalls).toHaveLength(1);
+    expect(h.repository.fillCalls[0].command.bar).toEqual(PENDING_BARS[1]);
+    const durable = h.repository.sessions.find((item) => item.sessionId === SID)!;
+    expect(durable.orderEvents.some((event) => event.kind === 'filled' && event.eventUtcMs === TRIGGER_UTC_MS)).toBe(true);
+    expect(detected).toEqual({ kind: 'abort' });
+    await h.unmount();
+  });
+
+  it('leaves the production runtime cursor untouched when a crossed trigger is committed', async () => {
+    const stored: BacktestSession = { ...session(), cursorUtcMs: T0 + 120_000 };
+    const repository = new RepositoryStub([stored]);
+    const h = await mountProductionController(stored, repository, undefined, barReader(PENDING_BARS));
+    await h.select();
+    expect(h.runtime.getSnapshot().nowUtcMs).toBe(T0 + 120_000);
+
+    repository.replace(orderSession());
+    let moved!: boolean;
+    await act(async () => { moved = await h.runtime.goTo(T0 + 180_000); });
+
+    expect(moved).toBe(false);
+    expect(h.runtime.getSnapshot().nowUtcMs).toBe(T0 + 120_000);
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    expect(repository.fillCalls).toHaveLength(1);
+    const durable = repository.sessions.find((item) => item.sessionId === SID)!;
+    expect(durable.cursorUtcMs).toBe(TRIGGER_UTC_MS);
+    await h.unmount();
+  });
+
+  it('settles the production runtime at a trigger inside the proposed interval', async () => {
+    const stored = orderSession();
+    const repository = new RepositoryStub([stored]);
+    const h = await mountProductionController(stored, repository, undefined, barReader(PENDING_BARS));
+    await h.select();
+    expect(h.runtime.getSnapshot().nowUtcMs).toBe(T0);
+
+    let moved!: boolean;
+    await act(async () => { moved = await h.runtime.goTo(T0 + 120_000); });
+
+    expect(moved).toBe(true);
+    expect(h.runtime.getSnapshot().nowUtcMs).toBe(TRIGGER_UTC_MS);
+    expect(repository.fillCalls).toHaveLength(1);
+    await h.unmount();
+  });
+});
+
+describe('B2e-c3 — resume resolves pending history before any cursor is exposed', () => {
+  it('fills at the trigger and resumes there, never at the stored cursor', async () => {
+    const stored = orderSession(T0 + 120_000);
+    const reader = barReader(PENDING_BARS);
+    const h = await mountController([stored], new RepositoryStub([stored]), async () => reader);
+    await select(h);
+
+    expect(h.repository.fillCalls).toHaveLength(1);
+    expect(h.runtime.resumeCalls).toEqual([{ series: stored.series, cursorUtcMs: TRIGGER_UTC_MS }]);
+    // The bar CLOSING at the creation instant also triggers; excluding it is
+    // what makes the first eligible bar the one STARTING at C.
+    expect(h.repository.fillCalls[0].command.bar).toEqual(PENDING_BARS[1]);
+    expect(reader.reads[0].fromUtcMs).toBe(T0 - 60_000 + 1);
+    await h.unmount();
+  });
+
+  it('resumes the stored cursor when nothing triggered', async () => {
+    const stored = orderSession(T0 + 120_000);
+    const reader = barReader(FLAT_BARS);
+    const h = await mountController([stored], new RepositoryStub([stored]), async () => reader);
+    await select(h);
+
+    expect(h.repository.fillCalls).toHaveLength(0);
+    expect(h.runtime.resumeCalls).toEqual([{ series: stored.series, cursorUtcMs: T0 + 120_000 }]);
+    await h.unmount();
+  });
+
+  it('does not resume at all when the scan fails', async () => {
+    const stored = orderSession(T0 + 120_000);
+    const reader = barReader(PENDING_BARS, true);
+    const h = await mountController([stored], new RepositoryStub([stored]), async () => reader);
+    await select(h);
+
+    expect(h.repository.fillCalls).toHaveLength(0);
+    expect(h.runtime.resumeCalls).toHaveLength(0);
+    expect(h.state().activeSession).toBeNull();
+    await h.unmount();
+  });
+
+  it('never rescans an order a durable fill already closed', async () => {
+    const filled = remotelyFilledSession();
+    const reader = barReader(PENDING_BARS);
+    const h = await mountController([filled], new RepositoryStub([filled]), async () => reader);
+    await select(h);
+
+    expect(h.repository.fillCalls).toHaveLength(0);
+    expect(reader.reads).toHaveLength(0);
+    expect(h.runtime.resumeCalls).toEqual([{ series: filled.series, cursorUtcMs: filled.cursorUtcMs }]);
+    await h.unmount();
+  });
+
+  it('reads the session afresh instead of resuming a stale local copy', async () => {
+    const stored = orderSession(T0 + 120_000);
+    const reader = barReader(FLAT_BARS);
+    const h = await mountController([stored], new RepositoryStub([stored]), async () => reader);
+    h.repository.replace({ ...cancelledOrderSession(), cursorUtcMs: T0 + 180_000, revision: 9 });
+    await select(h);
+
+    expect(h.repository.fillCalls).toHaveLength(0);
+    expect(h.runtime.resumeCalls).toEqual([{ series: stored.series, cursorUtcMs: T0 + 180_000 }]);
+    await h.unmount();
+  });
+});
+
+describe('B2e-c3 — stale results are never adopted across a session switch', () => {
+  it('discards a resolution whose session was left mid-flight', async () => {
+    const reader = barReader(PENDING_BARS);
+    const h = await mountController([session()], new RepositoryStub([session()]), async () => reader);
+    await select(h);
+    h.repository.replace(orderSession());
+
+    const list = deferred<BacktestRepositoryResult<BacktestSession[]>>();
+    h.repository.listQueue.push(list.promise);
+    let outcome!: ForwardResolution;
+    await act(async () => {
+      const running = h.runtime.resolveForward(T0, T0 + 120_000);
+      await h.state().leaveSession();
+      list.resolve({ ok: true, value: [clone(orderSession())] });
+      outcome = await running;
+    });
+
+    expect(outcome).toEqual({ kind: 'abort' });
+    expect(h.repository.fillCalls).toHaveLength(0);
+    expect(h.state().activeSession).toBeNull();
+    await h.unmount();
+  });
+});
+
+describe('B2e-c3 — a retry may only replay the terms its candidate was chosen against', () => {
+  const divergentTerms = (patch: Partial<PendingOrderCreatedEvent>): BacktestSession => {
+    const base = orderSession();
+    return {
+      ...base,
+      orderEvents: base.orderEvents.map((event) => (event.kind === 'created' ? { ...event, ...patch } : event)),
+    };
+  };
+
+  // One case per immutable CREATED term, so each comparison is independently
+  // load-bearing: dropping any single one of them fails exactly its own case.
+  it.each([
+    ['type', { type: 'sell_limit' } as Partial<PendingOrderCreatedEvent>],
+    ['price', { price: 200 } as Partial<PendingOrderCreatedEvent>],
+    ['quantity', { quantity: 2 } as Partial<PendingOrderCreatedEvent>],
+    ['eventUtcMs', { eventUtcMs: T0 + 60_000 } as Partial<PendingOrderCreatedEvent>],
+  ])('treats a divergent %s as different terms for the same order id', (_field, patch) => {
+    expect(samePendingOrderTerms(orderSession(), divergentTerms(patch), OID)).toBe(false);
+  });
+
+  it('matches identical terms, and never matches across identity', () => {
+    expect(samePendingOrderTerms(orderSession(), orderSession(), OID)).toBe(true);
+    // A terminal order keeps its CREATED event untouched: append-only history.
+    expect(samePendingOrderTerms(orderSession(), cancelledOrderSession(), OID)).toBe(true);
+    // A missing CREATED event on either side is a divergence, not a match.
+    expect(samePendingOrderTerms(orderSession(), session(), OID)).toBe(false);
+    expect(samePendingOrderTerms(session(), orderSession(), OID)).toBe(false);
+    // A different orderId cannot borrow another order's CREATED event.
+    expect(samePendingOrderTerms(orderSession(), orderSession(), AID)).toBe(false);
+  });
+
+  it('does not retry a stale_revision against divergent order terms', async () => {
+    const reader = barReader(PENDING_BARS);
+    const h = await mountController([session()], new RepositoryStub([session()]), async () => reader);
+    await select(h);
+    h.repository.replace(orderSession());
+    h.repository.fillQueue.push(Promise.resolve({ ok: false, code: 'stale_revision', message: 'stale_revision' }));
+    h.repository.fillHook = () => {
+      const base = orderSession();
+      h.repository.replace({
+        ...base, revision: base.revision + 1,
+        orderEvents: base.orderEvents.map((event) => (event.kind === 'created' ? { ...event, price: 200 } : event)),
+      });
+      h.repository.fillHook = undefined;
+    };
+
+    let outcome!: ForwardResolution;
+    await act(async () => { outcome = await h.runtime.resolveForward(T0, T0 + 120_000); });
+
+    // The candidate was selected against the old terms; replaying it against
+    // new ones could commit a later fill than the canonical earliest trigger.
+    expect(h.repository.fillCalls).toHaveLength(1);
+    expect(outcome).toEqual({ kind: 'abort' });
+    await h.unmount();
+  });
+});
+
+describe('B2e-c3 — scan watermarks are session-scoped authority', () => {
+  /**
+   * An orderId is unique only WITHIN a session, so two sessions may legally hold
+   * the SAME orderId on different terms. Session A scans its order forward to a
+   * watermark W; session B then acquires the same orderId with a trigger that
+   * lies BEHIND W. If the watermark were keyed by orderId alone, B's first scan
+   * would start at W, skip its own order's entire earlier lifetime, and report
+   * no trigger — permanently losing an execution.
+   */
+  it('never lets one session watermark become another session scan floor for the same order id', async () => {
+    const reader = barReader(PENDING_BARS);
+    // Priced so no bar can ever trigger it: this order only advances a watermark.
+    const sessionA = orderSessionAt(SID, T0 - 60_000, T0 - 60_000, 50);
+    const sessionB = plainSessionAt(SID_B, T0 + 180_000);
+    const h = await mountController(
+      [sessionA, sessionB], new RepositoryStub([sessionA, sessionB]), async () => reader,
+    );
+
+    await select(h, SID);
+    let a!: ForwardResolution;
+    await act(async () => { a = await h.runtime.resolveForward(T0 - 60_000, T0 + 180_000); });
+    expect(a).toEqual({ kind: 'proceed' });
+    expect(h.repository.fillCalls).toHaveLength(0);
+
+    // Session A's watermark now stands at T0 + 180_000.
+    await select(h, SID_B);
+    // Another writer gives session B the SAME orderId, created far behind that
+    // watermark, with a trigger at T0 + 60_000 inside the skipped span.
+    h.repository.replace(orderSessionAt(SID_B, T0 + 180_000, T0, ORDER_PRICE));
+    const readsBefore = reader.reads.length;
+
+    let b!: ForwardResolution;
+    await act(async () => { b = await h.runtime.resolveForward(T0 + 180_000, T0 + 240_000); });
+
+    // Floored at session B's OWN creation instant, not session A's watermark.
+    expect(reader.reads[readsBefore].fromUtcMs).toBe(T0 - 60_000 + 1);
+    expect(h.repository.fillCalls).toHaveLength(1);
+    expect(h.repository.fillCalls[0].sessionId).toBe(SID_B);
+    expect(h.repository.fillCalls[0].command.bar).toEqual(PENDING_BARS[1]);
+    const durable = h.repository.sessions.find((item) => item.sessionId === SID_B)!;
+    expect(durable.orderEvents.some((event) => event.kind === 'filled' && event.eventUtcMs === TRIGGER_UTC_MS)).toBe(true);
+    // The trigger is behind the published cursor, so the frozen defensive path
+    // applies: the execution is committed and the movement aborts.
+    expect(b).toEqual({ kind: 'abort' });
+    await h.unmount();
+  });
+
+  it('keeps a session own watermark usable after visiting another session that holds the same order id', async () => {
+    const reader = barReader(FLAT_BARS);
+    const sessionA = orderSessionAt(SID, T0, T0, ORDER_PRICE);
+    const sessionB = plainSessionAt(SID_B, T0 + 180_000);
+    const h = await mountController(
+      [sessionA, sessionB], new RepositoryStub([sessionA, sessionB]), async () => reader,
+    );
+
+    await select(h, SID);
+    await act(async () => { await h.runtime.resolveForward(T0, T0 + 120_000); });
+
+    // Session B carries the same orderId, already terminal there. Its resolver
+    // prunes only its OWN entries, so session A's authority is untouched.
+    await select(h, SID_B);
+    h.repository.replace({ ...cancelledOrderSession(), sessionId: SID_B, cursorUtcMs: T0 + 180_000 });
+    await act(async () => { await h.runtime.resolveForward(T0 + 180_000, T0 + 240_000); });
+
+    // Back on A, with A's durable cursor where its last scan reached, so resume
+    // re-establishes the same floor and the next interval stays incremental.
+    h.repository.replace({ ...orderSessionAt(SID, T0 + 120_000, T0, ORDER_PRICE), revision: 9 });
+    await select(h, SID);
+    const readsBefore = reader.reads.length;
+    let again!: ForwardResolution;
+    await act(async () => { again = await h.runtime.resolveForward(T0 + 120_000, T0 + 180_000); });
+
+    expect(again).toEqual({ kind: 'proceed' });
+    expect(reader.reads[readsBefore].fromUtcMs).toBe(T0 + 120_000 - 60_000 + 1);
+    expect(h.repository.fillCalls).toHaveLength(0);
     await h.unmount();
   });
 });

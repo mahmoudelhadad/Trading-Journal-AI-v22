@@ -74,7 +74,7 @@ const TABS = [
 
 export default function App() {
   const replay = useReplayRuntime();
-  const replaySessions = useReplaySessions(replay.runtime, replay.snapshot);
+  const replaySessions = useReplaySessions(replay.runtime, replay.snapshot, { openReader: replay.openReader });
   // ── Core hooks — each owns exactly one LocalStorage-backed concern ──
   const { accounts, addAccount, editAccount, deleteAccount, hydrated: accountsHydrated } = useAccounts();
   const {

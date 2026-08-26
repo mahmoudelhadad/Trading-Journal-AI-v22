@@ -1,9 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useUserStorage } from '@contexts/UserStorageContext.js';
-import { canonicalActionEqual, createBacktestSession, projectBacktestSession, sameSessionSeries, validateInitialStop } from '@calculations/backtestSession.js';
-import { createBacktestSessionRepository, type BacktestRepositoryFailureCode, type BacktestSessionRepository } from '@services/backtestSessionRepository.js';
-import type { ReplayRuntime } from '@services/replayRuntime.js';
-import type { ReplaySnapshot } from '@apptypes/replay.js';
+import {
+  canonicalActionEqual, createBacktestSession, projectBacktestSession, sameSessionSeries, validateInitialStop,
+  workingPendingOrders, type PendingOrderFill,
+} from '@calculations/backtestSession.js';
+import { scanPendingOrderForward } from '@services/pendingOrderResolver.js';
+import {
+  createBacktestSessionRepository, type BacktestPendingFillFailureCode,
+  type BacktestPendingOrderCommands, type BacktestSessionRepository,
+} from '@services/backtestSessionRepository.js';
+import type { ForwardResolution, ReplayRuntime } from '@services/replayRuntime.js';
+import type { HistoricalBarReader } from '@services/historicalBarReader.js';
+import type { HistoricalBar } from '@apptypes/marketData.js';
+import type { ReplaySnapshot, ReplaySpeed, ReplayTimeframe } from '@apptypes/replay.js';
 import type {
   BacktestAction, BacktestSession, SessionProgress,
 } from '@apptypes/backtestSession.js';
@@ -13,6 +22,33 @@ interface PendingRecovery {
   kind: 'action' | 'completion';
   action?: BacktestAction;
 }
+
+/**
+ * The smallest in-memory record that identifies ONE ambiguous pending fill.
+ *
+ * It exists so an interrupted fill is retried as the SAME fill rather than
+ * minted afresh, and so no new candidate is started while one is unresolved.
+ * It is deliberately not persisted: if the durable write landed, the fresh
+ * session proves it through the FILLED event and its linked Entry; if it did
+ * not land, the order is still working and a deterministic rescan may safely
+ * mint a new identity.
+ */
+interface PendingFillRecovery {
+  sessionId: string;
+  orderId: string;
+  bar: HistoricalBar;
+  actionId: string;
+  tradeId: string;
+  clientCreatedAt: string;
+}
+
+/** What ONE pending-fill commit attempt sequence established. */
+type PendingFillCommit =
+  | { kind: 'committed'; session: BacktestSession; decisionUtcMs: number }
+  /** Another writer terminalized the order; the caller re-reasons from this session. */
+  | { kind: 'reclassify'; session: BacktestSession }
+  /** Nothing was established. The controller has already failed closed. */
+  | { kind: 'abandoned' };
 
 export interface ReplaySessionsState {
   sessions: BacktestSession[];
@@ -42,7 +78,7 @@ export interface ReplaySessionsState {
   recover(): Promise<void>;
 }
 
-const resultMessage = (code: BacktestRepositoryFailureCode) => ({
+const resultMessage = (code: BacktestPendingFillFailureCode) => ({
   stale_revision: 'This session changed in another tab. Reload the session before continuing.',
   outcome_unknown: 'The save outcome is unknown. Reload the session to resolve it safely.',
   id_collision: 'A saved action identity conflicts with this command. The session is safety-blocked.',
@@ -58,9 +94,14 @@ const resultMessage = (code: BacktestRepositoryFailureCode) => ({
   already_exists: 'That Replay session already exists.',
   invalid_session: 'The Replay session is not valid for this command.',
   invalid_action: 'The simulated action is invalid.',
+  invalid_order: 'The pending order is not valid for this command.',
+  pending_trigger_mismatch: 'The pending order no longer resolves against the scanned bar.',
 }[code] ?? code);
 
 export const REPLAY_CHECKPOINT_INTERVAL_MS = 1000;
+
+const FORWARD_PROCEED: ForwardResolution = { kind: 'proceed' };
+const FORWARD_ABORT: ForwardResolution = { kind: 'abort' };
 
 export function captureReplayProgress(snapshot: ReplaySnapshot): SessionProgress {
   return { cursorUtcMs: snapshot.nowUtcMs, displayTimeframe: snapshot.timeframe, speed: snapshot.speed };
@@ -86,6 +127,107 @@ export function resolvePendingActionRecovery(fresh: BacktestSession, pendingActi
   return canonicalActionEqual(found, pendingAction) ? 'committed' : 'collision';
 }
 
+/**
+ * The EARLIEST durable pending-fill decision instant inside `(previous, target]`,
+ * or null.
+ *
+ * The canonical FILLED event carries only the linkage; the Entry action it
+ * points at owns the fill truth, so the instant is read from that action. No
+ * validation is repeated here — a validated stored session is already proven to
+ * hold both halves of every pair, and a session that somehow does not simply
+ * contributes nothing rather than being repaired.
+ *
+ * This is what makes a fill another tab already committed settle THIS tab's
+ * movement. Concluding `proceed` merely because no order is still working would
+ * publish a cursor past an execution the shared session already contains.
+ */
+export function earliestPendingFillDecisionUtcMs(
+  session: BacktestSession,
+  previousCursorUtcMs: number,
+  targetCursorUtcMs: number,
+): number | null {
+  let earliest: number | null = null;
+  for (const event of session.orderEvents) {
+    if (event.kind !== 'filled') continue;
+    const entry = session.actions.find((action) => action.actionId === event.actionId);
+    if (entry === undefined) continue;
+    const decisionUtcMs = entry.fill.decisionUtcMs;
+    if (!(decisionUtcMs > previousCursorUtcMs && decisionUtcMs <= targetCursorUtcMs)) continue;
+    if (earliest === null || decisionUtcMs < earliest) earliest = decisionUtcMs;
+  }
+  return earliest;
+}
+
+/**
+ * Per-session, per-order in-memory scan watermarks.
+ *
+ * Scoped by BOTH ids because an `orderId` is unique only WITHIN one session:
+ * `appendPendingOrderCreated` rejects a duplicate against that session's own
+ * events alone, `placePendingOrder` probes only the session it was handed, and
+ * envelope decoding validates each stored session independently. Nothing
+ * anywhere makes an orderId unique across sessions, so a map keyed by orderId
+ * alone would let one session's watermark become another session's scan floor
+ * and silently skip that order's unscanned lifetime. The nesting makes the
+ * scope structural rather than a property of how ids happen to be minted.
+ */
+type ScannedThrough = Map<string, Map<string, number>>;
+
+function scannedThroughUtcMs(scanned: ScannedThrough, sessionId: string, orderId: string): number | undefined {
+  return scanned.get(sessionId)?.get(orderId);
+}
+
+function recordScannedThrough(scanned: ScannedThrough, sessionId: string, orderId: string, cursorUtcMs: number): void {
+  const perSession = scanned.get(sessionId) ?? new Map<string, number>();
+  perSession.set(orderId, cursorUtcMs);
+  scanned.set(sessionId, perSession);
+}
+
+function forgetScannedThrough(scanned: ScannedThrough, sessionId: string, orderId: string): void {
+  const perSession = scanned.get(sessionId);
+  if (perSession === undefined) return;
+  perSession.delete(orderId);
+  if (perSession.size === 0) scanned.delete(sessionId);
+}
+
+/**
+ * Drop watermarks for orders no longer working in THIS session.
+ *
+ * Only this session's own entries are ever inspected or removed, so another
+ * session's authority cannot be discarded merely because the same orderId is
+ * terminal or absent here.
+ */
+function pruneScannedThrough(
+  scanned: ScannedThrough, sessionId: string, working: readonly { orderId: string }[],
+): void {
+  const perSession = scanned.get(sessionId);
+  if (perSession === undefined) return;
+  for (const orderId of [...perSession.keys()]) {
+    if (!working.some((order) => order.orderId === orderId)) perSession.delete(orderId);
+  }
+  if (perSession.size === 0) scanned.delete(sessionId);
+}
+
+/**
+ * Whether both sessions carry the SAME CREATED terms for `orderId`.
+ *
+ * A stored CREATED event is append-only and its orderId is unique per session,
+ * so through every released command this is invariably true for a surviving
+ * order. It is proven rather than assumed because it is the precondition a
+ * pending-fill retry rests on: the candidate bar was chosen against these exact
+ * terms, and replaying it against different ones could commit a later fill than
+ * the canonical earliest trigger. A missing event on either side is a
+ * divergence like any other, and is reported as one.
+ */
+export function samePendingOrderTerms(
+  left: BacktestSession, right: BacktestSession, orderId: string,
+): boolean {
+  const before = left.orderEvents.find((event) => event.kind === 'created' && event.orderId === orderId);
+  const after = right.orderEvents.find((event) => event.kind === 'created' && event.orderId === orderId);
+  if (before === undefined || after === undefined || before.kind !== 'created' || after.kind !== 'created') return false;
+  return before.type === after.type && before.price === after.price
+    && before.quantity === after.quantity && before.eventUtcMs === after.eventUtcMs;
+}
+
 /** A fully resolved canonical intent. Every quantity here is already explicit. */
 export type ReplayActionIntent =
   | { kind: 'entry'; side: 'long' | 'short'; quantity: number; initialStopPrice: number | null }
@@ -109,7 +251,14 @@ export function buildCanonicalReplayAction(
 }
 
 export interface ReplaySessionsDependencies {
-  repository?: BacktestSessionRepository;
+  /**
+   * The pending-order commands are declared apart from the released port, so
+   * the intersection is named explicitly. Only `appendPendingFill` is consumed:
+   * B2e-c3 exposes no place or cancel command.
+   */
+  repository?: BacktestSessionRepository & BacktestPendingOrderCommands;
+  /** The composition's memoized canonical reader. Absent means no scan is possible. */
+  openReader?: () => Promise<HistoricalBarReader>;
 }
 
 export function useReplaySessions(
@@ -133,6 +282,31 @@ export function useReplaySessions(
   const mutationTail = useRef<Promise<boolean>>(Promise.resolve(true));
   const checkpointTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingCheckpoint = useRef<SessionProgress | null>(null);
+  const pendingFillRecovery = useRef<PendingFillRecovery | null>(null);
+  /**
+   * Per-order, IN-MEMORY only: the canonical cursor through which THIS
+   * controller has successfully scanned that working order.
+   *
+   * It is not repository freshness, not a persisted `resolvedThrough`, and not
+   * any kind of cross-tab ordering guarantee — it is solely a record of this
+   * controller's own completed scans, so a long-lived order is not rescanned
+   * from creation on every interval. Losing it (a refresh) is safe: the floor
+   * falls back to the order's CREATED instant and the whole lifetime is scanned
+   * again, which is exactly what a fresh page already has to do.
+   */
+  const scannedThrough = useRef<ScannedThrough>(new Map());
+  /**
+   * Mutable authority the ONE stable forward resolver reads through. c2 treats
+   * every `setForwardResolver` call — including one handed the same function —
+   * as a cancellation, so the resolver may never be rebuilt per render, and may
+   * therefore never close over a render-scoped value.
+   */
+  const runtimeRef = useRef(runtime);
+  const repositoryRef = useRef(repository);
+  const openReaderRef = useRef<(() => Promise<HistoricalBarReader>) | null>(dependencies.openReader ?? null);
+  useEffect(() => { runtimeRef.current = runtime; }, [runtime]);
+  useEffect(() => { repositoryRef.current = repository; }, [repository]);
+  useEffect(() => { openReaderRef.current = dependencies.openReader ?? null; }, [dependencies.openReader]);
 
   const mergeCanonicalSession = useCallback((session: BacktestSession) => {
     const next = [session, ...sessionsRef.current.filter((item) => item.sessionId !== session.sessionId)]
@@ -147,13 +321,15 @@ export function useReplaySessions(
     setActiveSession(session);
   }, [mergeCanonicalSession]);
 
-  const hardFail = useCallback((code: BacktestRepositoryFailureCode, pendingRecovery: PendingRecovery | null = null) => {
-    runtime.pause();
-    runtime.setSessionSafetyBlock(true);
+  // Reads the runtime through its ref so this stays identity-stable for the
+  // hook's whole life; the forward resolver depends on it.
+  const hardFail = useCallback((code: BacktestPendingFillFailureCode, pendingRecovery: PendingRecovery | null = null) => {
+    runtimeRef.current.pause();
+    runtimeRef.current.setSessionSafetyBlock(true);
     setSafetyBlocked(true);
     setError(resultMessage(code));
     recovery.current = pendingRecovery;
-  }, [runtime]);
+  }, []);
 
   const hydrate = useCallback(async () => {
     const generation = ownerGeneration.current;
@@ -171,6 +347,7 @@ export function useReplaySessions(
     sessionsRef.current = []; setActiveSession(null); setSessions([]); setHydrated(false); setPending(false); setSafetyBlocked(false); setError(null);
     runtime.releaseCanonicalCommand(); runtime.setSessionSafetyBlock(false); runtime.setSessionMutationBlocked(false); runtime.setSessionSeriesLock(null);
     recovery.current = null; mutationTail.current = Promise.resolve(true);
+    pendingFillRecovery.current = null; scannedThrough.current = new Map();
     void hydrate();
     return () => { ownerGeneration.current += 1; if (checkpointTimer.current !== null) clearTimeout(checkpointTimer.current); };
   }, [scope, hydrate, runtime]);
@@ -216,8 +393,222 @@ export function useReplaySessions(
     if (checkpointTimer.current !== null) { clearTimeout(checkpointTimer.current); checkpointTimer.current = null; }
   };
 
+  /**
+   * Commit ONE pending fill through the existing atomic repository command.
+   *
+   * `actionId`, `tradeId` and `clientCreatedAt` are minted ONCE here and
+   * replayed verbatim, which is the whole reason an interrupted fill is
+   * recoverable: `appendPendingFill` decides exact-pair recovery BEFORE both the
+   * terminal-order classification and the revision check, so re-issuing the
+   * identical command either recognizes the write that landed or performs the
+   * one that did not. At most one retry is authorized, and a new identity is
+   * never minted for the same candidate.
+   *
+   * No fill price, side, quantity or cursor is supplied — the command derives
+   * all of them from the one canonical bar, under its own lock.
+   */
+  const commitPendingFill = useCallback(async (
+    base: BacktestSession,
+    orderId: string,
+    bar: HistoricalBar,
+    view: { displayTimeframe: ReplayTimeframe; speed: ReplaySpeed },
+    isCurrent: () => boolean,
+  ): Promise<PendingFillCommit> => {
+    const repositoryNow = repositoryRef.current;
+    const actionId = crypto.randomUUID();
+    const tradeId = crypto.randomUUID();
+    const clientCreatedAt = new Date().toISOString();
+    const command: PendingOrderFill = {
+      orderId, bar, actionId, tradeId, clientCreatedAt,
+      displayTimeframe: view.displayTimeframe, speed: view.speed,
+    };
+    pendingFillRecovery.current = { sessionId: base.sessionId, orderId, bar, actionId, tradeId, clientCreatedAt };
+    let expectedRevision = base.revision;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const operation = repositoryNow.appendPendingFill(base.sessionId, expectedRevision, command, new Date().toISOString());
+      mutationTail.current = operation.then((result) => result.ok, () => false);
+      const result = await operation;
+      if (!isCurrent()) return { kind: 'abandoned' };
+      if (result.ok) {
+        pendingFillRecovery.current = null;
+        const entry = result.value.actions.find((action) => action.actionId === actionId);
+        if (entry === undefined) { hardFail('corrupt'); return { kind: 'abandoned' }; }
+        return { kind: 'committed', session: result.value, decisionUtcMs: entry.fill.decisionUtcMs };
+      }
+      const retryable = attempt === 0 && (result.code === 'stale_revision' || result.code === 'outcome_unknown');
+      // Everything else is a truthful hard failure, reported under its own code.
+      if (!retryable && result.code !== 'invalid_order') { hardFail(result.code); return { kind: 'abandoned' }; }
+      const listed = await repositoryNow.listSessions();
+      if (!isCurrent()) return { kind: 'abandoned' };
+      if (!listed.ok) { hardFail(listed.code); return { kind: 'abandoned' }; }
+      const refreshed = listed.value.find((item) => item.sessionId === base.sessionId);
+      if (refreshed === undefined) { hardFail('not_found'); return { kind: 'abandoned' }; }
+      // Another writer made the order terminal. There is nothing to retry; the
+      // caller re-reasons from the durable state that won.
+      if (result.code === 'invalid_order') return { kind: 'reclassify', session: refreshed };
+      const stillWorking = workingPendingOrders(refreshed).some((order) => order.orderId === orderId);
+      const ourPairLanded = refreshed.orderEvents.some(
+        (event) => event.kind === 'filled' && event.orderId === orderId && event.actionId === actionId,
+      );
+      if (!sameSessionSeries(refreshed.series, base.series)) { hardFail('invalid_session'); return { kind: 'abandoned' }; }
+      if (refreshed.status !== 'active' && !ourPairLanded) { hardFail('invalid_session'); return { kind: 'abandoned' }; }
+      // The candidate bar was selected against the terms this attempt started
+      // from, so it may only be replayed against those same terms. Recovering
+      // our OWN landed pair needs no such proof: the durable pair already IS
+      // the answer, whatever the order looks like now.
+      if (!ourPairLanded && !(stillWorking && samePendingOrderTerms(base, refreshed, orderId))) {
+        return { kind: 'reclassify', session: refreshed };
+      }
+      // Retry the IDENTICAL command against the revision now stored.
+      expectedRevision = refreshed.revision;
+    }
+    // Unreachable: the second attempt always returns from inside the loop.
+    return { kind: 'abandoned' };
+  }, [hardFail]);
+
+  /**
+   * B2e-c3 — the ONE stable forward-resolution port.
+   *
+   * ── WHY IT IS INSTALLED FOR EVERY ACTIVE SESSION ───────────────
+   * Installing it only while the LOCAL snapshot shows a working order would
+   * leave `resolver === null` whenever another tab created an order this tab
+   * has not observed yet, and c2 would then take its released fast path and
+   * publish straight past it. Local session state is never the authority for
+   * whether an order exists; the repository is, and it is read HERE.
+   *
+   * ── WHAT THIS DOES NOT ESTABLISH ───────────────────────────────
+   * A fresh read plus a creation-floored rescan does NOT linearize this
+   * movement against a pending-order CREATE committed by another tab AFTER the
+   * read and BEFORE c2 publishes the target: no such ordering exists in the
+   * repository, because a forward move leaves no durable record and CREATE is
+   * fenced only against the canonical execution high-water mark, never against
+   * stored progress. The guarantee here is strictly narrower: once this
+   * controller OBSERVES a working order, that order's unscanned lifetime is
+   * scanned from CREATED, so a trigger crossed during such a race is DETECTED
+   * on a later interval rather than permanently forgotten. Closing the race
+   * itself is a later cross-tab linearization checkpoint, which must land
+   * before any user-reachable pending-order creation command is exposed.
+   */
+  const resolveForwardMovement = useCallback(async (
+    previousCursorUtcMs: number,
+    targetCursorUtcMs: number,
+  ): Promise<ForwardResolution> => {
+    const runtimeNow = runtimeRef.current;
+    const captured = activeRef.current;
+    if (captured === null) return FORWARD_ABORT;
+    const sessionId = captured.sessionId;
+    const generation = ownerGeneration.current;
+    const selection = selectionAuthority.current;
+    const isCurrent = () => generation === ownerGeneration.current
+      && selection === selectionAuthority.current
+      && activeRef.current?.sessionId === sessionId;
+    // An ambiguous fill owns this session until `recover` resolves it; no second
+    // candidate is ever started underneath it.
+    if (pendingFillRecovery.current !== null) return FORWARD_ABORT;
+
+    // c2 holds the non-advancing barrier at A for the whole callback, so no
+    // checkpoint can capture a half-applied movement. The queued one is dropped
+    // and any already-running mutation is awaited, so the read below reflects
+    // every earlier local mutation.
+    cancelPendingCheckpoint();
+    const priorOk = await mutationTail.current;
+    if (!isCurrent()) return FORWARD_ABORT;
+    if (!priorOk) { hardFail('write_failed'); return FORWARD_ABORT; }
+
+    const listed = await repositoryRef.current.listSessions();
+    if (!isCurrent()) return FORWARD_ABORT;
+    if (!listed.ok) { hardFail(listed.code); return FORWARD_ABORT; }
+    const fresh = listed.value.find((item) => item.sessionId === sessionId);
+    if (fresh === undefined) { hardFail('not_found'); return FORWARD_ABORT; }
+    // Adopting only on a revision change keeps the steady playback cadence from
+    // publishing a new session object ten times a second for no change at all.
+    const publishFresh = (session: BacktestSession) => {
+      if (!isCurrent() || activeRef.current?.revision === session.revision) return;
+      adopt(session);
+    };
+
+    const snapshotNow = runtimeNow.getSnapshot();
+    if (!sameSessionSeries(fresh.series, captured.series) || !sameSessionSeries(fresh.series, snapshotNow.series)) {
+      publishFresh(fresh);
+      return FORWARD_ABORT;
+    }
+
+    // A fill another writer already made durable settles this interval outright.
+    const remote = earliestPendingFillDecisionUtcMs(fresh, previousCursorUtcMs, targetCursorUtcMs);
+    if (remote !== null) { publishFresh(fresh); return { kind: 'settled', cursorUtcMs: remote }; }
+
+    const working = workingPendingOrders(fresh);
+    // Within THIS session an order that is no longer working cannot be
+    // re-created under the same id, so its watermark can only accumulate.
+    // Dropped here rather than on each terminal path, so a terminal state
+    // reached by ANOTHER writer prunes it too. Only this session's entries are
+    // inspected — the same orderId in a different session is untouched.
+    pruneScannedThrough(scannedThrough.current, sessionId, working);
+    publishFresh(fresh);
+    // Valid storage cannot hold two working orders at once.
+    if (working.length > 1) { hardFail('corrupt'); return FORWARD_ABORT; }
+    if (working.length === 0) return FORWARD_PROCEED;
+    const order = working[0];
+
+    const openReader = openReaderRef.current;
+    if (openReader === null) return FORWARD_ABORT;
+    let reader: HistoricalBarReader;
+    try { reader = await openReader(); } catch { return FORWARD_ABORT; }
+    if (!isCurrent()) return FORWARD_ABORT;
+    const scan = await scanPendingOrderForward(reader, {
+      series: fresh.series,
+      order,
+      previousCursorUtcMs: scannedThroughUtcMs(scannedThrough.current, sessionId, order.orderId) ?? order.createdAtUtcMs,
+      targetCursorUtcMs,
+    });
+    if (!isCurrent()) return FORWARD_ABORT;
+    if (scan.kind === 'failed') return FORWARD_ABORT;
+    if (scan.kind === 'no_trigger') {
+      recordScannedThrough(scannedThrough.current, sessionId, order.orderId, targetCursorUtcMs);
+      return FORWARD_PROCEED;
+    }
+
+    const commit = await commitPendingFill(
+      fresh, order.orderId, scan.bar,
+      { displayTimeframe: snapshotNow.timeframe, speed: snapshotNow.speed }, isCurrent,
+    );
+    if (commit.kind === 'abandoned') return FORWARD_ABORT;
+    if (commit.kind === 'reclassify') {
+      publishFresh(commit.session);
+      const settled = earliestPendingFillDecisionUtcMs(commit.session, previousCursorUtcMs, targetCursorUtcMs);
+      if (settled !== null) return { kind: 'settled', cursorUtcMs: settled };
+      return workingPendingOrders(commit.session).length === 0 ? FORWARD_PROCEED : FORWARD_ABORT;
+    }
+    forgetScannedThrough(scannedThrough.current, sessionId, order.orderId);
+    publishFresh(commit.session);
+    // A trigger at or before the already-published cursor is the late-detection
+    // path for a CREATE this controller could not have observed in time. The
+    // execution is canonically true and is committed, but c2 correctly refuses a
+    // settled cursor outside `(A,B]`, and rewinding the runtime to it would
+    // invent a movement nobody requested — so the movement simply aborts and the
+    // runtime stays where it already is.
+    return commit.decisionUtcMs > previousCursorUtcMs && commit.decisionUtcMs <= targetCursorUtcMs
+      ? { kind: 'settled', cursorUtcMs: commit.decisionUtcMs }
+      : FORWARD_ABORT;
+  }, [adopt, commitPendingFill, hardFail]);
+
+  /**
+   * Installed on ACTIVE-SESSION PRESENCE alone.
+   *
+   * The dependency list is load-bearing. c2 cancels the in-flight resolution on
+   * every `setForwardResolver` call, so a dependency that moved with the session
+   * object, its revision, or its working-order set would let a locally committed
+   * fill cancel the very reestablish that fill just settled.
+   */
+  const hasActiveSession = activeSession !== null;
+  useEffect(() => {
+    if (!hasActiveSession) return;
+    runtime.setForwardResolver(resolveForwardMovement);
+    return () => { runtime.setForwardResolver(null); };
+  }, [hasActiveSession, resolveForwardMovement, runtime]);
+
   const createCurrentSession = useCallback(async () => {
-    if (pending || safetyBlocked) return;
+    if (pending || safetyBlocked || runtime.getSnapshot().canonicalBarrier !== null) return;
     const now = new Date().toISOString();
     const session = createBacktestSession({
       sessionId: crypto.randomUUID(), series: { ...snapshot.series }, progress: captureReplayProgress(snapshot), createdAt: now,
@@ -231,28 +622,87 @@ export function useReplaySessions(
     adopt(result.value); runtime.setSessionSeriesLock(result.value.series); runtime.pause();
   }, [adopt, hardFail, pending, repository, runtime, safetyBlocked, snapshot]);
 
+  /**
+   * Resolve a stored session's pending history BEFORE its cursor is exposed.
+   *
+   * `resumeSession` is deliberately resolver-free, so a stored cursor B would
+   * otherwise be published without ever asking whether the working order placed
+   * at C triggered somewhere in `(C, B]`. There is no persisted
+   * `resolvedThrough`, so the scan always covers the order's whole lifetime.
+   *
+   * Returns the session to resume — whose own cursor IS the fill instant when
+   * one was committed — or null, which means the caller must NOT resume at all.
+   */
+  const resolveStoredPendingHistory = useCallback(async (
+    stored: BacktestSession, isCurrent: () => boolean,
+  ): Promise<BacktestSession | null> => {
+    const working = workingPendingOrders(stored);
+    if (working.length > 1) { hardFail('corrupt'); return null; }
+    if (working.length === 0) return stored;
+    const order = working[0];
+    const openReader = openReaderRef.current;
+    if (openReader === null) return null;
+    let reader: HistoricalBarReader;
+    try { reader = await openReader(); } catch { return null; }
+    if (!isCurrent()) return null;
+    const scan = await scanPendingOrderForward(reader, {
+      series: stored.series,
+      order,
+      // The CREATED instant itself, so the effective window is exactly `(C, B]`:
+      // the bar the order was created inside is excluded and the bar STARTING at
+      // C, which closes after it, is the first eligible one.
+      previousCursorUtcMs: order.createdAtUtcMs,
+      targetCursorUtcMs: stored.cursorUtcMs,
+    });
+    if (!isCurrent()) return null;
+    if (scan.kind === 'failed') return null;
+    if (scan.kind === 'no_trigger') {
+      recordScannedThrough(scannedThrough.current, stored.sessionId, order.orderId, stored.cursorUtcMs);
+      return stored;
+    }
+    const commit = await commitPendingFill(
+      stored, order.orderId, scan.bar,
+      { displayTimeframe: stored.displayTimeframe, speed: stored.speed }, isCurrent,
+    );
+    if (commit.kind === 'abandoned') return null;
+    if (commit.kind === 'reclassify') return commit.session;
+    forgetScannedThrough(scannedThrough.current, stored.sessionId, order.orderId);
+    return commit.session;
+  }, [commitPendingFill, hardFail]);
+
   const selectSession = useCallback(async (sessionId: string) => {
     if (pending || safetyBlocked || snapshot.canonicalBarrier !== null) return;
     const session = sessionsRef.current.find((item) => item.sessionId === sessionId);
     if (!session) return;
     const generation = ownerGeneration.current;
     const selectionToken = ++selectionAuthority.current;
+    const isCurrent = () => generation === ownerGeneration.current && selectionToken === selectionAuthority.current;
     cancelPendingCheckpoint();
     const priorOk = await mutationTail.current;
-    if (generation !== ownerGeneration.current || selectionToken !== selectionAuthority.current) return;
+    if (!isCurrent()) return;
     if (!priorOk) { hardFail('write_failed'); return; }
-    const latest = sessionsRef.current.find((item) => item.sessionId === sessionId) ?? session;
+    // The stored session is read afresh, never taken from the local list: a
+    // session another tab has since advanced, filled or cancelled must be
+    // resumed as it actually stands.
+    const listed = await repository.listSessions();
+    if (!isCurrent()) return;
+    if (!listed.ok) { hardFail(listed.code); return; }
+    sessionsRef.current = listed.value; setSessions(listed.value);
+    const stored = listed.value.find((item) => item.sessionId === sessionId);
+    if (stored === undefined) { hardFail('not_found'); return; }
+    const latest = await resolveStoredPendingHistory(stored, isCurrent);
+    if (latest === null || !isCurrent()) return;
     runtime.setSessionSeriesLock(latest.series);
     runtime.pause();
     const committed = await runtime.resumeSession(latest.series, latest.cursorUtcMs);
-    if (generation !== ownerGeneration.current || selectionToken !== selectionAuthority.current) return;
+    if (!isCurrent()) return;
     if (!committed || !sameSessionSeries(runtime.getSnapshot().series, latest.series)) {
       runtime.setSessionSeriesLock(activeRef.current?.series ?? null);
       return;
     }
     runtime.setTimeframe(latest.displayTimeframe); runtime.setSpeed(latest.speed); runtime.pause();
     adopt(latest);
-  }, [adopt, hardFail, pending, runtime, safetyBlocked, snapshot.canonicalBarrier]);
+  }, [adopt, hardFail, pending, repository, resolveStoredPendingHistory, runtime, safetyBlocked, snapshot.canonicalBarrier]);
 
   const leaveSession = useCallback(async () => {
     if (pending || snapshot.canonicalBarrier !== null) return;
@@ -366,6 +816,16 @@ export function useReplaySessions(
   }, [adopt, hardFail, pending, repository, runtime, safetyBlocked, snapshot]);
 
   const recover = useCallback(async () => {
+    // A forward resolution owns the runtime while its barrier is held; resetting
+    // the mutation tail underneath it would let a later write bypass the very
+    // ordering the callback is relying on.
+    //
+    // Narrowed to that ONE barrier deliberately. Recovery is the released path
+    // that RELEASES a stranded manual `'action'`/`'completion'` barrier, so
+    // rejecting on any held barrier would make an unknown execution outcome
+    // permanently unrecoverable. `'pending_fill'` is exactly the barrier
+    // `releaseCanonicalCommand` already refuses to clear.
+    if (runtime.getSnapshot().canonicalBarrier === 'pending_fill') return;
     const generation = ownerGeneration.current;
     const result = await repository.listSessions();
     if (generation !== ownerGeneration.current) return;
@@ -381,7 +841,10 @@ export function useReplaySessions(
     }
     if (fresh !== null) { adopt(fresh); runtime.setSessionSeriesLock(fresh.series); }
     else { activeRef.current = null; setActiveSession(null); }
-    recovery.current = null; setSafetyBlocked(false); setError(null);
+    // The refreshed session IS the answer for an ambiguous pending fill: a write
+    // that landed is visible as a FILLED event and its linked Entry, and one that
+    // did not leaves the order working for a later deterministic rescan.
+    recovery.current = null; pendingFillRecovery.current = null; setSafetyBlocked(false); setError(null);
     runtime.setSessionSafetyBlock(false); runtime.releaseCanonicalCommand(); runtime.pause();
     mutationTail.current = Promise.resolve(true);
   }, [adopt, hardFail, repository, runtime]);

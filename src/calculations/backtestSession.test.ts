@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
   advancePendingOrderFrontier, appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated,
-  appendPendingOrderFill, calculateClosedTrade, canonicalActionEqual, createBacktestSession, projectBacktestSession,
+  appendPendingOrderFill, appendPendingOrderReplaced, calculateClosedTrade, canonicalActionEqual,
+  createBacktestSession, projectBacktestSession,
   upgradeLegacyBacktestSession, upgradeLegacyBacktestSessionV2, validateBacktestAction, validateBacktestSession,
   validateExecutionFill, validateLegacyBacktestSessionV1, validateLegacyBacktestSessionV2, workingPendingOrders,
-  type PendingOrderFill, type PendingOrderPlacement,
+  type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
 } from './backtestSession.js';
 import type { BacktestAction, BacktestEntryAction, BacktestSession } from '@apptypes/backtestSession.js';
 import type { HistoricalBar } from '@apptypes/marketData.js';
@@ -1942,5 +1943,190 @@ describe('B2e-c4 v2 byte language and legacy bootstrap', () => {
     expect(upgraded.schemaVersion).toBe(3);
     expect(upgraded.orderEvents).toEqual([]);
     expect(upgraded.pendingOrderFrontierUtcMs).toBe(T0 + 120_000);
+  });
+});
+
+/**
+ * B2e-e — the ATOMIC PENDING-ORDER PRICE REPLACEMENT.
+ *
+ * One semantic operation, one transform, one revision, one canonical byte
+ * representation. These tests pin the pair, its order, its instant, what it
+ * preserves, what it refuses, and the frontier equality that follows from being
+ * a cancellation and a placement at once.
+ */
+describe('B2e-e atomic pending-order price replacement', () => {
+  const REPLACEMENT_ORDER_ID = '5e000000-0000-4000-8000-0000000000e6';
+  const workingSession = () => appendPendingOrderCreated(session(), placement(), progress(), ISO);
+  const replacement = (overrides: Partial<PendingOrderReplacement> = {}): PendingOrderReplacement => ({
+    orderId: PLACE_ORDER_ID, newOrderId: REPLACEMENT_ORDER_ID, price: 101.5, ...overrides,
+  });
+
+  it('appends CANCELLED O1 then CREATED O2 at exactly the same instant', () => {
+    const working = workingSession();
+    const replaced = appendPendingOrderReplaced(working, replacement(), progress(), ISO);
+    expect(replaced.orderEvents).toEqual([
+      { kind: 'created', orderId: PLACE_ORDER_ID, eventUtcMs: T0, type: 'buy_stop', price: 100.25, quantity: 2 },
+      { kind: 'cancelled', orderId: PLACE_ORDER_ID, eventUtcMs: T0 },
+      { kind: 'created', orderId: REPLACEMENT_ORDER_ID, eventUtcMs: T0, type: 'buy_stop', price: 101.5, quantity: 2 },
+    ]);
+    expect(validateBacktestSession(replaced)).toBe(true);
+  });
+
+  /*
+   * THE CANONICAL ORDER, PINNED. `validatePendingOrderEvents` would accept the
+   * reverse — the two events are at the same instant and belong to different
+   * orders — but one semantic operation may have only ONE byte representation,
+   * or exact-pair recovery would have to recognize two.
+   */
+  it('emits the pair in ONE canonical order, cancellation first', () => {
+    const replaced = appendPendingOrderReplaced(workingSession(), replacement(), progress(), ISO);
+    const appended = replaced.orderEvents.slice(1).map((event) => [event.kind, event.orderId]);
+    expect(appended).toEqual([['cancelled', PLACE_ORDER_ID], ['created', REPLACEMENT_ORDER_ID]]);
+    // The reverse arrangement is a legal HISTORY, which is exactly why the
+    // canonical choice above has to be asserted rather than assumed.
+    const reversed: PendingOrderEvent[] = [
+      replaced.orderEvents[0], replaced.orderEvents[2], replaced.orderEvents[1],
+    ];
+    expect(validateBacktestSession({ ...replaced, orderEvents: reversed })).toBe(true);
+  });
+
+  it('burns EXACTLY ONE revision for the whole operation', () => {
+    const working = workingSession();
+    const replaced = appendPendingOrderReplaced(working, replacement(), progress(), ISO);
+    expect(replaced.revision).toBe(working.revision + 1);
+    // Composing the same outcome from the two released commands would burn two.
+    const composed = appendPendingOrderCreated(
+      appendPendingOrderCancelled(working, PLACE_ORDER_ID, progress(), ISO),
+      { orderId: REPLACEMENT_ORDER_ID, type: 'buy_stop', price: 101.5, quantity: 2 }, progress(), ISO,
+    );
+    expect(composed.revision).toBe(working.revision + 2);
+  });
+
+  it('keeps the session at schema v3 and adds no field of its own', () => {
+    const working = workingSession();
+    const replaced = appendPendingOrderReplaced(working, replacement(), progress(), ISO);
+    expect(replaced.schemaVersion).toBe(3);
+    expect(Object.keys(replaced).sort()).toEqual(Object.keys(working).sort());
+  });
+
+  it('preserves the type and the quantity of ALL FOUR order types', () => {
+    for (const type of ['buy_limit', 'sell_limit', 'buy_stop', 'sell_stop'] as PendingOrderType[]) {
+      for (const quantity of [1, 7]) {
+        const working = appendPendingOrderCreated(session(), placement({ type, quantity }), progress(), ISO);
+        const replaced = appendPendingOrderReplaced(working, replacement(), progress(), ISO);
+        expect(replaced.orderEvents[2]).toEqual({
+          kind: 'created', orderId: REPLACEMENT_ORDER_ID, eventUtcMs: T0, type, price: 101.5, quantity,
+        });
+      }
+    }
+  });
+
+  it('leaves exactly ONE working order, the replacement', () => {
+    const replaced = appendPendingOrderReplaced(workingSession(), replacement(), progress(), ISO);
+    const working = workingPendingOrders(replaced);
+    expect(working).toHaveLength(1);
+    expect(working[0]).toMatchObject({ orderId: REPLACEMENT_ORDER_ID, price: 101.5, type: 'buy_stop', quantity: 2 });
+  });
+
+  it('persists the supplied progress and wall-clock metadata', () => {
+    const replaced = appendPendingOrderReplaced(workingSession(), replacement(), {
+      cursorUtcMs: T0, displayTimeframe: '15m', speed: 5,
+    }, '2026-08-14T13:00:00.000Z');
+    expect(replaced).toMatchObject({
+      cursorUtcMs: T0, displayTimeframe: '15m', speed: 5, updatedAt: '2026-08-14T13:00:00.000Z',
+    });
+  });
+
+  it('validates the new price without rounding or snapping it', () => {
+    for (const price of [100.1, 0, -101.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => appendPendingOrderReplaced(workingSession(), replacement({ price }), progress(), ISO))
+        .toThrow('invalid_order');
+    }
+    expect(appendPendingOrderReplaced(workingSession(), replacement({ price: 100.5 }), progress(), ISO)
+      .orderEvents[2]).toMatchObject({ price: 100.5 });
+  });
+
+  it('refuses a replacement that changes nothing', () => {
+    expect(() => appendPendingOrderReplaced(workingSession(), replacement({ price: 100.25 }), progress(), ISO))
+      .toThrow('invalid_order');
+  });
+
+  it('rejects malformed, reused and self-referential identities', () => {
+    for (const bad of [
+      replacement({ orderId: 'not-a-uuid' }),
+      replacement({ newOrderId: 'not-a-uuid' }),
+      replacement({ newOrderId: PLACE_ORDER_ID }),
+      // O2 must be genuinely new to THIS session's history.
+      replacement({ newOrderId: PLACE_ORDER_ID, orderId: PLACE_ORDER_ID }),
+      replacement({ orderId: OTHER_ORDER_ID }),
+    ]) {
+      expect(() => appendPendingOrderReplaced(workingSession(), bad, progress(), ISO)).toThrow('invalid_order');
+    }
+  });
+
+  it('rejects a target that is not the durable working order', () => {
+    const cancelled = appendPendingOrderCancelled(workingSession(), PLACE_ORDER_ID, progress(), ISO);
+    expect(() => appendPendingOrderReplaced(cancelled, replacement(), progress(), ISO)).toThrow('invalid_order');
+    const filledSession = pendingSession() as BacktestSession;
+    expect(() => appendPendingOrderReplaced(filledSession, replacement({ orderId: ORDER_A }), progress(BAR_CLOSE), ISO))
+      .toThrow('invalid_order');
+  });
+
+  it('rejects replacement while completed, while rewound, and on malformed metadata', () => {
+    const working = workingSession();
+    expect(() => appendPendingOrderReplaced({ ...working, status: 'completed' }, replacement(), progress(), ISO))
+      .toThrow('completed');
+    expect(() => appendPendingOrderReplaced(working, replacement(), progress(T0 - 60_000), ISO)).toThrow('rewound');
+    expect(() => appendPendingOrderReplaced(working, replacement(), { ...progress(), speed: 3 as never }, ISO))
+      .toThrow('invalid_order');
+    expect(() => appendPendingOrderReplaced(working, replacement(), progress(), 'not-an-instant'))
+      .toThrow('invalid_order');
+  });
+
+  /*
+   * THE FRONTIER RULE. A replacement is a cancellation AND a placement, so it
+   * inherits both released guards and only equality survives them. Certifying
+   * `(F, E]` belongs to the caller, which is the only layer that reads market
+   * data; this transform never rebases E and never certifies anything itself.
+   */
+  it('refuses an edit instant BEHIND the certified frontier', () => {
+    const working = advancePendingOrderFrontier(workingSession(), T0 + 120_000);
+    // Placed at T0, frontier now at T0+120s, so an edit at T0+60s is behind it.
+    expect(() => appendPendingOrderReplaced(working, replacement(), progress(T0 + 60_000), ISO))
+      .toThrow('behind_frontier');
+  });
+
+  it('refuses an edit instant BEYOND the certified frontier', () => {
+    const working = workingSession();
+    expect(working.pendingOrderFrontierUtcMs).toBe(T0);
+    expect(() => appendPendingOrderReplaced(working, replacement(), progress(T0 + 60_000), ISO))
+      .toThrow('frontier_unresolved');
+    expect(workingPendingOrders(working)).toHaveLength(1);
+  });
+
+  it('accepts exactly E === F, at the frontier wherever it stands', () => {
+    const certified = advancePendingOrderFrontier(workingSession(), T0 + 120_000);
+    const replaced = appendPendingOrderReplaced(certified, replacement(), progress(T0 + 120_000), ISO);
+    expect(replaced.orderEvents.slice(1).map((event) => event.eventUtcMs)).toEqual([T0 + 120_000, T0 + 120_000]);
+    expect(replaced.pendingOrderFrontierUtcMs).toBe(T0 + 120_000);
+    expect(validateBacktestSession(replaced)).toBe(true);
+  });
+
+  it('may itself be replaced again, chaining one revision at a time', () => {
+    const THIRD = '5e000000-0000-4000-8000-0000000000e7';
+    const once = appendPendingOrderReplaced(workingSession(), replacement(), progress(), ISO);
+    const twice = appendPendingOrderReplaced(
+      once, { orderId: REPLACEMENT_ORDER_ID, newOrderId: THIRD, price: 102.75 }, progress(), ISO);
+    expect(twice.revision).toBe(once.revision + 1);
+    expect(twice.orderEvents).toHaveLength(5);
+    expect(workingPendingOrders(twice).map((order) => order.orderId)).toEqual([THIRD]);
+    expect(validateBacktestSession(twice)).toBe(true);
+  });
+
+  it('never touches the actions array or the certification frontier', () => {
+    const working = workingSession();
+    const replaced = appendPendingOrderReplaced(working, replacement(), progress(), ISO);
+    expect(replaced.actions).toEqual(working.actions);
+    expect(replaced.pendingOrderFrontierUtcMs).toBe(working.pendingOrderFrontierUtcMs);
   });
 });

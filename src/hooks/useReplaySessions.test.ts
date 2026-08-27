@@ -3,9 +3,11 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   advancePendingOrderFrontier, appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated,
-  appendPendingOrderFill, canonicalActionEqual, createBacktestSession, projectBacktestSession, sameSessionSeries,
+  appendPendingOrderFill, appendPendingOrderReplaced, canonicalActionEqual, createBacktestSession,
+  projectBacktestSession, sameSessionSeries,
   validateBacktestSession,
-  workingPendingOrders, type PendingOrderFill, type PendingOrderPlacement,
+  workingPendingOrders,
+  type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
 } from '@calculations/backtestSession.js';
 import { submitReplayEntryIntent } from '@components/replay/ReplayTradingPanel.js';
 import {
@@ -18,7 +20,8 @@ import { createUserStorageScope, type RawStorage, type UserStorageScope } from '
 import {
   BACKTEST_SESSIONS_STORAGE_KEY, createBacktestSessionRepository,
   type BacktestPendingCancelResult, type BacktestPendingFillResult, type BacktestPendingOrderCommands,
-  type BacktestPendingPlaceResult, type BacktestSessionRepository, type BacktestRepositoryResult,
+  type BacktestPendingPlaceResult, type BacktestPendingReplaceResult,
+  type BacktestSessionRepository, type BacktestRepositoryResult,
 } from '@services/backtestSessionRepository.js';
 import type { ForwardResolution, ForwardResolver, ReplayRuntime } from '@services/replayRuntime.js';
 import { createReplayRuntime } from '@services/replayRuntime.js';
@@ -28,6 +31,7 @@ import type {
 import type { HistoricalBar, HistoricalSeriesIdentity } from '@apptypes/marketData.js';
 import type { PendingOrderCreatedEvent } from '@apptypes/pendingOrder.js';
 import type { BacktestAction, BacktestEntryAction, BacktestSession, SessionProgress } from '@apptypes/backtestSession.js';
+import type { PendingOrderType } from '@apptypes/pendingOrder.js';
 import type { ReplaySnapshot } from '@apptypes/replay.js';
 
 const SID = '11111111-1111-4111-8111-111111111111';
@@ -202,6 +206,10 @@ class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderC
   cancelQueue: Array<Promise<BacktestPendingCancelResult>> = [];
   /** Runs INSIDE the cancel command, so a concurrent writer can be simulated mid-flight. */
   cancelHook: ((orderId: string) => void) | undefined = undefined;
+  replaceCalls: Array<{ sessionId: string; expectedRevision: number; replacement: PendingOrderReplacement; progress: SessionProgress }> = [];
+  replaceQueue: Array<Promise<BacktestPendingReplaceResult>> = [];
+  /** Runs INSIDE the replace command, so a concurrent writer can be simulated mid-flight. */
+  replaceHook: ((replacement: PendingOrderReplacement) => void) | undefined = undefined;
   frontierCalls: Array<{ sessionId: string; expectedRevision: number; targetUtcMs: number }> = [];
   frontierQueue: Array<Promise<BacktestRepositoryResult<BacktestSession>>> = [];
   /** Runs INSIDE the frontier command, so a concurrent writer can be simulated mid-flight. */
@@ -310,6 +318,49 @@ class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderC
     if (current.revision !== expectedRevision) return { ok: false as const, code: 'stale_revision' as const, message: 'stale_revision' };
     let next: BacktestSession;
     try { next = appendPendingOrderCancelled(current, orderId, progress, updatedAt); }
+    catch { return { ok: false as const, code: 'invalid_order' as const, message: 'invalid_order' }; }
+    this.replace(next); return { ok: true as const, value: clone(next) };
+  }
+
+  /**
+   * B2e-e — the atomic replacement, doubled with the REAL command's ordering.
+   *
+   * Exact-pair recovery is decided ahead of BOTH frontier guards and the
+   * revision check, because a retry reusing one O2 uuid depends on exactly that
+   * ordering. The full predicate is pinned by the repository's own suite; this
+   * double reproduces it faithfully enough for the controller to be exercised.
+   */
+  async replacePendingOrder(sessionId: string, expectedRevision: number, replacement: PendingOrderReplacement, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingReplaceResult> {
+    this.replaceCalls.push({ sessionId, expectedRevision, replacement: clone(replacement), progress: clone(progress) });
+    const hook = this.replaceHook; if (hook !== undefined) hook(clone(replacement));
+    const queued = this.replaceQueue.shift(); if (queued) return queued;
+    const current = this.sessions.find((item) => item.sessionId === sessionId)!;
+    const created = current.orderEvents.find(
+      (event): event is PendingOrderCreatedEvent => event.kind === 'created' && event.orderId === replacement.orderId);
+    if (created === undefined) return { ok: false as const, code: 'invalid_order' as const, message: 'invalid_order' };
+    const terminal = current.orderEvents.find((event) => event.kind !== 'created' && event.orderId === replacement.orderId);
+    const ours = current.orderEvents.filter((event) => event.orderId === replacement.newOrderId);
+    if (ours.length > 0) {
+      const recreated = ours.find((event): event is PendingOrderCreatedEvent => event.kind === 'created');
+      const landed = terminal !== undefined && terminal.kind === 'cancelled'
+        && terminal.eventUtcMs === progress.cursorUtcMs
+        && recreated !== undefined && recreated.eventUtcMs === progress.cursorUtcMs
+        && recreated.price === replacement.price
+        && recreated.type === created.type && recreated.quantity === created.quantity;
+      return landed
+        ? { ok: true as const, value: clone(current), idempotent: true }
+        : { ok: false as const, code: 'id_collision' as const, message: 'id_collision' };
+    }
+    if (terminal !== undefined) return { ok: false as const, code: 'invalid_order' as const, message: 'invalid_order' };
+    if (progress.cursorUtcMs < current.pendingOrderFrontierUtcMs) {
+      return { ok: false as const, code: 'behind_frontier' as const, message: 'behind_frontier' };
+    }
+    if (progress.cursorUtcMs > current.pendingOrderFrontierUtcMs) {
+      return { ok: false as const, code: 'frontier_unresolved' as const, message: 'frontier_unresolved' };
+    }
+    if (current.revision !== expectedRevision) return { ok: false as const, code: 'stale_revision' as const, message: 'stale_revision' };
+    let next: BacktestSession;
+    try { next = appendPendingOrderReplaced(current, replacement, progress, updatedAt); }
     catch { return { ok: false as const, code: 'invalid_order' as const, message: 'invalid_order' }; }
     this.replace(next); return { ok: true as const, value: clone(next) };
   }
@@ -4076,6 +4127,548 @@ describe('B2e-d remediation — post-read/pre-write pending-order race', () => {
     expect(repository.appendCalls).toHaveLength(1);
     expect(repository.listCalls).toBe(listsBefore);
     expect(h.state().safetyBlocked).toBe(true);
+    await h.unmount();
+  });
+});
+
+/**
+ * B2e-e — the pending-order PRICE-REPLACEMENT controller.
+ *
+ * The interesting halves are the frontier trichotomy and identity. `E === F` is
+ * the transform's only legal state, `E > F` must be CERTIFIED first (and a
+ * trigger found there makes the FILL win outright), and `E < F` is a soft
+ * convergence no certification could rescue. Throughout, O1 and O2 are both
+ * frozen for the command's whole lifetime.
+ */
+describe('B2e-e replacePendingOrderPrice', () => {
+  const NEW_PRICE = 99.5;
+  const OID_3 = '88888888-8888-4888-8888-888888888888';
+
+  async function mountWithOrder(
+    sessions: BacktestSession[], bars: HistoricalBar[] = FLAT_BARS, failReads = false,
+  ) {
+    const repository = new RepositoryStub(sessions);
+    const reader = barReader(bars, failReads);
+    const h = await mountController(sessions, repository, async () => reader);
+    await h.state().selectSession(sessions[0].sessionId);
+    return { ...h, reader };
+  }
+
+  /** Another tab cancelled O1 and placed its own replacement O3. */
+  const remoteO3Session = (): BacktestSession => appendPendingOrderCreated(
+    cancelledOrderSession(), { orderId: OID_3, type: 'buy_limit', price: 101, quantity: 1 },
+    { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, '2026-08-14T12:05:00.000Z');
+
+  it('replaces DIRECTLY when E === F, with no scan and no frontier write', async () => {
+    const h = await mountWithOrder([orderSession(T0, T0)]);
+    h.reader.reads.length = 0; h.repository.frontierCalls.length = 0;
+    await act(async () => { await h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
+    expect(h.reader.reads).toHaveLength(0);
+    expect(h.repository.frontierCalls).toHaveLength(0);
+    expect(h.repository.replaceCalls).toHaveLength(1);
+    expect(h.repository.replaceCalls[0].progress.cursorUtcMs).toBe(T0);
+    expect(h.repository.replaceCalls[0].replacement.orderId).toBe(OID);
+    expect(h.repository.replaceCalls[0].replacement.price).toBe(NEW_PRICE);
+    // Neither the cancel nor the place command was used to compose it.
+    expect(h.repository.cancelCalls).toHaveLength(0);
+    expect(h.repository.placeCalls).toHaveLength(0);
+    const fresh = h.state().activeSession!;
+    const working = workingPendingOrders(fresh);
+    expect(working).toHaveLength(1);
+    expect(working[0]).toMatchObject({ price: NEW_PRICE, type: 'buy_limit', quantity: 1 });
+    expect(working[0].orderId).toBe(h.repository.replaceCalls[0].replacement.newOrderId);
+    expect(h.state().error).toBeNull();
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    expect(h.runtime.getSnapshot().playState).toBe('paused');
+    await h.unmount();
+  });
+
+  it('writes ONE atomic pair burning ONE revision, never a cancel then a place', async () => {
+    const stored = orderSession(T0, T0);
+    const h = await mountWithOrder([stored]);
+    const before = h.repository.sessions.find((item) => item.sessionId === SID)!.revision;
+    await act(async () => { await h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
+    const fresh = h.state().activeSession!;
+    expect(fresh.revision).toBe(before + 1);
+    expect(fresh.orderEvents.map((event) => [event.kind, event.eventUtcMs]))
+      .toEqual([['created', T0], ['cancelled', T0], ['created', T0]]);
+    expect(fresh.schemaVersion).toBe(3);
+    await h.unmount();
+  });
+
+  it('mints O2 in the CONTROLLER, never from the caller', async () => {
+    const h = await mountWithOrder([orderSession(T0, T0)]);
+    await act(async () => { await h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
+    const minted = h.repository.replaceCalls[0].replacement.newOrderId;
+    expect(minted).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+    expect(minted).not.toBe(OID);
+    await h.unmount();
+  });
+
+  /*
+   * SAME-PRICE NO-OP. No barrier, no uuid, no repository call, no revision, no
+   * error. The command never leaves the controller at all.
+   */
+  it('does nothing at all for the price the order already carries', async () => {
+    const h = await mountWithOrder([orderSession(T0, T0)]);
+    const before = h.repository.sessions.find((item) => item.sessionId === SID)!.revision;
+    const captures = h.runtime.pendingCaptures;
+    await act(async () => { await h.state().replacePendingOrderPrice(OID, ORDER_PRICE); });
+    expect(h.repository.replaceCalls).toHaveLength(0);
+    expect(h.runtime.pendingCaptures).toBe(captures);      // no canonical command acquired
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    expect(h.repository.sessions.find((item) => item.sessionId === SID)!.revision).toBe(before);
+    expect(h.state().error).toBeNull();
+    await h.unmount();
+  });
+
+  it('E > F, no trigger: SCANS, advances F through E, RECLASSIFIES, then replaces', async () => {
+    const h = await mountWithOrder([orderSession(T0, T0)], FLAT_BARS);
+    await h.setSnapshot({ nowUtcMs: T0 + 180_000 });
+    h.reader.reads.length = 0; h.repository.frontierCalls.length = 0;
+    await act(async () => { await h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
+    expect(h.reader.reads.length).toBeGreaterThan(0);
+    expect(h.repository.frontierCalls).toEqual([
+      { sessionId: SID, expectedRevision: expect.any(Number), targetUtcMs: T0 + 180_000 },
+    ]);
+    // The certification write happened BEFORE the replacement, never after.
+    expect(h.repository.replaceCalls).toHaveLength(1);
+    expect(h.repository.replaceCalls[0].progress.cursorUtcMs).toBe(T0 + 180_000);
+    const fresh = h.state().activeSession!;
+    expect(fresh.pendingOrderFrontierUtcMs).toBeGreaterThanOrEqual(T0 + 180_000);
+    expect(workingPendingOrders(fresh)[0].price).toBe(NEW_PRICE);
+    expect(h.state().safetyBlocked).toBe(false);
+    await h.unmount();
+  });
+
+  it('advances the frontier even when the interval holds no canonical close', async () => {
+    // The transform's precondition is literally E === F, so an interval holding
+    // no close still needs F advanced through E. A `findLatestCanonicalClose`
+    // elision here would simply produce 'frontier_unresolved'.
+    const h = await mountWithOrder([orderSession(T0, T0)], FLAT_BARS);
+    await h.setSnapshot({ nowUtcMs: T0 + 30_000 });
+    h.repository.frontierCalls.length = 0;
+    await act(async () => { await h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
+    expect(h.repository.frontierCalls.map((call) => call.targetUtcMs)).toEqual([T0 + 30_000]);
+    expect(h.repository.replaceCalls).toHaveLength(1);
+    expect(workingPendingOrders(h.state().activeSession!)[0].price).toBe(NEW_PRICE);
+    await h.unmount();
+  });
+
+  /*
+   * FILL BEFORE EDIT. Exactly analogous to a certified cancel: the fill is
+   * canonically true, so it wins outright and the edit produces nothing.
+   */
+  it('E > F, trigger at T <= E: the FILL wins, no replacement, no CANCELLED, no rewind', async () => {
+    const h = await mountWithOrder([orderSession(T0, T0)], PENDING_BARS);
+    await h.setSnapshot({ nowUtcMs: T0 + 180_000 });
+    const cursorBefore = h.runtime.getSnapshot().nowUtcMs;
+    await act(async () => { await h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
+    expect(h.repository.fillCalls).toHaveLength(1);
+    expect(h.repository.replaceCalls).toHaveLength(0);
+    const fresh = h.state().activeSession!;
+    // No replacement O2 exists, and the edit appended no CANCELLED of its own.
+    expect(fresh.orderEvents.filter((event) => event.kind === 'created')).toHaveLength(1);
+    expect(fresh.orderEvents.some((event) => event.kind === 'cancelled')).toBe(false);
+    expect(fresh.orderEvents.some((event) => event.kind === 'filled')).toBe(true);
+    expect(fresh.actions.filter((entry) => entry.kind === 'entry')).toHaveLength(1);
+    // The user asked to move a price, not to navigate. No rewind to T.
+    expect(h.runtime.getSnapshot().nowUtcMs).toBe(cursorBefore);
+    expect(h.runtime.resumeCalls).toHaveLength(1);
+    expect(h.runtime.getSnapshot().playState).toBe('paused');
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    expect(h.state().safetyBlocked).toBe(false);
+    await h.unmount();
+  });
+
+  it('never derives a trigger from the runtime buffer — a failed READ replaces nothing', async () => {
+    const h = await mountWithOrder([orderSession(T0, T0)], PENDING_BARS, true);
+    await h.setSnapshot({ nowUtcMs: T0 + 180_000, bars: PENDING_BARS });
+    await act(async () => { await h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
+    expect(h.repository.replaceCalls).toHaveLength(0);
+    expect(h.repository.fillCalls).toHaveLength(0);
+    expect(h.repository.frontierCalls).toHaveLength(0);
+    expect(workingPendingOrders(h.state().activeSession!)[0].price).toBe(ORDER_PRICE);
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    await h.unmount();
+  });
+
+  /*
+   * E < F. The click-time gate reads THIS tab's view of the frontier; another
+   * tab can advance it between that render and the command's own fresh read.
+   */
+  it('E < F: soft behind_frontier — no write, no rebase, no safety block', async () => {
+    const h = await mountWithOrder([orderSession(T0, T0)]);
+    // Certified far past our frozen edit cursor by another writer.
+    h.repository.replace(advancePendingOrderFrontier(orderSession(T0, T0), T0 + 600_000));
+    await act(async () => { await h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
+    expect(h.repository.replaceCalls).toHaveLength(0);
+    expect(h.repository.frontierCalls).toHaveLength(0);          // never certified backwards
+    expect(h.state().error).toBe('The Replay cursor is behind resolved pending-order history.');
+    expect(h.state().safetyBlocked).toBe(false);
+    // Fresh durable truth was adopted, and the order still carries its old price.
+    expect(h.state().activeSession!.pendingOrderFrontierUtcMs).toBe(T0 + 600_000);
+    expect(workingPendingOrders(h.state().activeSession!)[0].price).toBe(ORDER_PRICE);
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    expect(h.runtime.getSnapshot().playState).toBe('paused');
+    await h.unmount();
+  });
+
+  it('converges truthfully when another tab already FILLED or CANCELLED O1', async () => {
+    const filled = await mountWithOrder([orderSession(T0, T0)]);
+    filled.repository.replace(remotelyFilledSession());
+    await act(async () => { await filled.state().replacePendingOrderPrice(OID, NEW_PRICE); });
+    expect(filled.repository.replaceCalls).toHaveLength(0);
+    expect(filled.state().safetyBlocked).toBe(false);
+    expect(filled.state().error).toBe('The pending order is no longer working; the saved state was reloaded.');
+    expect(filled.state().activeSession!.orderEvents.some((event) => event.kind === 'filled')).toBe(true);
+    await filled.unmount();
+
+    const cancelled = await mountWithOrder([orderSession(T0, T0)]);
+    cancelled.repository.replace(cancelledOrderSession());
+    await act(async () => { await cancelled.state().replacePendingOrderPrice(OID, NEW_PRICE); });
+    expect(cancelled.repository.replaceCalls).toHaveLength(0);
+    expect(cancelled.state().safetyBlocked).toBe(false);
+    expect(workingPendingOrders(cancelled.state().activeSession!)).toHaveLength(0);
+    await cancelled.unmount();
+  });
+
+  /*
+   * NO TARGET SUBSTITUTION. O1's identity is frozen for the command's whole
+   * lifetime; a replacement O3 another tab placed is durable truth to adopt,
+   * never something this edit may re-price on O1's behalf.
+   */
+  it('never re-prices a DIFFERENT working order that replaced O1 elsewhere', async () => {
+    const h = await mountWithOrder([orderSession(T0, T0)]);
+    h.repository.replace(remoteO3Session());
+    await act(async () => { await h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
+    expect(h.repository.replaceCalls).toHaveLength(0);
+    expect(h.state().error).toBe('A different pending order is now working; nothing was changed.');
+    expect(h.state().safetyBlocked).toBe(false);
+    const working = workingPendingOrders(h.state().activeSession!);
+    expect(working.map((order) => order.orderId)).toEqual([OID_3]);
+    expect(working[0].price).toBe(101);                       // O3 untouched
+    await h.unmount();
+  });
+
+  it('refuses an intended order that is not the durable working one', async () => {
+    const h = await mountWithOrder([orderSession(T0, T0)]);
+    await act(async () => { await h.state().replacePendingOrderPrice(OID_3, NEW_PRICE); });
+    expect(h.repository.replaceCalls).toHaveLength(0);
+    expect(h.runtime.pendingCaptures).toBe(0);                // no barrier was ever taken
+    expect(workingPendingOrders(h.state().activeSession!)[0].price).toBe(ORDER_PRICE);
+    await h.unmount();
+  });
+
+  it('reclassifies rather than blocking when the write races a terminal event', async () => {
+    const h = await mountWithOrder([orderSession(T0, T0)]);
+    h.repository.replaceQueue = [Promise.resolve({ ok: false as const, code: 'invalid_order' as const, message: 'invalid_order' })];
+    h.repository.replaceHook = () => { h.repository.replace(remotelyFilledSession()); };
+    await act(async () => { await h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(h.state().activeSession!.orderEvents.some((event) => event.kind === 'filled')).toBe(true);
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    await h.unmount();
+  });
+
+  it('retries a contended write ONCE, carrying the SAME O2 uuid', async () => {
+    const h = await mountWithOrder([orderSession(T0, T0)]);
+    h.repository.replaceQueue = [Promise.resolve({ ok: false as const, code: 'stale_revision' as const, message: 'stale_revision' })];
+    await act(async () => { await h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
+    expect(h.repository.replaceCalls).toHaveLength(2);
+    // A fresh id on the retry would create a SECOND order rather than recover.
+    expect(h.repository.replaceCalls[1].replacement.newOrderId)
+      .toBe(h.repository.replaceCalls[0].replacement.newOrderId);
+    expect(h.repository.replaceCalls[1].replacement.orderId).toBe(OID);
+    expect(h.repository.replaceCalls[1].replacement.price).toBe(NEW_PRICE);
+    expect(workingPendingOrders(h.state().activeSession!)).toHaveLength(1);
+    expect(workingPendingOrders(h.state().activeSession!)[0].price).toBe(NEW_PRICE);
+    expect(h.state().safetyBlocked).toBe(false);
+    await h.unmount();
+  });
+
+  it('never blind-retries a contention it cannot classify as the same command', async () => {
+    // The revision moved BECAUSE another tab replaced O1 with its own O3.
+    // Copying the newer revision and reissuing would re-price a stranger.
+    const h = await mountWithOrder([orderSession(T0, T0)]);
+    h.repository.replaceQueue = [Promise.resolve({ ok: false as const, code: 'stale_revision' as const, message: 'stale_revision' })];
+    h.repository.replaceHook = () => { h.repository.replace(remoteO3Session()); };
+    await act(async () => { await h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
+    expect(h.repository.replaceCalls).toHaveLength(1);
+    expect(h.state().error).toBe('A different pending order is now working; nothing was changed.');
+    expect(workingPendingOrders(h.state().activeSession!).map((order) => order.orderId)).toEqual([OID_3]);
+    expect(h.state().safetyBlocked).toBe(false);
+    await h.unmount();
+  });
+
+  /*
+   * OUTCOME_UNKNOWN. The write landed; the fresh read PROVES the exact pair, so
+   * the command recovers as an idempotent success with no second write and no
+   * error at all.
+   */
+  it('recovers an outcome_unknown replacement that actually landed', async () => {
+    const h = await mountWithOrder([orderSession(T0, T0)]);
+    h.repository.replaceHook = (replacement) => {
+      if (h.repository.replaceCalls.length !== 1) return;
+      const current = h.repository.sessions.find((item) => item.sessionId === SID)!;
+      h.repository.replace(appendPendingOrderReplaced(current, replacement,
+        { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, ISO));
+    };
+    h.repository.replaceQueue = [Promise.resolve({ ok: false as const, code: 'outcome_unknown' as const, message: 'outcome_unknown' })];
+    await act(async () => { await h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
+    // Recognized from fresh durable truth; no second write was needed.
+    expect(h.repository.replaceCalls).toHaveLength(1);
+    const working = workingPendingOrders(h.state().activeSession!);
+    expect(working).toHaveLength(1);
+    expect(working[0].price).toBe(NEW_PRICE);
+    expect(working[0].orderId).toBe(h.repository.replaceCalls[0].replacement.newOrderId);
+    expect(h.state().error).toBeNull();
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    expect(h.runtime.getSnapshot().playState).toBe('paused');
+    await h.unmount();
+  });
+
+  it('still recognizes its landed pair after O2 has itself become terminal', async () => {
+    const h = await mountWithOrder([orderSession(T0, T0)]);
+    h.repository.replaceHook = (replacement) => {
+      if (h.repository.replaceCalls.length !== 1) return;
+      const current = h.repository.sessions.find((item) => item.sessionId === SID)!;
+      const landed = appendPendingOrderReplaced(current, replacement,
+        { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, ISO);
+      // O2 cancelled afterwards. LATER history cannot unmake the pair.
+      h.repository.replace(appendPendingOrderCancelled(landed, replacement.newOrderId,
+        { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, ISO));
+    };
+    h.repository.replaceQueue = [Promise.resolve({ ok: false as const, code: 'outcome_unknown' as const, message: 'outcome_unknown' })];
+    await act(async () => { await h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
+    expect(h.repository.replaceCalls).toHaveLength(1);
+    expect(h.state().error).toBeNull();
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(workingPendingOrders(h.state().activeSession!)).toHaveLength(0);
+    await h.unmount();
+  });
+
+  it('hard-fails on storage damage and on an identity collision', async () => {
+    for (const code of ['corrupt', 'verification_failed', 'owner_mismatch', 'id_collision'] as const) {
+      const h = await mountWithOrder([orderSession(T0, T0)]);
+      h.repository.replaceQueue = [Promise.resolve({ ok: false as const, code, message: code })];
+      await act(async () => { await h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
+      expect(h.state().safetyBlocked, code).toBe(true);
+      // The barrier belongs to `recover` now; the command never releases it.
+      expect(h.runtime.getSnapshot().canonicalBarrier, code).toBe('action');
+      await h.unmount();
+    }
+  });
+
+  it('is refused outright while a canonical barrier is already held', async () => {
+    const h = await mountWithOrder([orderSession(T0, T0)]);
+    await h.setSnapshot({ canonicalBarrier: 'pending_fill' });
+    await act(async () => { await h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
+    expect(h.repository.replaceCalls).toHaveLength(0);
+    expect(h.runtime.pendingCaptures).toBe(0);
+    await h.unmount();
+  });
+
+  it('is withheld while the cursor cannot SEE the order it would re-price', async () => {
+    const ahead = orderSessionAt(SID, T0, T0 + 300_000, ORDER_PRICE);
+    const h = await mountWithOrder([ahead]);
+    await act(async () => { await h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
+    expect(h.repository.replaceCalls).toHaveLength(0);
+    expect(h.runtime.pendingCaptures).toBe(0);
+    await h.unmount();
+  });
+
+  it('abandons without retrying when OWNER authority is lost mid-write', async () => {
+    const h = await mountWithOrder([orderSession(T0, T0)]);
+    const stub = h.repository;
+    const gate = deferred<BacktestPendingReplaceResult>();
+    stub.replaceQueue = [gate.promise];
+    let command!: Promise<void>;
+    await act(async () => { command = h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
+    // The signed-in owner changes while the write is still in flight, which
+    // resets the controller and releases every barrier it owned.
+    await h.render(OWNER_B, new RepositoryStub([]));
+    await act(async () => {
+      gate.resolve({ ok: false, code: 'stale_revision', message: 'stale_revision' });
+      await command;
+    });
+    // No retry was issued under the lost authority, nothing was blocked, and the
+    // abandoned command never released a barrier a newer owner might hold.
+    expect(stub.replaceCalls).toHaveLength(1);
+    expect(h.state().safetyBlocked).toBe(false);
+    await h.unmount();
+  });
+
+  it('ends every committed outcome paused, with the barrier released', async () => {
+    for (const [label, bars, cursor] of [
+      ['direct', FLAT_BARS, T0], ['certified', FLAT_BARS, T0 + 180_000], ['fill wins', PENDING_BARS, T0 + 180_000],
+    ] as Array<[string, HistoricalBar[], number]>) {
+      const h = await mountWithOrder([orderSession(T0, T0)], bars);
+      if (cursor !== T0) await h.setSnapshot({ nowUtcMs: cursor });
+      await act(async () => { await h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
+      expect(h.runtime.getSnapshot().canonicalBarrier, label).toBeNull();
+      expect(h.runtime.getSnapshot().playState, label).toBe('paused');
+      expect(h.state().pending, label).toBe(false);
+      expect(h.state().safetyBlocked, label).toBe(false);
+      await h.unmount();
+    }
+  });
+
+  it('preserves the type and quantity of every order type it re-prices', async () => {
+    for (const type of ['buy_limit', 'sell_limit', 'buy_stop', 'sell_stop'] as const) {
+      const placed = appendPendingOrderCreated(
+        createBacktestSession({
+          sessionId: SID, series: session().series,
+          progress: { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, createdAt: ISO,
+        }),
+        { orderId: OID, type, price: ORDER_PRICE, quantity: 4 },
+        { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, ISO,
+      );
+      const h = await mountWithOrder([placed]);
+      await act(async () => { await h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
+      // The command surface carries neither, so neither can be changed by it.
+      expect(Object.keys(h.repository.replaceCalls[0].replacement).sort())
+        .toEqual(['newOrderId', 'orderId', 'price']);
+      expect(workingPendingOrders(h.state().activeSession!)[0])
+        .toMatchObject({ type, quantity: 4, price: NEW_PRICE });
+      await h.unmount();
+    }
+  });
+
+  /*
+   * OUR OWN O2 UUID IS SEMANTIC IDENTITY, NOT JUST ANOTHER ORDER.
+   *
+   * The uuid is minted by this command and by nothing else, so finding it in
+   * fresh durable history under terms we never commanded is evidence about US,
+   * not about another writer. It is not remote convergence, not 'a different
+   * order is working now', and not an ordinary contended write: it is damage,
+   * and it takes the same 'id_collision' hard-failure policy the repository
+   * applies. Only the EXACT five-part pair recovers as a success.
+   */
+  const PROGRESS_T0 = { cursorUtcMs: T0, displayTimeframe: '1m' as const, speed: 1 as const };
+  type Mounted = Awaited<ReturnType<typeof mountWithOrder>>;
+
+  /**
+   * Makes the FIRST write report 'outcome_unknown' while `build` decides what
+   * durable history the recovery read then finds.
+   */
+  const recoverInto = (
+    h: Mounted, build: (replacement: PendingOrderReplacement, current: BacktestSession) => BacktestSession,
+  ) => {
+    h.repository.replaceHook = (replacement) => {
+      if (h.repository.replaceCalls.length !== 1) return;
+      const current = h.repository.sessions.find((item) => item.sessionId === SID)!;
+      h.repository.replace(build(replacement, current));
+    };
+    h.repository.replaceQueue = [Promise.resolve(
+      { ok: false as const, code: 'outcome_unknown' as const, message: 'outcome_unknown' })];
+  };
+
+  /** One O2 CREATED carrying OUR uuid, appended after a legal cancel of O1. */
+  const damagedO2 = (
+    current: BacktestSession, newOrderId: string,
+    order: { type: PendingOrderType; price: number; quantity: number },
+    createdAtUtcMs = T0,
+  ): BacktestSession => appendPendingOrderCreated(
+    appendPendingOrderCancelled(current, OID, PROGRESS_T0, ISO),
+    { orderId: newOrderId, ...order }, { ...PROGRESS_T0, cursorUtcMs: createdAtUtcMs }, ISO);
+
+  const expectCollision = (h: Mounted, label: string) => {
+    expect(h.state().safetyBlocked, label).toBe(true);
+    expect(h.state().error, label)
+      .toBe('A saved action identity conflicts with this command. The session is safety-blocked.');
+    expect(h.state().pending, label).toBe(false);
+    // No second write, and the damaged history was never adopted or published.
+    expect(h.repository.replaceCalls, label).toHaveLength(1);
+    expect(h.state().activeSession!.orderEvents, label).toHaveLength(1);
+    // The barrier belongs to `recover` now; the command never releases it.
+    expect(h.runtime.getSnapshot().canonicalBarrier, label).toBe('action');
+  };
+
+  it('recovers ONLY the EXACT five-part pair as a landed success', async () => {
+    const h = await mountWithOrder([orderSession(T0, T0)]);
+    recoverInto(h, (replacement, current) =>
+      appendPendingOrderReplaced(current, replacement, PROGRESS_T0, ISO));
+    await act(async () => { await h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
+    expect(h.repository.replaceCalls).toHaveLength(1);
+    expect(h.state().error).toBeNull();
+    expect(h.state().safetyBlocked).toBe(false);
+    const working = workingPendingOrders(h.state().activeSession!);
+    expect(working[0].price).toBe(NEW_PRICE);
+    expect(working[0].orderId).toBe(h.repository.replaceCalls[0].replacement.newOrderId);
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    await h.unmount();
+  });
+
+  it('hard-fails id_collision when OUR O2 uuid landed at a divergent PRICE', async () => {
+    const h = await mountWithOrder([orderSession(T0, T0)]);
+    recoverInto(h, (replacement, current) =>
+      appendPendingOrderReplaced(current, { ...replacement, price: 101 }, PROGRESS_T0, ISO));
+    await act(async () => { await h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
+    expectCollision(h, 'price');
+    await h.unmount();
+  });
+
+  it('hard-fails id_collision when OUR O2 uuid landed at a divergent INSTANT', async () => {
+    const h = await mountWithOrder([orderSession(T0, T0)]);
+    // O1 CANCELLED at E, but O2 CREATED a minute later: not the atomic pair.
+    recoverInto(h, (replacement, current) => damagedO2(
+      current, replacement.newOrderId,
+      { type: 'buy_limit', price: NEW_PRICE, quantity: 1 }, T0 + 60_000));
+    await act(async () => { await h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
+    expectCollision(h, 'instant');
+    await h.unmount();
+  });
+
+  it('hard-fails id_collision on a divergent TYPE or QUANTITY under our uuid', async () => {
+    for (const [label, order] of [
+      ['type', { type: 'sell_stop' as const, price: NEW_PRICE, quantity: 1 }],
+      ['quantity', { type: 'buy_limit' as const, price: NEW_PRICE, quantity: 9 }],
+    ] as Array<[string, { type: PendingOrderType; price: number; quantity: number }]>) {
+      const h = await mountWithOrder([orderSession(T0, T0)]);
+      recoverInto(h, (replacement, current) => damagedO2(current, replacement.newOrderId, order));
+      await act(async () => { await h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
+      expectCollision(h, label);
+      await h.unmount();
+    }
+  });
+
+  it('leaves a DIFFERENT uuid to the ordinary soft convergence during recovery', async () => {
+    // O3 is a stranger's replacement, not our identity under strange terms. It
+    // is durable truth to adopt and render, and no substitution target.
+    const h = await mountWithOrder([orderSession(T0, T0)]);
+    recoverInto(h, () => remoteO3Session());
+    await act(async () => { await h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
+    expect(h.repository.replaceCalls).toHaveLength(1);
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(h.state().error).toBe('A different pending order is now working; nothing was changed.');
+    expect(workingPendingOrders(h.state().activeSession!).map((order) => order.orderId)).toEqual([OID_3]);
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    await h.unmount();
+  });
+
+  /*
+   * SERIES BEFORE THE LANDED CLASSIFICATION. Authority is established
+   * outside-in, and bytes that satisfy the pair say nothing if they belong to a
+   * contract this command never commanded.
+   */
+  it('validates the SERIES before it will read a replacement pair as landed', async () => {
+    const h = await mountWithOrder([orderSession(T0, T0)]);
+    recoverInto(h, (replacement, current) => {
+      const landed = appendPendingOrderReplaced(current, replacement, PROGRESS_T0, ISO);
+      return { ...landed, series: { ...landed.series, expiryMonth: 12 } };
+    });
+    await act(async () => { await h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
+    // Never declared landed, never published as our success under that contract.
+    expect(h.state().error).toBe('The Replay contract changed; the pending order was not changed.');
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(h.state().pending).toBe(false);
+    expect(h.repository.replaceCalls).toHaveLength(1);            // no retry either
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    expect(h.runtime.getSnapshot().playState).toBe('paused');
     await h.unmount();
   });
 });

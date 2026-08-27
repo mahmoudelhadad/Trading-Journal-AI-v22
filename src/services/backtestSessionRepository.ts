@@ -1,10 +1,11 @@
 import type { UserStorageScope } from './storageNamespace.js';
 import {
   advancePendingOrderFrontier, appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated,
-  appendPendingOrderFill, buildPendingFillEntryAction, canonicalActionEqual, isUuid, projectBacktestSession,
+  appendPendingOrderFill, appendPendingOrderReplaced, buildPendingFillEntryAction, canonicalActionEqual,
+  isUuid, projectBacktestSession,
   resolvePendingFillDecision, upgradeLegacyBacktestSession, upgradeLegacyBacktestSessionV2, validateBacktestAction,
   validateBacktestSession, validateLegacyBacktestSessionV1, validateLegacyBacktestSessionV2, workingPendingOrders,
-  type PendingOrderFill, type PendingOrderPlacement,
+  type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
 } from '@calculations/backtestSession.js';
 import { PENDING_ORDER_FILL_BASIS, type BacktestAction, type BacktestSession, type SessionProgress } from '@apptypes/backtestSession.js';
 import type { PendingOrderCreatedEvent } from '@apptypes/pendingOrder.js';
@@ -88,6 +89,20 @@ export type BacktestPendingCancelResult = { ok: true; value: BacktestSession; id
   | { ok: false; code: BacktestPendingCancelFailureCode; message: string };
 
 /**
+ * B2e-e — a price REPLACEMENT is simultaneously a cancellation and a placement,
+ * so it is the one command that can emit BOTH frontier codes, and they say
+ * opposite things: 'behind_frontier' means the edit instant sits behind
+ * certified history, 'frontier_unresolved' means it sits beyond it. Declared as
+ * its own union rather than by widening either neighbour, so neither the place
+ * surface nor the cancel surface gains a code it can never produce.
+ */
+export type BacktestPendingReplaceFailureCode =
+  BacktestPendingOrderFailureCode | 'behind_frontier' | 'frontier_unresolved';
+
+export type BacktestPendingReplaceResult = { ok: true; value: BacktestSession; idempotent?: boolean }
+  | { ok: false; code: BacktestPendingReplaceFailureCode; message: string };
+
+/**
  * 'pending_trigger_mismatch' is the ONLY fill-specific code, and it is confined
  * to this one command. It says exactly one thing: the supplied bar does not
  * produce a valid B2e-a trigger decision for the target order — predicate
@@ -119,6 +134,16 @@ export interface BacktestSessionRepository {
 export interface BacktestPendingOrderCommands {
   placePendingOrder(sessionId: string, expectedRevision: number, order: PendingOrderPlacement, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingPlaceResult>;
   cancelPendingOrder(sessionId: string, expectedRevision: number, orderId: string, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingCancelResult>;
+  /**
+   * B2e-e — replace one working pending order's PRICE as ONE logical mutation.
+   *
+   * The input carries only what the repository and the domain actually need:
+   * which order, which brand-new identity replaces it, at what price, under
+   * which captured progress. The TYPE and the QUANTITY are deliberately NOT
+   * arguments — they come from O1's stored CREATED terms, so no controller or
+   * UI can re-type or re-size an order through a price edit.
+   */
+  replacePendingOrder(sessionId: string, expectedRevision: number, replacement: PendingOrderReplacement, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingReplaceResult>;
   /**
    * Raise the durable certification frontier, and NOTHING else.
    *
@@ -159,6 +184,10 @@ function failCancel(code: BacktestPendingCancelFailureCode, message: string = co
 }
 
 function failFill(code: BacktestPendingFillFailureCode, message: string = code): BacktestPendingFillResult {
+  return { ok: false, code, message };
+}
+
+function failReplace(code: BacktestPendingReplaceFailureCode, message: string = code): BacktestPendingReplaceResult {
   return { ok: false, code, message };
 }
 
@@ -266,6 +295,12 @@ export function createBacktestSessionRepository(
   async function lockedFill(task: () => Promise<BacktestPendingFillResult>): Promise<BacktestPendingFillResult> {
     try { return await runExclusive(BACKTEST_SESSIONS_LOCK_NAME, task); }
     catch { return failFill('lock_unavailable', 'Exclusive Replay-session storage is unavailable.'); }
+  }
+
+  /** The same exclusive lock again, over the REPLACE-specific result union. */
+  async function lockedReplace(task: () => Promise<BacktestPendingReplaceResult>): Promise<BacktestPendingReplaceResult> {
+    try { return await runExclusive(BACKTEST_SESSIONS_LOCK_NAME, task); }
+    catch { return failReplace('lock_unavailable', 'Exclusive Replay-session storage is unavailable.'); }
   }
 
   function verifiedWrite(envelope: BacktestSessionsEnvelope): BacktestRepositoryResult<BacktestSessionsEnvelope> {
@@ -460,6 +495,97 @@ export function createBacktestSessionRepository(
         catch (error) {
           return failCancel(error instanceof Error && error.message === 'frontier_unresolved'
             ? 'frontier_unresolved' : 'invalid_order');
+        }
+        const nextEnvelope = { ...envelope, sessions: { ...envelope.sessions, [sessionId]: next } };
+        const write = verifiedWrite(nextEnvelope);
+        return write.ok ? { ok: true, value: cloneSession(write.value.sessions[sessionId]) } : write;
+      });
+    },
+
+    /**
+     * B2e-e — replaces one working pending order's PRICE as ONE logical mutation.
+     *
+     * The read happens INSIDE the shared lock and the whole envelope is written
+     * exactly once, carrying CANCELLED O1 and CREATED O2 together; no state
+     * holding only one half is ever emitted, and exactly one revision is burned.
+     *
+     * ── THE EXACT REPLACEMENT PREDICATE ────────────────────────────
+     * Our replacement has ALREADY LANDED if and only if the fresh stored history
+     * proves all five of:
+     *
+     *   1. O1's terminal event is CANCELLED, at exactly this command's cursor
+     *   2. a CREATED event exists for OUR O2 uuid, at exactly that same cursor
+     *   3. that O2's price is exactly our candidate
+     *   4. that O2's type equals O1's stored CREATED type
+     *   5. that O2's quantity equals O1's stored CREATED quantity
+     *
+     * O2 may SINCE have been filled or cancelled by anyone; that is later
+     * history and says nothing about whether this pair landed, so it is
+     * deliberately not consulted. Nothing else is evidence either — not the
+     * revision, not `updatedAt`, not whether anything is currently working.
+     *
+     * Ordering is load-bearing and is pinned by tests: exact-pair recovery is
+     * decided AFTER basic identity validity but BEFORE the frontier guards and
+     * the revision check alike, because a write that landed but reported
+     * 'outcome_unknown' has already advanced the revision AND may have moved the
+     * frontier past this command's own cursor — checking either first would
+     * reject the very command it is recovering.
+     */
+    replacePendingOrder(sessionId: string, expectedRevision: number, replacement: PendingOrderReplacement, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingReplaceResult> {
+      return lockedReplace(async () => {
+        const read = readExisting();
+        if (!read.ok) return read;
+        const envelope = read.value;
+        if (envelope === null || envelope.sessions[sessionId] === undefined) return failReplace('not_found');
+        const persisted = envelope.sessions[sessionId];
+        // Caller identity is proven before anything is probed, so a malformed id
+        // can never be mistaken for a landed replacement or a collision.
+        if (!isUuid(replacement.orderId) || !isUuid(replacement.newOrderId)
+          || replacement.orderId === replacement.newOrderId) return failReplace('invalid_order');
+        const created = persisted.orderEvents.find(
+          (event): event is PendingOrderCreatedEvent => event.kind === 'created' && event.orderId === replacement.orderId,
+        );
+        // O1 has no stored CREATED terms here, so nothing can be preserved from
+        // it and no replacement of it could ever have landed.
+        if (created === undefined) return failReplace('invalid_order');
+        const terminal = persisted.orderEvents.find(
+          (event) => event.kind !== 'created' && event.orderId === replacement.orderId);
+        const replacementEvents = persisted.orderEvents.filter((event) => event.orderId === replacement.newOrderId);
+        if (replacementEvents.length > 0) {
+          const recreated = replacementEvents.find(
+            (event): event is PendingOrderCreatedEvent => event.kind === 'created');
+          const landed = terminal !== undefined && terminal.kind === 'cancelled'
+            && terminal.eventUtcMs === progress.cursorUtcMs
+            && recreated !== undefined && recreated.eventUtcMs === progress.cursorUtcMs
+            && recreated.price === replacement.price
+            && recreated.type === created.type
+            && recreated.quantity === created.quantity;
+          // Our uuid is present under terms we did not command. That is a real
+          // identity conflict and is never reported as this caller's success.
+          return landed ? { ok: true, value: cloneSession(persisted), idempotent: true } : failReplace('id_collision');
+        }
+        // Not our landed pair, so O1 must genuinely still be the working order.
+        // Terminal and unknown orders alike simply are not working, and this
+        // command never substitutes whatever is working in O1's place.
+        if (terminal !== undefined) return failReplace('invalid_order');
+        if (!workingPendingOrders(persisted).some((order) => order.orderId === replacement.orderId)) {
+          return failReplace('invalid_order');
+        }
+        // A replacement is a cancellation AND a placement, so BOTH released
+        // frontier guards apply and only equality survives them.
+        if (progress.cursorUtcMs < persisted.pendingOrderFrontierUtcMs) {
+          return failReplace('behind_frontier', 'The Replay cursor is behind resolved pending-order history.');
+        }
+        if (progress.cursorUtcMs > persisted.pendingOrderFrontierUtcMs) {
+          return failReplace('frontier_unresolved', 'Pending history is not resolved through the replacement instant.');
+        }
+        if (persisted.revision !== expectedRevision) return failReplace('stale_revision');
+        let next: BacktestSession;
+        try { next = appendPendingOrderReplaced(persisted, replacement, progress, updatedAt); }
+        catch (error) {
+          const message = error instanceof Error ? error.message : '';
+          return failReplace(message === 'behind_frontier' || message === 'frontier_unresolved'
+            ? message : 'invalid_order');
         }
         const nextEnvelope = { ...envelope, sessions: { ...envelope.sessions, [sessionId]: next } };
         const write = verifiedWrite(nextEnvelope);

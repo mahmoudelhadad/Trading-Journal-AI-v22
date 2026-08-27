@@ -28,7 +28,7 @@ import type { ReplayPriceScaleMode } from '@calculations/replayScaleDisplay.js';
 import { getFuturesInstrument } from '@constants/futuresInstruments.js';
 import type { ReplaySnapshot } from '@apptypes/replay.js';
 import {
-  appendPendingOrderCreated, createBacktestSession, projectBacktestSession,
+  advancePendingOrderFrontier, appendPendingOrderCreated, createBacktestSession, projectBacktestSession,
 } from '@calculations/backtestSession.js';
 import type { BacktestSession } from '@apptypes/backtestSession.js';
 import type { ReplaySessionsState } from '@hooks/useReplaySessions.js';
@@ -44,6 +44,9 @@ const chartMocks = vi.hoisted(() => {
     // test can assert WHICH price line was created, not merely that one was.
     createPriceLine: vi.fn((_options?: unknown) => ({ applyOptions: vi.fn() })),
     removePriceLine: vi.fn(), coordinateToPrice: vi.fn(() => 20000.5),
+    // B2e-e — the library's own answer for where a price is drawn, used by the
+    // drag hit test. Returns the local Y the pending line sits at.
+    priceToCoordinate: vi.fn((_price?: number) => 200),
     applyOptions: seriesApplyOptions,
   };
   const coordinateToTime = vi.fn(() => 1_456_790_400);
@@ -87,9 +90,16 @@ const chartMocks = vi.hoisted(() => {
     return element;
   });
   const subscribeClick = vi.fn();
+  // B2e-e — the chart's ACTUAL gesture options, which a drag snapshots and
+  // restores verbatim rather than assuming the library's defaults.
+  const chartOptions = {
+    handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: true },
+    handleScale: { axisPressedMouseMove: true, mouseWheel: true, pinch: true, axisDoubleClickReset: true },
+  };
   const chart = {
     addSeries: vi.fn((_type: unknown, _options: unknown) => series),
     applyOptions: vi.fn(), remove: vi.fn(), timeScale, priceScale,
+    options: vi.fn(() => chartOptions),
     subscribeCrosshairMove: vi.fn(), unsubscribeCrosshairMove: vi.fn(),
     subscribeClick, unsubscribeClick: vi.fn(), chartElement,
   };
@@ -99,7 +109,7 @@ const chartMocks = vi.hoisted(() => {
   const createChart = vi.fn((_container?: unknown, _options?: unknown) => chart);
   const createSeriesMarkers = vi.fn(() => ({ setMarkers: vi.fn(), detach: vi.fn(), markers: vi.fn(() => []) }));
   return {
-    chart, createChart, createSeriesMarkers, series, seriesApplyOptions, subscribeClick, chartElement,
+    chart, chartOptions, createChart, createSeriesMarkers, series, seriesApplyOptions, subscribeClick, chartElement,
     priceScale, priceScaleWidth, priceScaleApplyOptions, setAutoScale, subscribeSizeChange,
     subscribeVisibleLogicalRangeChange, unsubscribeVisibleLogicalRangeChange, getVisibleLogicalRange,
     reset() { element = null; priceScaleWidth.mockReturnValue(100); },
@@ -170,6 +180,7 @@ function sessionsOf(overrides: Partial<ReplaySessionsState> = {}): ReplaySession
     leaveSession: vi.fn(async () => {}), enter: vi.fn(async () => {}), exit: vi.fn(async () => {}),
     complete: vi.fn(async () => {}), recover: vi.fn(async () => {}),
     placePendingOrder: vi.fn(async () => {}), cancelPendingOrder: vi.fn(async () => {}),
+    replacePendingOrderPrice: vi.fn(async () => {}),
     ...overrides,
   };
 }
@@ -2988,5 +2999,174 @@ describe('ReplayPage — B2e-d pending-order composition', () => {
       .map((item) => item.textContent?.trim() ?? '');
     expect(labels.some((label) => /Limit @|Stop @/.test(label))).toBe(false);
     expect(labels).toContain('Copy Price');
+  });
+});
+
+/**
+ * B2e-e — the pending-order PRICE-DRAG composition boundary.
+ *
+ * The page owns three inputs and nothing else: whether editing is eligible, the
+ * instrument's tick size, and the commit callback. Every durable decision — the
+ * semantic edit cursor, the revision, O2's identity, certification, retries —
+ * belongs to the controller, which these tests only observe being called.
+ */
+describe('ReplayPage — B2e-e pending-order price drag composition', () => {
+  const PSID = 'aaaaaaaa-1111-4111-8111-111111111111';
+  /** A SECOND session, which may legitimately hold an order named `OID` too. */
+  const PSID_B = 'aaaaaaaa-3333-4333-8333-333333333333';
+  const OID = 'bbbbbbbb-2222-4222-8222-222222222222';
+  const PISO = '2016-03-01T00:00:00.000Z';
+  const PSERIES = { root: 'NQ' as const, expiryYear: 2016, expiryMonth: 3, timeframe: '1m' as const };
+  const progressAt = (cursorUtcMs: number) => ({ cursorUtcMs, displayTimeframe: '1m' as const, speed: 1 as const });
+
+  const plain = (sessionId = PSID) => createBacktestSession({
+    sessionId, series: PSERIES, progress: progressAt(T0), createdAt: PISO,
+  });
+  const working = (createdAt = T0) => appendPendingOrderCreated(
+    plain(), { orderId: OID, type: 'buy_limit', price: 20000.25, quantity: 2 }, progressAt(createdAt), PISO);
+  const sessionsWith = (session: BacktestSession, cursorUtcMs: number, overrides: Partial<ReplaySessionsState> = {}) =>
+    sessionsOf({
+      sessions: [session], activeSession: session,
+      projection: projectBacktestSession(session, cursorUtcMs), ...overrides,
+    });
+
+  /** The chart element the page mounted, with the released plot geometry. */
+  const element = () => chartMocks.chartElement();
+  const pointer = (type: string, clientY: number, clientX = 400) =>
+    new PointerEvent(type, { clientX, clientY, bubbles: true, cancelable: true, button: 0, pointerId: 3 });
+  /** `priceToCoordinate` puts the line at local Y 200, and the rect top is 0. */
+  const grabLine = () => {
+    const event = pointer('pointerdown', 200);
+    act(() => { element().dispatchEvent(event); });
+    return event;
+  };
+  const drop = (clientY: number) => act(() => { window.dispatchEvent(pointer('pointerup', clientY)); });
+
+  it('commits a dropped price through the controller, tick-normalized', async () => {
+    const replacePendingOrderPrice = vi.fn(async () => {});
+    await render({
+      snapshot: snapshotOf({ nowUtcMs: T0 + MINUTE, series: PSERIES }),
+      sessions: sessionsWith(working(), T0 + MINUTE, { replacePendingOrderPrice }),
+    });
+    expect(grabLine().defaultPrevented).toBe(true);
+    drop(320);
+    // `coordinateToPrice` answers 20000.5, which is already on NQ's 0.25 lattice
+    // and differs from the drawn 20000.25, so exactly one command is issued.
+    expect(replacePendingOrderPrice).toHaveBeenCalledTimes(1);
+    expect(replacePendingOrderPrice).toHaveBeenCalledWith(OID, 20000.5);
+  });
+
+  it('normalizes onto the instrument tick size the page already owns', async () => {
+    const replacePendingOrderPrice = vi.fn(async () => {});
+    chartMocks.series.coordinateToPrice.mockReturnValue(20000.61);
+    await render({
+      snapshot: snapshotOf({ nowUtcMs: T0 + MINUTE, series: PSERIES }),
+      sessions: sessionsWith(working(), T0 + MINUTE, { replacePendingOrderPrice }),
+    });
+    grabLine();
+    drop(320);
+    // 20000.61 -> nearest 0.25 tick for NQ -> 20000.5. No other tick table exists.
+    expect(getFuturesInstrument('NQ').tickSize).toBe(0.25);
+    expect(replacePendingOrderPrice).toHaveBeenCalledWith(OID, 20000.5);
+    chartMocks.series.coordinateToPrice.mockReturnValue(20000.5);
+  });
+
+  it('commits nothing when the drop lands back on the drawn price', async () => {
+    const replacePendingOrderPrice = vi.fn(async () => {});
+    chartMocks.series.coordinateToPrice.mockReturnValue(20000.25);
+    await render({
+      snapshot: snapshotOf({ nowUtcMs: T0 + MINUTE, series: PSERIES }),
+      sessions: sessionsWith(working(), T0 + MINUTE, { replacePendingOrderPrice }),
+    });
+    grabLine();
+    drop(320);
+    expect(replacePendingOrderPrice).not.toHaveBeenCalled();
+    chartMocks.series.coordinateToPrice.mockReturnValue(20000.5);
+  });
+
+  it('does not offer a drag for a line the cursor has not reached', async () => {
+    const replacePendingOrderPrice = vi.fn(async () => {});
+    const ahead = working(T0 + 20 * MINUTE);
+    await render({
+      snapshot: snapshotOf({ nowUtcMs: T0 + MINUTE, series: PSERIES }),
+      sessions: sessionsWith(ahead, T0 + MINUTE, { replacePendingOrderPrice }),
+    });
+    // No line is drawn at all, so there is nothing to grab.
+    expect(grabLine().defaultPrevented).toBe(false);
+    drop(320);
+    expect(replacePendingOrderPrice).not.toHaveBeenCalled();
+  });
+
+  it('does not offer a drag while the cursor is BEHIND the durable frontier', async () => {
+    const replacePendingOrderPrice = vi.fn(async () => {});
+    const certified = advancePendingOrderFrontier(working(), T0 + 10 * MINUTE);
+    await render({
+      snapshot: snapshotOf({ nowUtcMs: T0 + 5 * MINUTE, series: PSERIES }),
+      sessions: sessionsWith(certified, T0 + 5 * MINUTE, { replacePendingOrderPrice }),
+    });
+    expect(grabLine().defaultPrevented).toBe(false);
+    drop(320);
+    expect(replacePendingOrderPrice).not.toHaveBeenCalled();
+  });
+
+  it('KEEPS the drag available AHEAD of the frontier, which the controller certifies', async () => {
+    const replacePendingOrderPrice = vi.fn(async () => {});
+    const session = working();
+    expect(session.pendingOrderFrontierUtcMs).toBe(T0);
+    await render({
+      snapshot: snapshotOf({ nowUtcMs: T0 + 20 * MINUTE, series: PSERIES }),
+      sessions: sessionsWith(session, T0 + 20 * MINUTE, { replacePendingOrderPrice }),
+    });
+    expect(grabLine().defaultPrevented).toBe(true);
+    drop(320);
+    expect(replacePendingOrderPrice).toHaveBeenCalledWith(OID, 20000.5);
+  });
+
+  it('does not offer a drag while a command is pending, blocked, or barriered', async () => {
+    for (const [label, sessions, snapshot] of [
+      ['pending', sessionsWith(working(), T0 + MINUTE, { pending: true }), snapshotOf({ nowUtcMs: T0 + MINUTE, series: PSERIES })],
+      ['blocked', sessionsWith(working(), T0 + MINUTE, { safetyBlocked: true }), snapshotOf({ nowUtcMs: T0 + MINUTE, series: PSERIES })],
+      ['barrier', sessionsWith(working(), T0 + MINUTE), snapshotOf({ nowUtcMs: T0 + MINUTE, series: PSERIES, canonicalBarrier: 'action' })],
+      ['no session', sessionsOf(), snapshotOf({ nowUtcMs: T0 + MINUTE, series: PSERIES })],
+    ] as Array<[string, ReplaySessionsState, ReplaySnapshot]>) {
+      await render({ snapshot, sessions });
+      expect(grabLine().defaultPrevented, label).toBe(false);
+      drop(320);
+    }
+  });
+
+  it('leaves the chart gestures exactly as it found them after a drag', async () => {
+    await render({
+      snapshot: snapshotOf({ nowUtcMs: T0 + MINUTE, series: PSERIES }),
+      sessions: sessionsWith(working(), T0 + MINUTE),
+    });
+    grabLine();
+    drop(320);
+    const gestures = chartMocks.chart.applyOptions.mock.calls
+      .map((call) => call[0] as Record<string, unknown>)
+      .filter((patch) => 'handleScroll' in patch);
+    expect(gestures[0]).toEqual({ handleScroll: false, handleScale: false });
+    expect(gestures[gestures.length - 1]).toEqual(chartMocks.chartOptions);
+  });
+
+  it('never commits a drag started in one session into another holding the SAME order id', async () => {
+    /*
+     * An order id is unique only WITHIN a session, so the second session's
+     * working order is legitimately called exactly what the first one's is, at
+     * exactly the same price. Nothing about the DRAWN line changes across the
+     * switch; the page has to supply the owner that does.
+     */
+    const replacePendingOrderPrice = vi.fn(async () => {});
+    const twin = appendPendingOrderCreated(
+      createBacktestSession({ sessionId: PSID_B, series: PSERIES, progress: progressAt(T0), createdAt: PISO }),
+      { orderId: OID, type: 'buy_limit', price: 20000.25, quantity: 2 }, progressAt(T0), PISO);
+    const view = await render({
+      snapshot: snapshotOf({ nowUtcMs: T0 + MINUTE, series: PSERIES }),
+      sessions: sessionsWith(working(), T0 + MINUTE, { replacePendingOrderPrice }),
+    });
+    expect(grabLine().defaultPrevented).toBe(true);
+    await view.rerender({ sessions: sessionsWith(twin, T0 + MINUTE, { replacePendingOrderPrice }) });
+    drop(320);
+    expect(replacePendingOrderPrice).not.toHaveBeenCalled();
   });
 });

@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   appendBacktestAction, createBacktestSession, projectBacktestSession,
-  validateBacktestAction, validateBacktestSession, validateLegacyBacktestSessionV1,
-  type PendingOrderFill, type PendingOrderPlacement,
+  validateBacktestAction, validateBacktestSession, validateLegacyBacktestSessionV1, workingPendingOrders,
+  type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
 } from '@calculations/backtestSession.js';
 import type { HistoricalBar } from '@apptypes/marketData.js';
 import { USER_STORAGE_LOGICAL_KEYS, createUserStorageScope, type RawStorage } from './storageNamespace.js';
@@ -1964,5 +1964,238 @@ describe('B2e-c4 — v1/v2/v3 byte language', () => {
     expect(await stale.listSessions()).toMatchObject({ ok: false, code: 'unsupported_schema' });
     expect(await stale.saveProgress(SID, 1, progress(), ISO)).toMatchObject({ ok: false, code: 'unsupported_schema' });
     expect(h.storage.values.get(h.key)).toBe(envelope({}, 4));
+  });
+});
+
+/**
+ * B2e-e — the repository REPLACE command.
+ *
+ * ONE lock, ONE verified write, ONE revision, and an exact-pair recovery
+ * predicate that is decided before both frontier guards and the revision check.
+ */
+describe('B2e-e — repository replace command', () => {
+  const OID_3 = '5e000000-0000-4000-8000-0000000000a7';
+  const replacement = (overrides: Partial<PendingOrderReplacement> = {}): PendingOrderReplacement => ({
+    orderId: OID, newOrderId: OID_2, price: 101.5, ...overrides,
+  });
+  /** A stored working order whose frontier already equals the edit instant. */
+  const readyToReplace = async (h: ReturnType<typeof setup>) => {
+    await withWorkingOrder(h);
+    return h;
+  };
+
+  it('writes the atomic pair once, burning exactly one revision', async () => {
+    const h = await readyToReplace(setup());
+    const before = h.storage.writes;
+    const replaced = await h.repository.replacePendingOrder(SID, 2, replacement(),
+      { cursorUtcMs: T0, displayTimeframe: '5m', speed: 2 }, '2026-08-14T12:07:00.000Z');
+    expect(replaced.ok && replaced.value.revision).toBe(3);
+    expect(h.storage.writes).toBe(before + 1);
+    const stored = storedSession(h);
+    expect(stored.orderEvents).toEqual([
+      { kind: 'created', orderId: OID, eventUtcMs: T0, type: 'buy_stop', price: 100.25, quantity: 2 },
+      { kind: 'cancelled', orderId: OID, eventUtcMs: T0 },
+      { kind: 'created', orderId: OID_2, eventUtcMs: T0, type: 'buy_stop', price: 101.5, quantity: 2 },
+    ]);
+    expect(stored.actions).toEqual([]);
+    expect(stored).toMatchObject({ cursorUtcMs: T0, displayTimeframe: '5m', speed: 2, updatedAt: '2026-08-14T12:07:00.000Z' });
+    expect(stored.schemaVersion).toBe(3);
+    expect(validateBacktestSession(stored)).toBe(true);
+  });
+
+  it('preserves the type and quantity of each of the four order types', async () => {
+    for (const type of ['buy_limit', 'sell_limit', 'buy_stop', 'sell_stop'] as const) {
+      const h = setup();
+      expect((await h.repository.createSession(makeSession())).ok).toBe(true);
+      expect((await h.repository.placePendingOrder(SID, 1,
+        order({ type, quantity: 5, price: type.endsWith('limit') ? 99.5 : 100.25 }), progress(), ISO)).ok).toBe(true);
+      expect((await h.repository.replacePendingOrder(SID, 2, replacement(), progress(), ISO)).ok).toBe(true);
+      expect(storedSession(h).orderEvents[2]).toMatchObject({ type, quantity: 5, price: 101.5 });
+    }
+  });
+
+  it('rejects malformed identity, an off-tick or non-positive price, and an unchanged price', async () => {
+    const h = await readyToReplace(setup());
+    const before = h.storage.values.get(h.key)!;
+    const writes = h.storage.writes;
+    for (const candidate of [
+      replacement({ orderId: 'nope' }), replacement({ newOrderId: 'nope' }),
+      replacement({ newOrderId: OID }), replacement({ price: 101.1 }),
+      replacement({ price: 0 }), replacement({ price: -101.5 }),
+      // A "replacement" onto the price it already carries is not a command.
+      replacement({ price: 100.25 }),
+    ]) {
+      expect(await h.repository.replacePendingOrder(SID, 2, candidate, progress(), ISO))
+        .toMatchObject({ ok: false, code: 'invalid_order' });
+    }
+    expect(h.storage.values.get(h.key)).toBe(before);
+    expect(h.storage.writes).toBe(writes);
+  });
+
+  it('never substitutes another order for an unknown or terminal target', async () => {
+    const h = await readyToReplace(setup());
+    // An unknown O1 is never redirected onto the order that IS working.
+    expect(await h.repository.replacePendingOrder(SID, 2, replacement({ orderId: OID_3 }), progress(), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_order' });
+    expect((await h.repository.cancelPendingOrder(SID, 2, OID, progress(), ISO)).ok).toBe(true);
+    expect(await h.repository.replacePendingOrder(SID, 3, replacement(), progress(), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_order' });
+    expect(storedSession(h).orderEvents).toHaveLength(2);
+  });
+
+  it('reports not_found and stale_revision through the released codes', async () => {
+    const h = setup();
+    expect(await h.repository.replacePendingOrder(SID, 1, replacement(), progress(), ISO))
+      .toMatchObject({ ok: false, code: 'not_found' });
+    await readyToReplace(h);
+    expect(await h.repository.replacePendingOrder(SID, 9, replacement(), progress(), ISO))
+      .toMatchObject({ ok: false, code: 'stale_revision' });
+  });
+
+  /*
+   * THE FRONTIER, BOTH WAYS. A replacement is a cancellation and a placement at
+   * once, so it is the only command that can emit either code, and only
+   * equality survives them.
+   */
+  it('refuses an edit instant BEHIND the certified frontier', async () => {
+    const h = await readyToReplace(setup());
+    expect((await h.repository.advancePendingOrderFrontier(SID, 2, T0 + 120_000)).ok).toBe(true);
+    expect(await h.repository.replacePendingOrder(SID, 3, replacement(), progress(T0 + 60_000), ISO))
+      .toMatchObject({ ok: false, code: 'behind_frontier' });
+    expect(storedSession(h).orderEvents).toHaveLength(1);
+  });
+
+  it('refuses an edit instant BEYOND the certified frontier', async () => {
+    const h = await readyToReplace(setup());
+    expect(storedSession(h).pendingOrderFrontierUtcMs).toBe(T0);
+    expect(await h.repository.replacePendingOrder(SID, 2, replacement(), progress(T0 + 60_000), ISO))
+      .toMatchObject({ ok: false, code: 'frontier_unresolved' });
+    expect(storedSession(h).orderEvents).toHaveLength(1);
+  });
+
+  it('accepts exactly E === F once the frontier has been certified through it', async () => {
+    const h = await readyToReplace(setup());
+    expect((await h.repository.advancePendingOrderFrontier(SID, 2, T0 + 60_000)).ok).toBe(true);
+    const replaced = await h.repository.replacePendingOrder(SID, 3, replacement(), progress(T0 + 60_000), ISO);
+    expect(replaced.ok).toBe(true);
+    expect(storedSession(h).orderEvents.slice(1).map((event) => event.eventUtcMs))
+      .toEqual([T0 + 60_000, T0 + 60_000]);
+  });
+
+  it('never leaves a second working order behind', async () => {
+    const h = await readyToReplace(setup());
+    expect((await h.repository.replacePendingOrder(SID, 2, replacement(), progress(), ISO)).ok).toBe(true);
+    expect(workingPendingOrders(storedSession(h)).map((working) => working.orderId)).toEqual([OID_2]);
+    // And the freed slot is still not open to a THIRD order under the old id.
+    expect(await h.repository.placePendingOrder(SID, 3, order({ orderId: OID_3 }), progress(), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_order' });
+  });
+
+  /*
+   * EXACT REPLACEMENT RECOVERY. Ordering is load-bearing: it is decided AFTER
+   * basic identity validity and BEFORE the frontier guards and the revision
+   * check alike, because a write that landed but reported 'outcome_unknown' has
+   * already advanced the revision and may have moved the frontier since.
+   */
+  it('recovers an outcome_unknown replacement that actually landed', async () => {
+    const h = await readyToReplace(setup());
+    const original = h.storage.getItem.bind(h.storage);
+    let reads = 0;
+    h.storage.getItem = (key: string) => { reads += 1; if (reads === 2) throw new Error('read'); return original(key); };
+    expect(await h.repository.replacePendingOrder(SID, 2, replacement(), progress(), ISO))
+      .toMatchObject({ ok: false, code: 'outcome_unknown' });
+    h.storage.getItem = original;
+    expect(storedSession(h).revision).toBe(3);
+    const writes = h.storage.writes;
+
+    // The IDENTICAL command, carrying the SAME O2 uuid, recognizes its own pair.
+    const retry = await h.repository.replacePendingOrder(SID, 2, replacement(), progress(), ISO);
+    expect(retry).toMatchObject({ ok: true, idempotent: true });
+    expect(h.storage.writes).toBe(writes);
+    expect(storedSession(h).revision).toBe(3);
+    expect(storedSession(h).orderEvents).toHaveLength(3);
+  });
+
+  it('recovers BEFORE the revision check and BEFORE both frontier guards', async () => {
+    const h = await readyToReplace(setup());
+    expect((await h.repository.replacePendingOrder(SID, 2, replacement(), progress(), ISO)).ok).toBe(true);
+    // The frontier has since moved far past the edit instant, and the caller
+    // still holds the stale revision it wrote with. Neither may reject its own
+    // landed pair.
+    expect((await h.repository.advancePendingOrderFrontier(SID, 3, T0 + 600_000)).ok).toBe(true);
+    const writes = h.storage.writes;
+    expect(await h.repository.replacePendingOrder(SID, 2, replacement(), progress(), ISO))
+      .toMatchObject({ ok: true, idempotent: true });
+    expect(h.storage.writes).toBe(writes);
+  });
+
+  it('still recognizes the landed pair after O2 has itself become terminal', async () => {
+    const h = await readyToReplace(setup());
+    expect((await h.repository.replacePendingOrder(SID, 2, replacement(), progress(), ISO)).ok).toBe(true);
+    // O2 cancelled afterwards. That is LATER history and cannot unmake the pair.
+    expect((await h.repository.cancelPendingOrder(SID, 3, OID_2, progress(), ISO)).ok).toBe(true);
+    const writes = h.storage.writes;
+    expect(await h.repository.replacePendingOrder(SID, 2, replacement(), progress(), ISO))
+      .toMatchObject({ ok: true, idempotent: true });
+    expect(h.storage.writes).toBe(writes);
+  });
+
+  it('reports id_collision for OUR uuid under terms we did not command', async () => {
+    /*
+     * Four near-misses, each differing from the landed pair in exactly one of
+     * the five proven facts, plus one where the pair is absent entirely. None
+     * may be reported as this caller's success.
+     */
+    const divergent: Array<[string, () => Promise<ReturnType<typeof setup>>, PendingOrderReplacement, ReturnType<typeof progress>]> = [
+      ['a different O2 price', async () => {
+        const h = await readyToReplace(setup());
+        expect((await h.repository.replacePendingOrder(SID, 2, replacement(), progress(), ISO)).ok).toBe(true);
+        return h;
+      }, replacement({ price: 102.75 }), progress()],
+      ['a different edit instant', async () => {
+        const h = await readyToReplace(setup());
+        expect((await h.repository.advancePendingOrderFrontier(SID, 2, T0 + 60_000)).ok).toBe(true);
+        expect((await h.repository.replacePendingOrder(SID, 3, replacement(), progress(T0 + 60_000), ISO)).ok).toBe(true);
+        return h;
+      }, replacement(), progress(T0 + 120_000)],
+      ['our uuid used by an unrelated placement', async () => {
+        const h = await readyToReplace(setup());
+        expect((await h.repository.cancelPendingOrder(SID, 2, OID, progress(), ISO)).ok).toBe(true);
+        // O2's id exists, but O1's terminal is a plain cancel that no
+        // replacement produced: quantity diverges from O1's stored terms.
+        expect((await h.repository.placePendingOrder(SID, 3,
+          order({ orderId: OID_2, price: 101.5, quantity: 9 }), progress(), ISO)).ok).toBe(true);
+        return h;
+      }, replacement(), progress()],
+    ];
+    for (const [, build, command, at] of divergent) {
+      const h = await build();
+      const writes = h.storage.writes;
+      expect(await h.repository.replacePendingOrder(SID, 99, command, at, ISO))
+        .toMatchObject({ ok: false, code: 'id_collision' });
+      expect(h.storage.writes).toBe(writes);
+    }
+  });
+
+  it('touches no bytes when the read or the parse fails', async () => {
+    const h = await readyToReplace(setup());
+    h.storage.failRead = true;
+    expect(await h.repository.replacePendingOrder(SID, 2, replacement(), progress(), ISO))
+      .toMatchObject({ ok: false, code: 'read_failed' });
+    h.storage.failRead = false;
+    h.storage.values.set(h.key, '{ not json');
+    expect(await h.repository.replacePendingOrder(SID, 2, replacement(), progress(), ISO))
+      .toMatchObject({ ok: false, code: 'corrupt' });
+  });
+
+  it('reports a failed verification and a dropped write truthfully', async () => {
+    const dropped = await readyToReplace(setup());
+    dropped.storage.dropWrite = true;
+    expect(await dropped.repository.replacePendingOrder(SID, 2, replacement(), progress(), ISO))
+      .toMatchObject({ ok: false, code: 'verification_failed' });
+    const quota = await readyToReplace(setup());
+    quota.storage.failWrite = new Error('nope');
+    expect(await quota.repository.replacePendingOrder(SID, 2, replacement(), progress(), ISO))
+      .toMatchObject({ ok: false, code: 'write_failed' });
   });
 });

@@ -2,10 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useUserStorage } from '@contexts/UserStorageContext.js';
 import {
   canonicalActionEqual, createBacktestSession, projectBacktestSession, sameSessionSeries, validateInitialStop,
-  workingPendingOrders, type PendingOrderFill, type PendingOrderPlacement,
+  workingPendingOrders,
+  type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
 } from '@calculations/backtestSession.js';
 import {
-  canCancelPendingOrder, canPlacePendingOrder, durableWorkingPendingOrder,
+  canCancelPendingOrder, canEditPendingOrderPrice, canPlacePendingOrder, durableWorkingPendingOrder,
   isPendingOrderBlockingMarketAction,
 } from '@calculations/replayWorkspace.js';
 import { findLatestCanonicalClose, scanPendingOrderForward } from '@services/pendingOrderResolver.js';
@@ -16,7 +17,9 @@ import {
 import type { ForwardResolution, ReplayRuntime } from '@services/replayRuntime.js';
 import type { HistoricalBarReader } from '@services/historicalBarReader.js';
 import type { HistoricalBar } from '@apptypes/marketData.js';
-import type { PendingOrderType, ProjectedPendingOrder } from '@apptypes/pendingOrder.js';
+import type {
+  PendingOrderCreatedEvent, PendingOrderType, ProjectedPendingOrder,
+} from '@apptypes/pendingOrder.js';
 import type { ReplaySnapshot, ReplaySpeed, ReplayTimeframe } from '@apptypes/replay.js';
 import type {
   BacktestAction, BacktestSession, SessionProgress,
@@ -96,6 +99,21 @@ export interface ReplaySessionsState {
    * caller's possibly stale view.
    */
   cancelPendingOrder(): Promise<void>;
+  /**
+   * B2e-e — changes THE working pending order's PRICE, atomically.
+   *
+   * The caller supplies only the two things a user actually expressed: WHICH
+   * order they grabbed, and WHAT normalized price they dropped it at. The
+   * session, the semantic edit cursor E, the revision, the replacement order's
+   * uuid, forward certification, durable reclassification and every retry are
+   * the controller's, so no surface can mint an identity, rebase a cursor,
+   * re-type or re-size an order, or substitute a different target.
+   *
+   * `intendedOrderId` is a PROOF OBLIGATION, not a lookup key: the command runs
+   * only while that id is still the durable working order, and it is never
+   * quietly redirected onto whatever is working instead.
+   */
+  replacePendingOrderPrice(intendedOrderId: string, candidatePrice: number): Promise<void>;
   recover(): Promise<void>;
 }
 
@@ -1460,6 +1478,318 @@ export function useReplaySessions(
     await reclassify(fresh, 0);
   }, [adopt, commitPendingFill, hardFail, pending, repository, runtime, safetyBlocked, snapshot]);
 
+  /**
+   * B2e-e — CHANGE the working pending order's PRICE.
+   *
+   * ── WHY IT IS AN ATOMIC REPLACEMENT, NOT AN EDIT ───────────────
+   * There is no mutable order status and no MODIFY event to append: a price
+   * change is expressed as CANCELLED O1 + CREATED O2 at the SAME instant, in one
+   * repository command, under one lock, with one verified write and exactly one
+   * revision bump. The controller never issues a cancel followed by a place —
+   * that would burn two revisions and leave a window in which the session holds
+   * no working order at all.
+   *
+   * ── ONE O2 IDENTITY, MINTED ONCE ───────────────────────────────
+   * `newOrderId` is minted once, before the first attempt, and is reused verbatim
+   * by every certification round, reclassification and bounded retry. That is
+   * what makes an ambiguous write recoverable: `replacePendingOrder` decides
+   * exact-pair recovery BEFORE both frontier guards and the revision check, so
+   * re-issuing the identical command either recognizes the pair that landed or
+   * performs the one that did not. A fresh id would create a SECOND order.
+   *
+   * ── FROZEN TARGET IDENTITY ─────────────────────────────────────
+   * `orderId` is the durable working order captured before the command began and
+   * stays this operation's semantic target for its whole lifetime. If another tab
+   * fills, cancels or replaces O1 — even if it places a replacement O3 that is
+   * now the working order — fresh durable truth wins and is adopted, and this
+   * command never touches O3 on O1's behalf.
+   *
+   * ── WHERE E IS RELATIVE TO F ───────────────────────────────────
+   *   E < F    soft `behind_frontier`: no write, no rebase, no backward
+   *            certification, and deliberately no safety block on a healthy session
+   *   E === F  the transform's only legal state; replace directly
+   *   E > F    CERTIFY `(F, E]` first, then re-decide everything. A trigger found
+   *            at `T <= E` means the FILL wins and no replacement is ever written
+   */
+  const replacePendingOrderPrice = useCallback(async (
+    intendedOrderId: string, candidatePrice: number,
+  ): Promise<void> => {
+    const sessionAtClick = activeRef.current;
+    if (sessionAtClick === null) return;
+    if (!canEditPendingOrderPrice(
+      {
+        pending, safetyBlocked, activeSession: sessionAtClick,
+        projection: projectBacktestSession(sessionAtClick, snapshot.nowUtcMs),
+      },
+      snapshot,
+    )) return;
+    const orderAtClick = durableWorkingPendingOrder(sessionAtClick);
+    // The caller names the order it drew; if that is not the durable working one
+    // there is nothing to edit, and nothing is ever substituted in its place.
+    if (orderAtClick === null || orderAtClick.orderId !== intendedOrderId) return;
+    /*
+     * SAME-PRICE NO-OP. No canonical command is acquired, no O2 uuid is minted,
+     * no repository write is attempted, no revision is burned and no error is
+     * shown — a drop back onto the line the user picked up simply did nothing.
+     * The domain and the repository stay defensive about it anyway.
+     */
+    if (candidatePrice === orderAtClick.price) return;
+    const capture = runtime.beginPendingOrderCommand(sessionAtClick.series);
+    if (!capture.ok) { setError(`Pending order unavailable: ${capture.reason}.`); return; }
+    // E — the frozen semantic edit cursor. Certification targets exactly this
+    // value, and BOTH canonical events carry exactly this instant.
+    const progress = { ...capture.progress };
+    const editCursorUtcMs = progress.cursorUtcMs;
+    cancelPendingCheckpoint(); setPending(true); setError(null);
+    const generation = ownerGeneration.current;
+    const selection = selectionAuthority.current;
+    const capturedSeries = sessionAtClick.series;
+    const sessionId = sessionAtClick.sessionId;
+    const orderId = orderAtClick.orderId;
+    const newOrderId = crypto.randomUUID();
+    const replacement: PendingOrderReplacement = { orderId, newOrderId, price: candidatePrice };
+    const isCurrent = () => generation === ownerGeneration.current
+      && selection === selectionAuthority.current
+      && activeRef.current?.sessionId === sessionId;
+    const abandon = () => {
+      if (generation !== ownerGeneration.current) return;
+      setPending(false); runtime.releaseCanonicalCommand(); runtime.pause();
+    };
+    const converge = (session: BacktestSession, message: string) => {
+      adopt(session); setPending(false); setError(message);
+      runtime.releaseCanonicalCommand(); runtime.pause();
+    };
+    /** Our own replacement is durable. Adopt it, say nothing, stay paused. */
+    const settle = (session: BacktestSession) => {
+      adopt(session); setPending(false);
+      runtime.releaseCanonicalCommand(); runtime.pause();
+    };
+    /** Fresh durable truth, or null once this command has already failed closed. */
+    const refresh = async (): Promise<BacktestSession | null> => {
+      const listed = await repository.listSessions();
+      if (!isCurrent()) { abandon(); return null; }
+      if (!listed.ok) { setPending(false); hardFail(listed.code); return null; }
+      sessionsRef.current = listed.value; setSessions(listed.value);
+      const found = listed.value.find((item) => item.sessionId === sessionId);
+      if (found === undefined) { setPending(false); hardFail('not_found'); return null; }
+      return found;
+    };
+    /**
+     * What fresh durable history says about OUR O2 uuid. Three answers, no
+     * fourth, and the middle one is a HARD FAILURE.
+     *
+     *   'absent'     our uuid is nowhere in the fresh history. That says nothing
+     *                at all about O1, which the classification below decides.
+     *   'landed'     the exact five-part pair is durable: O1 CANCELLED at E, O2
+     *                CREATED at E, at the candidate price, carrying O1's own
+     *                stored type and quantity.
+     *   'collision'  our uuid EXISTS under terms we never commanded.
+     *
+     * ── WHY A DIVERGENT O2 IS NOT A RACE ───────────────────────────
+     * The uuid was minted by this command and by nothing else, so its presence
+     * is not evidence about another writer — it is evidence about US. A stored
+     * O2 at a different price, at a different instant, under a different type
+     * or quantity, or without O1's CANCELLED beside it, means durable history
+     * carries our identity attached to semantics we did not author. That is
+     * damage, and it takes the same 'id_collision' hard-failure policy the
+     * repository applies. It is emphatically NOT remote convergence, NOT "a
+     * different order is working now", and NOT an ordinary contended write:
+     * the soft branches below exist for OTHER orders, and adopting one here
+     * would publish a session whose O2 this edit never produced.
+     *
+     * The exactness test is the SAME five-part predicate the repository
+     * applies, restated over a session the controller read for its own reasons.
+     * Nothing else is evidence: not the revision, not `updatedAt`, not the
+     * working set, not the frontier. O2 having SINCE been filled or cancelled
+     * is later history and is deliberately not consulted — it cannot unmake the
+     * pair that landed.
+     */
+    const classifyOurReplacement = (session: BacktestSession): 'absent' | 'landed' | 'collision' => {
+      const recreated = session.orderEvents.find(
+        (event): event is PendingOrderCreatedEvent => event.kind === 'created' && event.orderId === newOrderId);
+      if (recreated === undefined) return 'absent';
+      const created = session.orderEvents.find(
+        (event): event is PendingOrderCreatedEvent => event.kind === 'created' && event.orderId === orderId);
+      if (created === undefined) return 'collision';
+      const terminal = session.orderEvents.find((event) => event.kind !== 'created' && event.orderId === orderId);
+      const exact = terminal !== undefined && terminal.kind === 'cancelled'
+        && terminal.eventUtcMs === editCursorUtcMs
+        && recreated.eventUtcMs === editCursorUtcMs
+        && recreated.price === candidatePrice
+        && recreated.type === created.type
+        && recreated.quantity === created.quantity;
+      return exact ? 'landed' : 'collision';
+    };
+
+    /**
+     * The ONE semantic classification, re-entered after EVERY frontier result,
+     * fill outcome and contended write. A satisfied frontier postcondition
+     * proves the frontier and nothing else, so nothing below is ever decided
+     * from a revision, a code or a frontier alone.
+     */
+    async function reclassify(session: BacktestSession, attempt: number): Promise<void> {
+      if (!isCurrent()) { abandon(); return; }
+      if (attempt > 2) { converge(session, resultMessage('frontier_unresolved')); return; }
+      /*
+       * SERIES BEFORE ANY STATUS OR REPLACEMENT READING.
+       *
+       * Authority is established outside-in: owner generation, selection
+       * authority and the captured session identity in `isCurrent`, and then
+       * the CONTRACT, here. Only a session that still belongs to the captured
+       * series may have its bytes read for meaning at all. A fresh session on a
+       * different series could still satisfy the replacement pair byte for
+       * byte, and declaring our replacement landed from it would publish a
+       * contract this command never commanded. Series invalidation wins,
+       * adopts fresh durable truth, says so, and stays paused.
+       */
+      if (!sameSessionSeries(session.series, capturedSeries)
+        || !sameSessionSeries(session.series, runtime.getSnapshot().series)) {
+        converge(session, 'The Replay contract changed; the pending order was not changed.'); return;
+      }
+      // OUR OWN UUID outranks every classification below it, exactly as the
+      // repository's recovery probe outranks its own guards: a write that landed
+      // and reported 'outcome_unknown' has already moved the revision, may have
+      // moved the frontier, and may have left O2 itself terminal since. A
+      // DIVERGENT O2 under that same uuid is damage, never a soft outcome.
+      const ours = classifyOurReplacement(session);
+      if (ours === 'landed') { settle(session); return; }
+      if (ours === 'collision') { setPending(false); hardFail('id_collision'); return; }
+      if (session.status !== 'active') {
+        converge(session, 'The Replay session is no longer active; the pending order was not changed.'); return;
+      }
+      const working = workingPendingOrders(session);
+      if (working.length > 1) { setPending(false); hardFail('corrupt'); return; }
+      if (working.length === 0) {
+        converge(session, 'The pending order is no longer working; the saved state was reloaded.'); return;
+      }
+      // NO SILENT TARGET SUBSTITUTION. A replacement O3 another tab placed after
+      // terminalizing O1 is durable truth to ADOPT and render — never something
+      // this edit may re-price on O1's behalf.
+      if (working[0].orderId !== orderId) {
+        converge(session, 'A different pending order is now working; nothing was changed.'); return;
+      }
+      // Behind certified history, and the frontier only ever moves forward, so
+      // no certification can rescue this. Adopt, say so, stay paused; never
+      // rebase E, never certify backwards, and never block a healthy session.
+      if (editCursorUtcMs < session.pendingOrderFrontierUtcMs) {
+        converge(session, resultMessage('behind_frontier')); return;
+      }
+      if (editCursorUtcMs === session.pendingOrderFrontierUtcMs) {
+        await replaceDirect(session, attempt); return;
+      }
+      await certifyThenReplace(session, working[0], attempt);
+    }
+
+    /**
+     * `E > F`. Certify `(F, E]` before replacing anything.
+     *
+     * `findLatestCanonicalClose` is deliberately NOT used to elide this step:
+     * the transform's precondition is literally `E === F`, so even an interval
+     * holding no canonical close still requires F to be advanced through E
+     * before a direct replacement can be accepted. Eliding the write would
+     * simply produce 'frontier_unresolved'.
+     */
+    async function certifyThenReplace(
+      session: BacktestSession, order: ProjectedPendingOrder, attempt: number,
+    ): Promise<void> {
+      const openReader = openReaderRef.current;
+      if (openReader === null) { converge(session, resultMessage('frontier_unresolved')); return; }
+      let reader: HistoricalBarReader;
+      try { reader = await openReader(); }
+      catch { converge(session, resultMessage('frontier_unresolved')); return; }
+      if (!isCurrent()) { abandon(); return; }
+      const scan = await scanPendingOrderForward(reader, {
+        series: session.series, order,
+        // The DURABLE frontier is the floor, never this controller's in-memory
+        // watermark: that watermark can sit above F and would silently skip
+        // `(F, scannedThrough]`.
+        previousCursorUtcMs: session.pendingOrderFrontierUtcMs,
+        targetCursorUtcMs: editCursorUtcMs,
+      });
+      if (!isCurrent()) { abandon(); return; }
+      // A partial or failed scan is never degraded into "nothing triggered".
+      if (scan.kind === 'failed') { converge(session, resultMessage('frontier_unresolved')); return; }
+      if (scan.kind === 'first_trigger') {
+        const commit = await commitPendingFill(
+          session, order.orderId, scan.bar,
+          { displayTimeframe: progress.displayTimeframe, speed: progress.speed }, isCurrent,
+        );
+        if (commit.kind === 'abandoned') {
+          if (!isCurrent()) abandon(); else setPending(false);
+          return;
+        }
+        if (commit.kind === 'reclassify') { await reclassify(commit.session, attempt + 1); return; }
+        forgetScannedThrough(scannedThrough.current, sessionId, order.orderId);
+        // FILL WINS, exactly as it does for a certified cancel. No replacement
+        // O2 is created, no CANCELLED is appended by this edit, the runtime is
+        // NOT rewound to the trigger instant, and the command ends paused.
+        converge(commit.session,
+          'The pending order had already filled before the new price; the fill was applied and no price change was recorded.');
+        return;
+      }
+      recordScannedThrough(scannedThrough.current, sessionId, order.orderId, editCursorUtcMs);
+      const advanced = await repository.advancePendingOrderFrontier(
+        session.sessionId, session.revision, editCursorUtcMs,
+      );
+      if (!isCurrent()) { abandon(); return; }
+      if (!advanced.ok) {
+        const reclassifiable = advanced.code === 'stale_revision'
+          || advanced.code === 'outcome_unknown' || advanced.code === 'invalid_session';
+        if (!reclassifiable) { setPending(false); hardFail(advanced.code); return; }
+        const refreshed = await refresh();
+        if (refreshed === null) return;
+        await reclassify(refreshed, attempt + 1); return;
+      }
+      // UNCONDITIONAL reclassification — including the idempotent `F >= E` path,
+      // which proves the frontier and nothing about the rest of the session.
+      await reclassify(advanced.value, attempt + 1);
+    }
+
+    /**
+     * `E === F` is proven; issue the ONE atomic replacement.
+     *
+     * ── WHY THERE IS NO REVISION-ONLY RETRY HERE ───────────────────
+     * A contended or ambiguous outcome proves that SOMETHING moved and nothing
+     * whatsoever about WHAT. Copying the newer revision and reissuing would be a
+     * destructive command driven by revision replacement alone. Every failure
+     * that is not damage re-enters `reclassify` from FRESH durable state, which
+     * re-derives authority, session identity, series, status, our own landed
+     * pair, the full-history working set, the frontier and — through `orderId`,
+     * frozen for this operation's whole lifetime — O1's own terminal truth. Only
+     * a proof that the SAME O1 is still working leads back here, and the retry
+     * carries the SAME O2 uuid.
+     */
+    async function replaceDirect(session: BacktestSession, attempt: number): Promise<void> {
+      const operation = repository.replacePendingOrder(
+        sessionId, session.revision, replacement, progress, new Date().toISOString(),
+      );
+      mutationTail.current = operation.then((result) => result.ok, () => false);
+      const result = await operation;
+      if (!isCurrent()) { abandon(); return; }
+      // Including the idempotent recovery of a pair that had already landed.
+      if (result.ok) { settle(result.value); return; }
+      // 'invalid_order' means another writer terminalized O1, the two frontier
+      // codes mean F moved under our feet, and the last two are contention and
+      // ambiguity. All five are RECLASSIFIABLE races, and none of them is
+      // evidence about the intended order. 'id_collision' is deliberately absent:
+      // our own uuid under terms we did not command is damage, not a race.
+      const reclassifiable = result.code === 'invalid_order' || result.code === 'behind_frontier'
+        || result.code === 'frontier_unresolved' || result.code === 'stale_revision'
+        || result.code === 'outcome_unknown';
+      if (!reclassifiable) { setPending(false); hardFail(result.code); return; }
+      const refreshed = await refresh();
+      if (refreshed === null) return;
+      await reclassify(refreshed, attempt + 1);
+    }
+
+    const priorOk = await mutationTail.current;
+    if (!isCurrent()) { abandon(); return; }
+    if (!priorOk) { setPending(false); hardFail('write_failed'); return; }
+    const fresh = await refresh();
+    if (fresh === null) return;
+    await reclassify(fresh, 0);
+  }, [adopt, commitPendingFill, hardFail, pending, repository, runtime, safetyBlocked, snapshot]);
+
   const complete = useCallback(async () => {
     const sessionAtClick = activeRef.current;
     if (sessionAtClick === null || sessionAtClick.status !== 'active' || pending || safetyBlocked) return;
@@ -1612,5 +1942,5 @@ export function useReplaySessions(
 
   return { sessions, activeSession, projection, hydrated, pending, safetyBlocked, error,
     createCurrentSession, selectSession, leaveSession, enter, exit, complete,
-    placePendingOrder, cancelPendingOrder, recover };
+    placePendingOrder, cancelPendingOrder, replacePendingOrderPrice, recover };
 }

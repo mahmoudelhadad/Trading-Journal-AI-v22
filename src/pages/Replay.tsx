@@ -20,7 +20,7 @@ import {
   resolveReplayStatusOhlc, resolveReplayStatusOhlcVisible,
 } from '@calculations/replayStatusLine.js';
 import {
-  canCancelPendingOrder, canPlacePendingOrder, chipPendingOrder,
+  canCancelPendingOrder, canEditPendingOrderPrice, canPlacePendingOrder, chipPendingOrder,
   isStepBackEnabled, lastRevealedClose, roundPriceToTick, selectBarTargetCursor, tickDecimals,
 } from '@calculations/replayWorkspace.js';
 import { useReplayWorkspace, type ResolvedNavTransition } from '@hooks/useReplayWorkspace.js';
@@ -188,6 +188,28 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
     [sessions.activeSession, snapshot.nowUtcMs]);
   const pendingPlacementEnabled = canPlacePendingOrder(sessions, snapshot);
   const pendingCancelEnabled = canCancelPendingOrder(sessions, snapshot);
+  /*
+   * B2e-e — the PRICE-EDIT authority, and the fourth distinct question.
+   *
+   * It is deliberately not `pendingCancelEnabled`: cancel and edit share the
+   * cursor-visible-AND-durable requirement, but an edit is also a PLACEMENT, so
+   * it additionally refuses a cursor behind the durable certification frontier.
+   * It is equally not the placement gate, which requires that NO order works.
+   * Recomputed per render like the other three; nothing is stored.
+   */
+  const pendingEditEnabled = canEditPendingOrderPrice(sessions, snapshot);
+  /*
+   * The COMMIT boundary for a completed drag.
+   *
+   * The chart hands back the order it started the drag on and an already
+   * tick-normalized candidate; the page contributes nothing but the call. Every
+   * durable decision — the semantic edit cursor, the revision, the replacement
+   * order's identity, forward certification and every retry — belongs to the
+   * controller, which re-reads durable truth before deciding anything.
+   */
+  const commitPendingPrice = useCallback((orderId: string, price: number) => {
+    void sessions.replacePendingOrderPrice(orderId, price);
+  }, [sessions]);
   // B2d Phase 4 — one shared Order Quantity / Initial Stop for the whole
   // workspace. Transient UI text: nothing here is parsed, executed or persisted.
   const workspace = useReplayWorkspace();
@@ -327,6 +349,18 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
   const seriesKey = `${snapshot.series.root}:${snapshot.series.expiryYear}:`
     + `${snapshot.series.expiryMonth}:${snapshot.series.timeframe}`;
   useEffect(() => { clearNavHistory(); }, [clearNavHistory, activeSessionId, seriesKey]);
+  /*
+   * B2e-e — the DRAG OWNER the chart freezes a pending-price drag against.
+   *
+   * The chart cannot see a session or a series, and an order id is unique only
+   * WITHIN a session: two sessions may legitimately hold an order with the same
+   * id, so an id-only drag identity could survive a session switch and commit
+   * into the wrong session. This is the smallest stable thing that says which
+   * session, on which contract, the line being dragged belongs to. It is
+   * composed from the same two authorities the navigation context above uses,
+   * and it is never derived from an order.
+   */
+  const pendingOwnerKey = activeSessionId === null ? null : `${activeSessionId}|${seriesKey}`;
   useEffect(() => { if (snapshot.importing) clearNavHistory(); }, [clearNavHistory, snapshot.importing]);
   /*
    * B2d Phase 5 — chart trading surfaces.
@@ -616,7 +650,10 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
             selectBarActive={workspace.selectBarActive} onSelectBar={selectRenderedBar} fillHeight={focusMode}
             onRightScaleWidthChange={setRightScaleWidthPx} appearance={appearance}
             scaleDisplay={scaleDisplay} autoScaleRef={autoScaleRef} seriesTitle={seriesTitle}
-            canvas={canvas} priceFormat={priceFormat} />
+            canvas={canvas} priceFormat={priceFormat}
+            pendingDragEnabled={pendingEditEnabled} pendingOwnerKey={pendingOwnerKey}
+            pendingTickSize={getFuturesInstrument(snapshot.series.root).tickSize}
+            onPendingPriceCommit={commitPendingPrice} />
           <ReplayQuickTrade sessions={sessions}
             orderQuantityText={workspace.orderQuantityText}
             onOrderQuantityTextChange={workspace.setOrderQuantityText}

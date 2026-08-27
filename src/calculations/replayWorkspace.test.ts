@@ -28,7 +28,8 @@ import {
   isTradingMutationDisabled, lastRevealedClose, parseEntryIntent, parseInitialStop,
   parseOrderQuantity, pushNavState, redoNav, roundPriceToTick, selectBarTargetCursor, tickDecimals,
   undoNav,
-  canCancelPendingOrder, canPlacePendingOrder, chipPendingOrder, durableWorkingPendingOrder,
+  canCancelPendingOrder, canEditPendingOrderPrice, canPlacePendingOrder, chipPendingOrder,
+  durableWorkingPendingOrder,
   hasDurableWorkingPendingOrder, isPendingOrderBlockingMarketAction, visibleWorkingPendingOrder,
   type NavHistory, type TradingMutationState, type WorkspaceNavState,
 } from './replayWorkspace.js';
@@ -714,6 +715,79 @@ describe('B2e-d pending-order eligibility helpers', () => {
       // reason to hide the control: the user may always ask.
       const session = withOrder(PT0);
       expect(canCancelPendingOrder(gate(session), snap({ nowUtcMs: PT0 + 30 * MINUTE_MS }))).toBe(true);
+    });
+  });
+
+  /**
+   * B2e-e — PRICE-EDIT eligibility, the fourth distinct question.
+   *
+   * It shares cancel's cursor-visible-AND-durable requirement, and adds the one
+   * thing an edit inherits from PLACEMENT: it may not be admitted behind the
+   * durable certification frontier.
+   */
+  describe('price-edit eligibility', () => {
+    it('allows an edit for a durable order the cursor can see', () => {
+      expect(canEditPendingOrderPrice(gate(withOrder(PT0)), snap({ nowUtcMs: PT0 }))).toBe(true);
+    });
+
+    /*
+     * THE DISTINCTION THAT MATTERS. `E > F` is exactly what the controller
+     * CERTIFIES — it scans `(F, E]`, raises the frontier, then re-decides — and
+     * it is the ordinary state during and after playback. Requiring `E === F`
+     * here would make the common case silently undraggable.
+     */
+    it('stays editable ahead of the frontier, which the controller certifies', () => {
+      const session = withOrder(PT0);
+      expect(session.pendingOrderFrontierUtcMs).toBe(PT0);
+      for (const ahead of [1, MINUTE_MS, 30 * MINUTE_MS]) {
+        expect(canEditPendingOrderPrice(gate(session), snap({ nowUtcMs: PT0 + ahead }))).toBe(true);
+      }
+    });
+
+    it('refuses only BEHIND the frontier, which no certification can rescue', () => {
+      // Created at PT0, frontier certified out to PT0+10m, cursor rewound short
+      // of it — but not far enough to be a rewind under the released authority.
+      const session = advancePendingOrderFrontier(withOrder(PT0), PT0 + 10 * MINUTE_MS);
+      expect(canEditPendingOrderPrice(gate(session), snap({ nowUtcMs: PT0 + 10 * MINUTE_MS - 1 }))).toBe(false);
+      expect(canEditPendingOrderPrice(gate(session), snap({ nowUtcMs: PT0 + 10 * MINUTE_MS }))).toBe(true);
+    });
+
+    it('never offers an edit for a HISTORICAL line or a FUTURE-created order', () => {
+      // A line left standing after a rewind past the terminal event is a
+      // truthful drawing of the past; there is nothing durable to re-price.
+      const historical = cancelledAt(PT0, PT0 + 10 * MINUTE_MS);
+      expect(visibleWorkingPendingOrder(historical, PT0 + 4 * MINUTE_MS)?.orderId).toBe(OID);
+      expect(canEditPendingOrderPrice(gate(historical), snap({ nowUtcMs: PT0 + 4 * MINUTE_MS }))).toBe(false);
+      // An order created ahead of the cursor draws nothing, so there is no line
+      // to grab and no edit target either.
+      const future = withOrder(PT0 + 5 * MINUTE_MS, PT0);
+      expect(canEditPendingOrderPrice(gate(future), snap({ nowUtcMs: PT0 }))).toBe(false);
+      expect(canEditPendingOrderPrice(gate(future), snap({ nowUtcMs: PT0 + 5 * MINUTE_MS }))).toBe(true);
+    });
+
+    it('refuses with no session, no order, and under every runtime gate', () => {
+      const session = withOrder(PT0);
+      const refused: Array<[string, boolean]> = [
+        ['no session', canEditPendingOrderPrice(gate(null), snap())],
+        ['no order', canEditPendingOrderPrice(gate(base(PT0)), snap())],
+        ['completed', canEditPendingOrderPrice(gate({ ...session, status: 'completed' }), snap())],
+        ['rewound', canEditPendingOrderPrice(gate(session, { rewound: true }), snap())],
+        ['pending', canEditPendingOrderPrice(gate(session, { pending: true }), snap())],
+        ['blocked', canEditPendingOrderPrice(gate(session, { safetyBlocked: true }), snap())],
+        ['barrier', canEditPendingOrderPrice(gate(session), snap({ canonicalBarrier: 'action' }))],
+        ['fill barrier', canEditPendingOrderPrice(gate(session), snap({ canonicalBarrier: 'pending_fill' }))],
+        ['loading', canEditPendingOrderPrice(gate(session), snap({ loading: true }))],
+        ['importing', canEditPendingOrderPrice(gate(session), snap({ importing: true }))],
+        ['error', canEditPendingOrderPrice(gate(session), snap({ error: 'x' }))],
+        ['series', canEditPendingOrderPrice(gate(session), snap({ series: { ...PSERIES, root: 'ES' } }))],
+      ];
+      expect(refused.filter(([, allowed]) => allowed)).toEqual([]);
+    });
+
+    it('offers an edit for every one of the four order types', () => {
+      for (const type of ['buy_limit', 'sell_limit', 'buy_stop', 'sell_stop'] as PendingOrderType[]) {
+        expect(canEditPendingOrderPrice(gate(withOrder(PT0, PT0, type)), snap({ nowUtcMs: PT0 }))).toBe(true);
+      }
     });
   });
 

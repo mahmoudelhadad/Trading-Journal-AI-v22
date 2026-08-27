@@ -1,10 +1,12 @@
-import { useEffect, useRef, type MutableRefObject } from 'react';
+import { useEffect, useLayoutEffect, useRef, type MutableRefObject } from 'react';
 import {
   CandlestickSeries, createChart, createSeriesMarkers, LineStyle,
+  type ChartOptions, type DeepPartial,
   type IChartApi, type IPriceLine, type ISeriesApi, type ISeriesMarkersPluginApi, type LineWidth,
   type MouseEventParams, type PriceFormatCustom, type SeriesMarker, type Time, type UTCTimestamp,
 } from 'lightweight-charts';
 import { formatReplayChartTime } from '@calculations/displayTime.js';
+import { roundPriceToTick } from '@calculations/replayWorkspace.js';
 import type {
   MarkerClass, OverlayLine, PendingOrderLine, ReplayOverlay,
 } from '@calculations/replayOverlay.js';
@@ -145,6 +147,64 @@ const PENDING_STYLE: PriceLineStyle = {
   title: '', color: PALETTE.neutral, lineWidth: 1,
   lineStyle: LineStyle.Dashed, lineVisible: true, axisLabelVisible: true,
 };
+
+/**
+ * B2e-e — the TRANSIENT drag preview, and why it is a separate primitive.
+ *
+ * The durable pending line keeps representing the order that is actually
+ * working, for the whole drag, unchanged. Moving it imperatively would make the
+ * chart state a candidate nothing has committed — and a drag abandoned by
+ * Escape, a pointercancel or a remote fill would then have silently rewritten
+ * what the user is looking at. So the candidate gets its own dotted line, which
+ * is created on the first move and removed on every end path.
+ */
+const PENDING_PREVIEW_STYLE: PriceLineStyle = {
+  title: '', color: PALETTE.neutral, lineWidth: 1,
+  lineStyle: LineStyle.Dotted, lineVisible: true, axisLabelVisible: true,
+};
+
+/**
+ * B2e-e — how close, in CSS px, a pointerdown must be to the pending line to
+ * grab it.
+ *
+ * HIT-TESTING ONLY. It never widens, snaps or biases the committed price: the
+ * candidate always comes from `coordinateToPrice` at the pointer's own position
+ * and then from the tick lattice. A miss simply is not a drag, and the chart's
+ * own gestures are left completely alone.
+ */
+const PENDING_DRAG_TOLERANCE_PX = 4;
+
+/** One in-flight pending-line drag. Purely transient; nothing here is stored. */
+interface PendingDrag {
+  /**
+   * FROZEN for the drag's lifetime — the OWNER of the order being dragged, not
+   * the order alone.
+   *
+   * An order id is unique only WITHIN one session, so a drag started on order X
+   * in session S1 would otherwise still look like "the same drag" after a switch
+   * to a session S2 that happens to hold an order also called X, and the
+   * pointerup could commit into S2. This is the session, and through it the
+   * series, the drag was born under: any change to it ends the drag through the
+   * one cleanup, and a commit is refused if it no longer matches.
+   */
+  ownerKey: string | null;
+  /** FROZEN for the drag's lifetime. A different order ends it, never retargets it. */
+  orderId: string;
+  /**
+   * THE ONE pointer that owns this drag. A second touch, stylus or mouse
+   * publishes its own pointermove / pointerup / pointercancel on the same window
+   * listeners; none of them may move the candidate, commit, cancel, or release
+   * this drag's captured pointer.
+   */
+  pointerId: number;
+  preview: IPriceLine | null;
+  /**
+   * The chart's ACTUAL scroll/scale options as they stood at drag start — never
+   * assumed defaults — restored verbatim on every end path.
+   */
+  restore: DeepPartial<ChartOptions>;
+  captured: boolean;
+}
 
 /**
  * UX-5B — the two visible-range reference levels.
@@ -378,6 +438,43 @@ export interface ReplayChartProps {
    * longer state prices at all.
    */
   pendingLine?: PendingOrderLine | null;
+  /**
+   * B2e-e — whether the drawn pending line may be DRAGGED to a new price.
+   *
+   * PRESENTATION IN again: this component cannot decide edit eligibility, which
+   * depends on the durable session, the certification frontier and the runtime
+   * barrier. It receives the already-derived answer and does exactly one thing
+   * with it — refuse to start a drag, and end one already in progress.
+   */
+  pendingDragEnabled?: boolean;
+  /**
+   * The instrument's tick size, used to normalize a dragged coordinate onto the
+   * lattice a canonical order price must sit on. Absent (or non-positive) means
+   * no committable candidate can be produced at all, which is the honest answer
+   * when no tick authority has been supplied.
+   */
+  pendingTickSize?: number;
+  /**
+   * The COMMIT boundary. Called at most once per drag, on pointerup, with the
+   * order the drag STARTED on and an already-tick-normalized candidate that
+   * differs from the drawn price. It is never called for a miss, a cancelled
+   * drag, an unresolvable coordinate or an unchanged price.
+   */
+  onPendingPriceCommit?: (orderId: string, price: number) => void;
+  /**
+   * B2e-e — the SMALLEST STABLE IDENTITY of whatever owns the pending line: the
+   * active session together with its series contract.
+   *
+   * PRESENTATION IN like everything else here. This component cannot see a
+   * session or a series, and it may NOT infer either from an order id — order
+   * ids are unique only within a session, so two sessions can legitimately hold
+   * the same one. The page supplies the identity; the chart only compares it,
+   * ends any drag it no longer matches, and refuses to commit across it.
+   *
+   * Optional and defaulting to null, which is simply "no owner stated" — a
+   * consumer with one unchanging owner behaves exactly as it did before.
+   */
+  pendingOwnerKey?: string | null;
 }
 
 const NORMAL_CHART_HEIGHT = 520;
@@ -487,6 +584,7 @@ export function ReplayChart({
   onRightScaleWidthChange, appearance = RELEASED_APPEARANCE,
   scaleDisplay = RELEASED_SCALE_DISPLAY, autoScaleRef, seriesTitle = '',
   canvas = RELEASED_CANVAS, priceFormat,
+  pendingDragEnabled = false, pendingTickSize, onPendingPriceCommit, pendingOwnerKey = null,
 }: ReplayChartProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -504,6 +602,47 @@ export function ReplayChart({
    * handler always reads the current three without re-subscribing.
    */
   const pendingLineRef = useRef<{ line: IPriceLine; orderId: string } | null>(null);
+  /*
+   * B2e-e — the drag's transient state and its four LATEST-CONSUMER inputs.
+   *
+   * Refs, for the same reason every other consumer here is one: the mount effect
+   * owns the chart for its whole lifetime and must never re-run, so a new
+   * callback identity, a changed eligibility or a new order may not rebuild it.
+   * None of these is, or may become, a cached crosshair or a pointer-position
+   * cache — the native event, `series.priceToCoordinate` and
+   * `series.coordinateToPrice` remain the only coordinate authorities.
+   */
+  const dragRef = useRef<PendingDrag | null>(null);
+  /** Installed by the mount effect; the ONE idempotent cleanup, reachable from React. */
+  const endDragRef = useRef<(() => void) | null>(null);
+  const pendingLineDataRef = useRef<PendingOrderLine | null>(pendingLine);
+  const pendingDragEnabledRef = useRef(pendingDragEnabled);
+  const pendingTickSizeRef = useRef(pendingTickSize);
+  const pendingCommitRef = useRef(onPendingPriceCommit);
+  useEffect(() => { pendingCommitRef.current = onPendingPriceCommit; }, [onPendingPriceCommit]);
+  useEffect(() => { pendingTickSizeRef.current = pendingTickSize; }, [pendingTickSize]);
+  useEffect(() => {
+    pendingDragEnabledRef.current = pendingDragEnabled;
+    // Losing eligibility mid-drag ends it through the SAME cleanup every other
+    // reason uses; there is no per-reason teardown path to rot.
+    if (!pendingDragEnabled) endDragRef.current?.();
+  }, [pendingDragEnabled]);
+  const pendingOwnerKeyRef = useRef(pendingOwnerKey);
+  useLayoutEffect(() => {
+    pendingOwnerKeyRef.current = pendingOwnerKey;
+    /*
+     * A CHANGED OWNER ENDS THE DRAG — always, and through the same cleanup.
+     *
+     * This is LAYOUT-SYNCHRONOUS because native pointer correctness starts at
+     * commit, not when passive effects happen to flush. Once S2 is committed,
+     * the old S1 drag is gone before the browser can deliver another event.
+     * Deliberately NOT folded into the pending-line synchronization below: that
+     * compares ORDER IDS, and a switch onto a session holding an order with the
+     * same id is exactly the case it cannot see.
+     */
+    const drag = dragRef.current;
+    if (drag !== null && drag.ownerKey !== pendingOwnerKey) endDragRef.current?.();
+  }, [pendingOwnerKey]);
   const highLineRef = useRef<IPriceLine | null>(null);
   const lowLineRef = useRef<IPriceLine | null>(null);
   const visibleRangeRef = useRef<ReplayLogicalRange | null>(null);
@@ -885,11 +1024,166 @@ export function ReplayChart({
     };
     chart.subscribeClick(onChartClick);
 
+    /*
+     * B2e-e — DRAGGING THE PENDING-ORDER LINE TO A NEW PRICE.
+     *
+     * ── COORDINATE AUTHORITY ───────────────────────────────────────
+     * `series.priceToCoordinate` decides where the line IS; the native pointer
+     * event and `series.coordinateToPrice` decide where the pointer is and what
+     * price that means. No crosshair cache, no device-pixel-ratio interpolation
+     * and no advisory market price is consulted, so a relative, logarithmic,
+     * percentage or indexed price scale changes nothing here — the library keeps
+     * returning ABSOLUTE canonical prices in every mode.
+     *
+     * ── WHY POINTERDOWN IS CAPTURE-PHASE ───────────────────────────
+     * Lightweight Charts starts its own pan gesture from a bubble-phase
+     * pointerdown on its canvas. Claiming the drag in the CAPTURE phase is what
+     * lets this handler decide first, and only then suppress the chart's scroll
+     * and scale for the duration.
+     *
+     * ── WHAT A DRAG IS NOT ─────────────────────────────────────────
+     * It is NOT a canonical command. No barrier is acquired on pointerdown,
+     * Replay may keep playing, and the durable line is never mutated. Only a
+     * pointerup that produces a real, changed, tick-aligned candidate reaches
+     * the commit boundary — and the controller re-reads durable truth there, so
+     * a drag that went stale mid-gesture simply resolves safely.
+     */
+    const candidateFrom = (clientY: number): number | null => {
+      const rect = chartElement.getBoundingClientRect();
+      const raw = series.coordinateToPrice(clientY - rect.top);
+      if (raw === null || !Number.isFinite(raw)) return null;
+      // The released tick authority. A missing or non-positive tick size, an
+      // out-of-range tick count and a non-positive result all yield null, which
+      // simply means there is no committable candidate.
+      return roundPriceToTick(raw, pendingTickSizeRef.current ?? 0);
+    };
+
+    /**
+     * THE ONE cleanup path, for every end reason: pointerup, pointercancel,
+     * Escape, the line becoming null, the order id changing, eligibility loss,
+     * a session or series switch, and unmount. Idempotent by construction — the
+     * ref is cleared first, so a second call returns immediately and no preview
+     * primitive can ever be removed twice or orphaned.
+     */
+    function endDrag(): void {
+      const drag = dragRef.current;
+      if (drag === null) return;
+      dragRef.current = null;
+      if (drag.preview !== null) series.removePriceLine(drag.preview);
+      window.removeEventListener('pointermove', onWindowPointerMove);
+      window.removeEventListener('pointerup', onWindowPointerUp);
+      window.removeEventListener('pointercancel', onWindowPointerCancel);
+      window.removeEventListener('keydown', onWindowKeyDown);
+      // The EXACT values captured at drag start, never assumed defaults.
+      chart.applyOptions(drag.restore);
+      if (drag.captured && typeof chartElement.releasePointerCapture === 'function') {
+        try { chartElement.releasePointerCapture(drag.pointerId); } catch { /* already released */ }
+      }
+    }
+    endDragRef.current = endDrag;
+
+    function onWindowPointerMove(event: PointerEvent): void {
+      const drag = dragRef.current;
+      // Only the pointer that STARTED this drag may move its candidate.
+      if (drag === null || event.pointerId !== drag.pointerId) return;
+      const candidate = candidateFrom(event.clientY);
+      if (candidate === null) {
+        // No committable candidate, so nothing is previewed either.
+        if (drag.preview !== null) { series.removePriceLine(drag.preview); drag.preview = null; }
+        return;
+      }
+      // The TRANSIENT preview only. `pendingLineRef` — the durable line — is
+      // deliberately untouched for the whole drag.
+      if (drag.preview === null) {
+        drag.preview = series.createPriceLine({ ...PENDING_PREVIEW_STYLE, title: String(candidate), price: candidate });
+      } else {
+        drag.preview.applyOptions({ price: candidate, title: String(candidate) });
+      }
+    }
+
+    function onWindowPointerUp(event: PointerEvent): void {
+      const drag = dragRef.current;
+      // A SECOND pointer lifting is not this drag ending: it may neither commit
+      // nor tear down state the owning pointer still holds.
+      if (drag === null || event.pointerId !== drag.pointerId) return;
+      const orderId = drag.orderId;
+      const ownerKey = drag.ownerKey;
+      const candidate = candidateFrom(event.clientY);
+      // The visual drag ends and chart interaction is restored BEFORE any
+      // command is considered, so no end path can be skipped by an early return.
+      endDrag();
+      if (candidate === null) return;
+      const line = pendingLineDataRef.current;
+      // The drag committed to ONE order when it started. If the drawn order has
+      // since changed or disappeared, nothing is committed and nothing is
+      // retargeted onto whatever is drawn now.
+      if (line === null || line.orderId !== orderId) return;
+      // The drag also committed to ONE owner. An order id alone is not identity
+      // across sessions, so a commit is refused unless the owner still matches
+      // the one the drag was born under.
+      if (pendingOwnerKeyRef.current !== ownerKey) return;
+      // Dropped back onto the price it was picked up from: no command at all.
+      if (candidate === line.price) return;
+      pendingCommitRef.current?.(orderId, candidate);
+    }
+
+    function onWindowPointerCancel(event: PointerEvent): void {
+      // Another pointer being cancelled says nothing about this drag.
+      const drag = dragRef.current;
+      if (drag === null || event.pointerId !== drag.pointerId) return;
+      endDrag();
+    }
+    function onWindowKeyDown(event: KeyboardEvent): void {
+      if (event.key === 'Escape') endDrag();
+    }
+
+    const onPendingPointerDown = (event: PointerEvent) => {
+      if (dragRef.current !== null || event.button !== 0) return;
+      if (!pendingDragEnabledRef.current) return;
+      const line = pendingLineDataRef.current;
+      if (line === null) return;
+      if (!withinPlot(event.clientX, event.clientY)) return;
+      const coordinate = series.priceToCoordinate(line.price);
+      if (coordinate === null || !Number.isFinite(coordinate)) return;
+      const rect = chartElement.getBoundingClientRect();
+      // A miss is simply not a drag: the event is left entirely alone, so the
+      // chart's own pan/zoom keeps working exactly as released.
+      if (Math.abs((event.clientY - rect.top) - coordinate) > PENDING_DRAG_TOLERANCE_PX) return;
+      const options = chart.options();
+      const drag: PendingDrag = {
+        ownerKey: pendingOwnerKeyRef.current,
+        orderId: line.orderId, pointerId: event.pointerId, preview: null,
+        restore: { handleScroll: options.handleScroll, handleScale: options.handleScale },
+        captured: false,
+      };
+      dragRef.current = drag;
+      chart.applyOptions({ handleScroll: false, handleScale: false });
+      event.preventDefault();
+      event.stopPropagation();
+      // Defensive only. Window-level pointerup / pointercancel remain the
+      // correctness fallback, so a browser or environment without pointer
+      // capture loses nothing.
+      if (typeof chartElement.setPointerCapture === 'function') {
+        try { chartElement.setPointerCapture(event.pointerId); drag.captured = true; }
+        catch { /* capture is an optimization, never a precondition */ }
+      }
+      window.addEventListener('pointermove', onWindowPointerMove);
+      window.addEventListener('pointerup', onWindowPointerUp);
+      window.addEventListener('pointercancel', onWindowPointerCancel);
+      window.addEventListener('keydown', onWindowKeyDown);
+    };
+    chartElement.addEventListener('pointerdown', onPendingPointerDown, true);
+
     return () => {
+      // Before anything is torn down, so the preview primitive is released on
+      // the live series and the captured gesture options are put back.
+      endDrag();
+      endDragRef.current = null;
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(onVisibleLogicalRangeChange);
       chart.timeScale().unsubscribeSizeChange(onTimeScaleSizeChange);
       chart.unsubscribeClick(onChartClick);
       chartElement.removeEventListener('contextmenu', onContextMenu);
+      chartElement.removeEventListener('pointerdown', onPendingPointerDown, true);
       chartElement.removeEventListener('pointermove', onPointerMove);
       chartElement.removeEventListener('pointerleave', onPointerLeave);
       // The host may outlive this chart, so it is put back before teardown.
@@ -948,6 +1242,17 @@ export function ReplayChart({
     stopLineRef.current = reconcilePriceLine(series, stopLineRef.current,
       overlay.lines.find((line) => line.kind === 'stop'), STOP_STYLE);
   }, [overlay.lines]);
+
+  useLayoutEffect(() => {
+    pendingLineDataRef.current = pendingLine;
+    // The drag's target is FROZEN. A null line and a different order id are the
+    // same case here — the thing being dragged is gone — and both end the drag
+    // through the one cleanup path rather than retargeting it. Like owner
+    // identity above, this ref must be current at commit so a native handler can
+    // never consume the prior render's line data.
+    const drag = dragRef.current;
+    if (drag !== null && (pendingLine === null || pendingLine.orderId !== drag.orderId)) endDragRef.current?.();
+  }, [pendingLine]);
 
   useEffect(() => {
     const series = seriesRef.current;

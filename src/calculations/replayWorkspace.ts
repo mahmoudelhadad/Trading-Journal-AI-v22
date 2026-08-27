@@ -544,6 +544,39 @@ export function canCancelPendingOrder(
 }
 
 /**
+ * B2e-e — whether the CURRENT working order's PRICE may be edited by dragging.
+ *
+ * ── THE THREE HALVES, AND WHY EACH IS REQUIRED ─────────────────
+ * `pendingCommandReady`      the same readiness both released pending commands
+ *                            demand: active session, this contract, settled
+ *                            runtime, no in-flight command, not rewound.
+ * `chipPendingOrder`         the durable working order must ALSO be visible at
+ *                            the cursor. A historical line left standing after a
+ *                            rewind past a terminal event is a truthful drawing
+ *                            of the past and is never editable; an order created
+ *                            in the cursor's FUTURE draws nothing at all, so
+ *                            there is no line to grab and no edit target.
+ * `E >= F`                   see below.
+ *
+ * ── WHY THE FRONTIER TEST IS `>=` AND NOT `===` ────────────────
+ * The atomic transform accepts only `E === F`, which makes it tempting to
+ * require equality here too. That would be WRONG. `E > F` is exactly the state
+ * the controller CERTIFIES — it scans `(F, E]`, raises the frontier, then
+ * re-decides — and it is the ordinary state during and after playback, so
+ * demanding equality would make the common case silently undraggable. The one
+ * state no certification can rescue is `E < F`: the edit instant sits behind
+ * history already resolved without it, and the frontier only ever moves
+ * forward. That, and only that, is blocked here.
+ */
+export function canEditPendingOrderPrice(
+  state: PendingOrderGateState, snapshot: ReplaySnapshot,
+): boolean {
+  if (!pendingCommandReady(state, snapshot)) return false;
+  if (chipPendingOrder(state.activeSession, snapshot.nowUtcMs) === null) return false;
+  return snapshot.nowUtcMs >= state.activeSession!.pendingOrderFrontierUtcMs;
+}
+
+/**
  * Whether a MARKET mutation must be withheld because a pending order works.
  *
  * FULL-HISTORY authority on purpose: `appendBacktestAction` rejects any Entry

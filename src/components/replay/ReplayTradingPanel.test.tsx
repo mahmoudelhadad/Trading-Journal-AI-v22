@@ -64,6 +64,7 @@ function stateFor(session: BacktestSession, overrides: Partial<ReplaySessionsSta
     leaveSession: vi.fn(async () => {}), enter: vi.fn(async () => {}), exit: vi.fn(async () => {}),
     complete: vi.fn(async () => {}), recover: vi.fn(async () => {}),
     placePendingOrder: vi.fn(async () => {}), cancelPendingOrder: vi.fn(async () => {}),
+    replacePendingOrderPrice: vi.fn(async () => {}),
     ...overrides,
   };
 }

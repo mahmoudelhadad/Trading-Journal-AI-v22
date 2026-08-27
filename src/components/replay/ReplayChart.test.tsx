@@ -47,8 +47,12 @@ const chartMocks = vi.hoisted(() => {
   // series stub rather than to a new one, so every accepted lifecycle count in
   // this file keeps measuring the same object.
   const seriesApplyOptions = vi.fn();
+  // B2e-e — the INVERSE of `coordinateToPrice` above, so the hit test and the
+  // candidate derivation agree on one linear mapping. It is the library's own
+  // public answer for where a price is drawn; nothing here caches a crosshair.
+  const priceToCoordinate = vi.fn((price: number) => 5000 - price);
   const series = {
-    setData, createPriceLine, removePriceLine, coordinateToPrice,
+    setData, createPriceLine, removePriceLine, coordinateToPrice, priceToCoordinate,
     applyOptions: seriesApplyOptions,
   };
   const addSeries = vi.fn((_type: unknown, _options: unknown) => series);
@@ -100,8 +104,19 @@ const chartMocks = vi.hoisted(() => {
     if (element === null) element = document.createElement('div');
     return element;
   });
+  /*
+   * B2e-e — the chart's ACTUAL gesture options. Deliberately NOT the library's
+   * documented defaults: a drag must snapshot and restore whatever is really
+   * configured, so the stub carries distinctive values a "restored the defaults"
+   * implementation could not reproduce.
+   */
+  let currentOptions: Record<string, unknown> = {
+    handleScroll: { mouseWheel: false, pressedMouseMove: true, horzTouchDrag: false, vertTouchDrag: true },
+    handleScale: { axisPressedMouseMove: true, mouseWheel: false, pinch: true, axisDoubleClickReset: false },
+  };
+  const options = vi.fn(() => currentOptions);
   const chart = {
-    addSeries, applyOptions, remove, timeScale, priceScale,
+    addSeries, applyOptions, remove, timeScale, priceScale, options,
     subscribeCrosshairMove, unsubscribeCrosshairMove, subscribeClick, unsubscribeClick, chartElement,
   };
   // UX-5B — the stub now declares the two arguments production passes, so a test
@@ -113,14 +128,23 @@ const chartMocks = vi.hoisted(() => {
   const markersPlugin = { setMarkers, detach, markers: vi.fn(() => []) };
   const createSeriesMarkers = vi.fn(() => markersPlugin);
   return {
-    setData, series, seriesApplyOptions, coordinateToPrice, createPriceLine, removePriceLine, createdLines,
+    setData, series, seriesApplyOptions, coordinateToPrice, priceToCoordinate,
+    createPriceLine, removePriceLine, createdLines, options,
+    setChartOptions(next: Record<string, unknown>) { currentOptions = next; },
+    chartOptions: () => currentOptions,
     addSeries, applyOptions, remove, subscribeCrosshairMove, subscribeClick, unsubscribeClick,
     timeScale, timeScaleWidth, timeScaleHeight, coordinateToTime, chartElement, chart, createChart,
     createSeriesMarkers, markersPlugin, setMarkers, detach,
     priceScale, priceScaleWidth, priceScaleApplyOptions, setAutoScale,
     subscribeSizeChange, unsubscribeSizeChange,
     subscribeVisibleLogicalRangeChange, unsubscribeVisibleLogicalRangeChange, getVisibleLogicalRange,
-    reset() { createdLines.length = 0; element = null; priceScaleWidth.mockReturnValue(60); },
+    reset() {
+      createdLines.length = 0; element = null; priceScaleWidth.mockReturnValue(60);
+      currentOptions = {
+        handleScroll: { mouseWheel: false, pressedMouseMove: true, horzTouchDrag: false, vertTouchDrag: true },
+        handleScale: { axisPressedMouseMove: true, mouseWheel: false, pinch: true, axisDoubleClickReset: false },
+      };
+    },
   };
 });
 
@@ -1827,5 +1851,563 @@ describe('ReplayChart — B2e-d working pending-order line', () => {
     }
     expect(chartMocks.subscribeCrosshairMove).not.toHaveBeenCalled();
     expect(chartMocks.series).not.toHaveProperty('attachPrimitive');
+  });
+});
+
+/**
+ * B2e-e — DRAGGING THE PENDING-ORDER LINE TO A NEW PRICE.
+ *
+ * `lightweight-charts` is mocked, so this proves POINTER AUTHORITY, HIT
+ * TESTING, PRIMITIVE LIFECYCLE, GESTURE-OPTION RESTORATION, CLEANUP and the
+ * COMMIT BOUNDARY only. It proves nothing about pixels or feel — those belong
+ * to browser Runtime Acceptance.
+ *
+ * The mock's price mapping is one linear pair: `coordinateToPrice(y) = 5000 - y`
+ * and `priceToCoordinate(p) = 5000 - p`. The chart element's rect has
+ * `top: 20`, so a client Y of 220 is local Y 200, which is exactly where a line
+ * at 4800 is drawn.
+ */
+describe('ReplayChart — B2e-e pending-order price drag', () => {
+  const TICK = 0.25;
+  const LINE_PRICE = 4800;
+  /** Local Y where a line at LINE_PRICE is drawn, and the client Y that hits it. */
+  const ON_LINE_CLIENT_Y = 220;
+
+  const dragLine = (overrides: Partial<PendingOrderLine> = {}): PendingOrderLine => ({
+    orderId: 'o1', type: 'buy_limit', side: 'buy', price: LINE_PRICE, quantity: 2,
+    title: `BUY LIMIT ${String(LINE_PRICE)}`, ...overrides,
+  });
+
+  const pointer = (type: string, clientY: number, clientX = 400, init: PointerEventInit = {}) =>
+    new PointerEvent(type, { clientX, clientY, bubbles: true, cancelable: true, button: 0, pointerId: 7, ...init });
+
+  const down = (clientY: number, clientX = 400) => {
+    const element = stubChartElementRect();
+    const event = pointer('pointerdown', clientY, clientX);
+    act(() => { element.dispatchEvent(event); });
+    return event;
+  };
+  const move = (clientY: number) => act(() => { window.dispatchEvent(pointer('pointermove', clientY)); });
+  const up = (clientY: number) => act(() => { window.dispatchEvent(pointer('pointerup', clientY)); });
+  const cancel = (clientY: number) => act(() => { window.dispatchEvent(pointer('pointercancel', clientY)); });
+  const escape = () => act(() => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  });
+
+  /** Every price line created after the durable pending line: the previews. */
+  const previewCalls = () => chartMocks.createPriceLine.mock.calls
+    .map((call) => call[0] as { price: number; title: string; lineStyle: number })
+    .filter((created) => created.title !== `BUY LIMIT ${String(LINE_PRICE)}`);
+
+  const dragRender = async (props: Partial<ReplayChartProps> = {}) => render({
+    pendingLine: dragLine(), pendingDragEnabled: true, pendingTickSize: TICK, ...props,
+  });
+
+  it('starts a drag only within ~4 CSS px of the line, using priceToCoordinate', async () => {
+    const onPendingPriceCommit = vi.fn();
+    await dragRender({ onPendingPriceCommit });
+    // 4 px away is still a grab; 5 px away is a miss.
+    for (const [clientY, grabbed] of [[ON_LINE_CLIENT_Y + 4, true], [ON_LINE_CLIENT_Y - 4, true],
+      [ON_LINE_CLIENT_Y + 5, false], [ON_LINE_CLIENT_Y - 5, false]] as Array<[number, boolean]>) {
+      const event = down(clientY);
+      // A grab claims the event; a miss leaves it entirely alone, so the chart's
+      // own pan gesture keeps working exactly as released.
+      expect(event.defaultPrevented).toBe(grabbed);
+      if (grabbed) up(clientY);
+    }
+    expect(chartMocks.priceToCoordinate).toHaveBeenCalledWith(LINE_PRICE);
+    // No crosshair cache and no device-pixel interpolation is consulted at all.
+    expect(chartMocks.subscribeCrosshairMove).not.toHaveBeenCalled();
+  });
+
+  it('does not drag on a miss, and commits nothing', async () => {
+    const onPendingPriceCommit = vi.fn();
+    await dragRender({ onPendingPriceCommit });
+    down(ON_LINE_CLIENT_Y + 60);
+    move(320);
+    up(320);
+    expect(previewCalls()).toHaveLength(0);
+    expect(onPendingPriceCommit).not.toHaveBeenCalled();
+    expect(chartMocks.applyOptions).not.toHaveBeenCalled();
+  });
+
+  it('derives the candidate through coordinateToPrice and the tick lattice', async () => {
+    const onPendingPriceCommit = vi.fn();
+    await dragRender({ onPendingPriceCommit });
+    down(ON_LINE_CLIENT_Y);
+    // Local Y 300.1 -> 4699.9 -> nearest 0.25 tick -> 4700.
+    move(320.1);
+    up(320.1);
+    expect(chartMocks.coordinateToPrice).toHaveBeenCalledWith(300.1);
+    expect(onPendingPriceCommit).toHaveBeenCalledTimes(1);
+    expect(onPendingPriceCommit).toHaveBeenCalledWith('o1', 4700);
+  });
+
+  it('is unaffected by a relative, logarithmic, percentage or indexed price scale', async () => {
+    // The scale mode reaches `priceScale().applyOptions` and NOTHING the drag
+    // reads: the library keeps returning absolute canonical prices from
+    // `coordinateToPrice` in every mode.
+    for (const mode of ['logarithmic', 'percentage', 'indexed_to_100'] as const) {
+      vi.clearAllMocks(); chartMocks.reset();
+      const onPendingPriceCommit = vi.fn();
+      await dragRender({
+        onPendingPriceCommit, scaleDisplay: resolveReplayScaleDisplay({ replayPriceScaleMode: mode }),
+      });
+      down(ON_LINE_CLIENT_Y);
+      move(320);
+      up(320);
+      expect(onPendingPriceCommit).toHaveBeenCalledWith('o1', 4700);
+    }
+  });
+
+  it('previews on a SEPARATE transient line and never mutates the durable one', async () => {
+    await dragRender();
+    const durable = chartMocks.createdLines[0];
+    expect(durable.title).toBe(`BUY LIMIT ${String(LINE_PRICE)}`);
+    down(ON_LINE_CLIENT_Y);
+    move(320);
+    move(360);
+    // ONE preview primitive, updated in place, distinct from the durable line.
+    expect(previewCalls()).toHaveLength(1);
+    expect(previewCalls()[0]).toMatchObject({ price: 4700, lineStyle: 1 });
+    // The durable line was never re-priced, re-titled or removed by the drag.
+    expect(durable.applyOptions).not.toHaveBeenCalled();
+    expect(chartMocks.removePriceLine).not.toHaveBeenCalled();
+    up(360);
+  });
+
+  it('removes the preview on every end path, leaving no orphan primitive', async () => {
+    for (const end of [
+      () => up(360), () => cancel(360), () => escape(),
+    ]) {
+      vi.clearAllMocks(); chartMocks.reset();
+      await dragRender();
+      down(ON_LINE_CLIENT_Y);
+      move(360);
+      expect(previewCalls()).toHaveLength(1);
+      chartMocks.removePriceLine.mockClear();
+      end();
+      expect(chartMocks.removePriceLine).toHaveBeenCalledTimes(1);
+      // Idempotent: further end events remove nothing a second time.
+      cancel(360); escape(); up(360);
+      expect(chartMocks.removePriceLine).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('installs the pointerdown listener in the CAPTURE phase', async () => {
+    // Capture phase is what lets this handler claim the gesture before the chart
+    // library starts its own pan from a bubble-phase pointerdown.
+    const element = stubChartElementRect();
+    const seen: boolean[] = [];
+    const original = element.addEventListener.bind(element);
+    element.addEventListener = ((type: string, listener: EventListener, opts?: boolean | AddEventListenerOptions) => {
+      if (type === 'pointerdown') seen.push(opts === true);
+      return original(type, listener, opts);
+    }) as typeof element.addEventListener;
+    await dragRender();
+    expect(seen).toEqual([true]);
+  });
+
+  it('restores the EXACT captured handleScroll and handleScale on every end path', async () => {
+    for (const end of [
+      () => up(360), () => cancel(360), () => escape(),
+    ]) {
+      vi.clearAllMocks(); chartMocks.reset();
+      // Distinctive, non-default options: a "restore the defaults" implementation
+      // could not reproduce these.
+      const captured = {
+        handleScroll: { mouseWheel: false, pressedMouseMove: false, horzTouchDrag: true, vertTouchDrag: false },
+        handleScale: { axisPressedMouseMove: false, mouseWheel: true, pinch: false, axisDoubleClickReset: true },
+      };
+      chartMocks.setChartOptions(captured);
+      await dragRender();
+      down(ON_LINE_CLIENT_Y);
+      expect(chartMocks.options).toHaveBeenCalled();
+      // Conflicting chart gestures are suppressed for the drag's duration.
+      expect(chartMocks.applyOptions).toHaveBeenCalledWith({ handleScroll: false, handleScale: false });
+      move(360);
+      end();
+      const restored = chartMocks.applyOptions.mock.calls
+        .map((call) => call[0] as Record<string, unknown>)
+        .filter((patch) => 'handleScroll' in patch);
+      expect(restored[restored.length - 1]).toEqual(captured);
+    }
+  });
+
+  it('commits nothing for an unchanged price or an unresolvable coordinate', async () => {
+    const onPendingPriceCommit = vi.fn();
+    await dragRender({ onPendingPriceCommit });
+    // Dropped back exactly where it was picked up.
+    down(ON_LINE_CLIENT_Y);
+    move(ON_LINE_CLIENT_Y);
+    up(ON_LINE_CLIENT_Y);
+    expect(onPendingPriceCommit).not.toHaveBeenCalled();
+
+    // A null coordinate answer is not a candidate, and neither is a
+    // non-positive price.
+    chartMocks.coordinateToPrice.mockReturnValueOnce(null as unknown as number);
+    down(ON_LINE_CLIENT_Y);
+    up(360);
+    expect(onPendingPriceCommit).not.toHaveBeenCalled();
+    chartMocks.coordinateToPrice.mockReturnValueOnce(-5);
+    down(ON_LINE_CLIENT_Y);
+    up(360);
+    expect(onPendingPriceCommit).not.toHaveBeenCalled();
+  });
+
+  it('produces no committable candidate without a tick authority', async () => {
+    const onPendingPriceCommit = vi.fn();
+    await dragRender({ onPendingPriceCommit, pendingTickSize: undefined });
+    down(ON_LINE_CLIENT_Y);
+    move(360);
+    up(360);
+    expect(previewCalls()).toHaveLength(0);
+    expect(onPendingPriceCommit).not.toHaveBeenCalled();
+  });
+
+  it('never infers or changes the order type or the quantity', async () => {
+    for (const [type, side] of [['buy_limit', 'buy'], ['sell_limit', 'sell'],
+      ['buy_stop', 'buy'], ['sell_stop', 'sell']] as Array<[PendingOrderLine['type'], PendingOrderLine['side']]>) {
+      vi.clearAllMocks(); chartMocks.reset();
+      const onPendingPriceCommit = vi.fn();
+      await dragRender({
+        onPendingPriceCommit,
+        pendingLine: dragLine({ type, side, quantity: 9, title: `BUY LIMIT ${String(LINE_PRICE)}` }),
+      });
+      down(ON_LINE_CLIENT_Y);
+      up(320);
+      // The commit boundary carries an ORDER ID and a PRICE. Nothing else.
+      expect(onPendingPriceCommit).toHaveBeenCalledWith('o1', 4700);
+      expect(onPendingPriceCommit.mock.calls[0]).toHaveLength(2);
+    }
+  });
+
+  it('refuses to drag while editing is not eligible, and ends a drag that loses it', async () => {
+    const onPendingPriceCommit = vi.fn();
+    const view = await dragRender({ onPendingPriceCommit, pendingDragEnabled: false });
+    expect(down(ON_LINE_CLIENT_Y).defaultPrevented).toBe(false);
+    up(320);
+    expect(onPendingPriceCommit).not.toHaveBeenCalled();
+
+    await view.rerender({ pendingDragEnabled: true });
+    down(ON_LINE_CLIENT_Y);
+    move(360);
+    chartMocks.removePriceLine.mockClear();
+    await view.rerender({ pendingDragEnabled: false });
+    expect(chartMocks.removePriceLine).toHaveBeenCalledTimes(1);
+    up(360);
+    expect(onPendingPriceCommit).not.toHaveBeenCalled();
+  });
+
+  it('ends the drag when the line disappears or becomes a DIFFERENT order', async () => {
+    for (const next of [null, dragLine({ orderId: 'o2', price: 4900, title: 'BUY LIMIT 4900' })]) {
+      vi.clearAllMocks(); chartMocks.reset();
+      const onPendingPriceCommit = vi.fn();
+      const view = await dragRender({ onPendingPriceCommit });
+      down(ON_LINE_CLIENT_Y);
+      move(360);
+      await view.rerender({ pendingLine: next });
+      up(360);
+      // The drag committed to ONE order and is never retargeted onto another.
+      expect(onPendingPriceCommit).not.toHaveBeenCalled();
+    }
+  });
+
+  it('ends the drag on a session or series switch, which empties the line', async () => {
+    // A switch reaches this component as an eligibility loss AND a null line;
+    // both run through the one cleanup, so neither ordering can strand a preview.
+    const onPendingPriceCommit = vi.fn();
+    const view = await dragRender({ onPendingPriceCommit });
+    down(ON_LINE_CLIENT_Y);
+    move(360);
+    chartMocks.removePriceLine.mockClear();
+    await view.rerender({ pendingLine: null, pendingDragEnabled: false, bars: [bar(T0 + 60_000, 300)] });
+    expect(chartMocks.removePriceLine).toHaveBeenCalledTimes(2);   // preview + durable line
+    up(360);
+    expect(onPendingPriceCommit).not.toHaveBeenCalled();
+  });
+
+  it('releases the drag on unmount without leaving a listener or an orphan line', async () => {
+    const onPendingPriceCommit = vi.fn();
+    const view = await dragRender({ onPendingPriceCommit });
+    down(ON_LINE_CLIENT_Y);
+    move(360);
+    await view.unmount();
+    // Restored on the way out, exactly as on every other end path.
+    const restored = chartMocks.applyOptions.mock.calls
+      .map((call) => call[0] as Record<string, unknown>)
+      .filter((patch) => 'handleScroll' in patch);
+    expect(restored[restored.length - 1]).toEqual(chartMocks.chartOptions());
+    up(360);
+    expect(onPendingPriceCommit).not.toHaveBeenCalled();
+  });
+
+  it('handles a pointerup that lands OUTSIDE the chart element', async () => {
+    const onPendingPriceCommit = vi.fn();
+    await dragRender({ onPendingPriceCommit });
+    down(ON_LINE_CLIENT_Y);
+    // Released over the page, far from the chart. The window listener is the
+    // correctness fallback and resolves it from the same rect arithmetic.
+    act(() => { document.body.dispatchEvent(pointer('pointerup', 320, 5000)); });
+    expect(onPendingPriceCommit).toHaveBeenCalledWith('o1', 4700);
+  });
+
+  it('uses setPointerCapture defensively when the environment offers it', async () => {
+    const element = stubChartElementRect();
+    const setPointerCapture = vi.fn();
+    const releasePointerCapture = vi.fn();
+    Object.assign(element, { setPointerCapture, releasePointerCapture });
+    await dragRender();
+    down(ON_LINE_CLIENT_Y);
+    expect(setPointerCapture).toHaveBeenCalledWith(7);
+    up(320);
+    expect(releasePointerCapture).toHaveBeenCalledWith(7);
+  });
+
+  it('survives an environment with no pointer capture at all', async () => {
+    // jsdom implements none, so the released path here is the one exercised by
+    // every other test in this block: capture is an optimization, never a
+    // precondition, and the window listeners carry the correctness.
+    const element = stubChartElementRect();
+    expect((element as Partial<Element>).setPointerCapture).toBeUndefined();
+    const onPendingPriceCommit = vi.fn();
+    await dragRender({ onPendingPriceCommit });
+    down(ON_LINE_CLIENT_Y);
+    up(320);
+    expect(onPendingPriceCommit).toHaveBeenCalledWith('o1', 4700);
+  });
+
+  it('does not start a second drag while one is already in flight', async () => {
+    const onPendingPriceCommit = vi.fn();
+    await dragRender({ onPendingPriceCommit });
+    down(ON_LINE_CLIENT_Y);
+    expect(down(ON_LINE_CLIENT_Y).defaultPrevented).toBe(false);
+    move(360);
+    expect(previewCalls()).toHaveLength(1);
+    up(360);
+    expect(onPendingPriceCommit).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores a non-primary button and a pointerdown outside the plot', async () => {
+    const onPendingPriceCommit = vi.fn();
+    await dragRender({ onPendingPriceCommit });
+    const element = stubChartElementRect();
+    act(() => { element.dispatchEvent(pointer('pointerdown', ON_LINE_CLIENT_Y, 400, { button: 2 })); });
+    up(320);
+    expect(onPendingPriceCommit).not.toHaveBeenCalled();
+    // x beyond the time scale's width is the price-scale gutter, not the plot.
+    act(() => { element.dispatchEvent(pointer('pointerdown', ON_LINE_CLIENT_Y, 900)); });
+    up(320);
+    expect(onPendingPriceCommit).not.toHaveBeenCalled();
+  });
+
+  /*
+   * DRAG IDENTITY IS OWNER + ORDER, NEVER AN ORDER ALONE.
+   *
+   * An order id is unique only WITHIN a session. Two sessions may legitimately
+   * hold an order with the same id at the same price, and then NOTHING about the
+   * drawn line changes across a switch — the owner is the only thing that does.
+   */
+  const OWNER_1 = 'session-1|NQ:2026:9:1m';
+  const OWNER_2 = 'session-2|NQ:2026:9:1m';
+
+  /** Every `handleScroll` patch the chart has been given, in order. */
+  const gesturePatches = () => chartMocks.applyOptions.mock.calls
+    .map((call) => call[0] as Record<string, unknown>)
+    .filter((patch) => 'handleScroll' in patch);
+
+  it('ends the drag when the OWNING SESSION changes, even onto the SAME order id', async () => {
+    const onPendingPriceCommit = vi.fn();
+    // Distinctive, non-default options: a 'restore the defaults' cleanup could
+    // not reproduce these.
+    const captured = {
+      handleScroll: { mouseWheel: false, pressedMouseMove: false, horzTouchDrag: true, vertTouchDrag: false },
+      handleScale: { axisPressedMouseMove: false, mouseWheel: true, pinch: false, axisDoubleClickReset: true },
+    };
+    chartMocks.setChartOptions(captured);
+    const view = await dragRender({ onPendingPriceCommit, pendingOwnerKey: OWNER_1 });
+    down(ON_LINE_CLIENT_Y);
+    move(320);
+    expect(previewCalls()).toHaveLength(1);
+    chartMocks.removePriceLine.mockClear();
+    // S2's working order carries the SAME id at the SAME price: the line is
+    // indistinguishable, so only the owner can end this drag.
+    await view.rerender({ pendingOwnerKey: OWNER_2, pendingLine: dragLine() });
+    expect(chartMocks.removePriceLine).toHaveBeenCalledTimes(1);      // the preview
+    expect(gesturePatches()[gesturePatches().length - 1]).toEqual(captured);
+    // The window listeners went with it: neither a move nor an up is felt, and
+    // no replacement is fired for either session.
+    move(360);
+    up(360);
+    expect(previewCalls()).toHaveLength(1);
+    expect(onPendingPriceCommit).not.toHaveBeenCalled();
+  });
+
+  it('ends an S1 drag before a native pointerup after S2 COMMIT with the SAME order id', async () => {
+    const onPendingPriceCommit = vi.fn();
+    const captured = {
+      handleScroll: { mouseWheel: false, pressedMouseMove: false, horzTouchDrag: true, vertTouchDrag: false },
+      handleScale: { axisPressedMouseMove: false, mouseWheel: true, pinch: false, axisDoubleClickReset: true },
+    };
+    chartMocks.setChartOptions(captured);
+    let switchOwner: (() => void) | null = null;
+
+    function OwnerSwitchHarness() {
+      const [ownerKey, setOwnerKey] = React.useState(OWNER_1);
+      switchOwner = () => { setOwnerKey(OWNER_2); };
+      React.useLayoutEffect(() => {
+        // Parent layout effects run after the child has committed. This native
+        // pointerup therefore lands after S2 is committed but before passive
+        // effects can refresh refs or perform cleanup.
+        if (ownerKey === OWNER_2) window.dispatchEvent(pointer('pointerup', 320));
+      }, [ownerKey]);
+      return <ReplayChart bars={[bar(T0, 100)]} overlay={EMPTY_OVERLAY}
+        pendingLine={dragLine()} pendingDragEnabled pendingTickSize={TICK}
+        pendingOwnerKey={ownerKey} onPendingPriceCommit={onPendingPriceCommit} />;
+    }
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push({ root, container });
+    await act(async () => { root.render(<OwnerSwitchHarness />); });
+    down(ON_LINE_CLIENT_Y);
+    move(320);
+    expect(previewCalls()).toHaveLength(1);
+    chartMocks.removePriceLine.mockClear();
+
+    act(() => { switchOwner?.(); });
+
+    expect(onPendingPriceCommit).not.toHaveBeenCalled();
+    expect(chartMocks.removePriceLine).toHaveBeenCalledTimes(1);
+    expect(gesturePatches()[gesturePatches().length - 1]).toEqual(captured);
+    const previewsAfterSwitch = previewCalls().length;
+    move(360);
+    up(360);
+    expect(previewCalls()).toHaveLength(previewsAfterSwitch);
+    expect(chartMocks.removePriceLine).toHaveBeenCalledTimes(1);
+    expect(onPendingPriceCommit).not.toHaveBeenCalled();
+  });
+
+  it('reads committed pending-line data before a native pointerup can consume the old price', async () => {
+    const onPendingPriceCommit = vi.fn();
+    let replaceLine: (() => void) | null = null;
+
+    function LineSwitchHarness() {
+      const [line, setLine] = React.useState(dragLine());
+      replaceLine = () => { setLine(dragLine({ price: 4700, title: 'BUY LIMIT 4700' })); };
+      React.useLayoutEffect(() => {
+        if (line.price === 4700) window.dispatchEvent(pointer('pointerup', 320));
+      }, [line]);
+      return <ReplayChart bars={[bar(T0, 100)]} overlay={EMPTY_OVERLAY}
+        pendingLine={line} pendingDragEnabled pendingTickSize={TICK}
+        pendingOwnerKey={OWNER_1} onPendingPriceCommit={onPendingPriceCommit} />;
+    }
+
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push({ root, container });
+    await act(async () => { root.render(<LineSwitchHarness />); });
+    down(ON_LINE_CLIENT_Y);
+    move(320);
+
+    act(() => { replaceLine?.(); });
+
+    // The committed S2 price already equals the drop candidate. Reading the
+    // old S1 line data here would incorrectly emit a replacement to 4700.
+    expect(onPendingPriceCommit).not.toHaveBeenCalled();
+    expect(chartMocks.removePriceLine).toHaveBeenCalledTimes(1);
+    up(360);
+    expect(onPendingPriceCommit).not.toHaveBeenCalled();
+  });
+
+  it('still ends the drag on a different order id under the SAME owner', async () => {
+    const onPendingPriceCommit = vi.fn();
+    const view = await dragRender({ onPendingPriceCommit, pendingOwnerKey: OWNER_1 });
+    down(ON_LINE_CLIENT_Y);
+    move(320);
+    await view.rerender({ pendingLine: dragLine({ orderId: 'o9', title: 'BUY LIMIT 4800' }) });
+    up(320);
+    expect(onPendingPriceCommit).not.toHaveBeenCalled();
+  });
+
+  it('keeps the drag alive across a re-render that changes no owner', async () => {
+    // Owner identity must not be so eager that an ordinary re-render kills a
+    // legitimate gesture.
+    const onPendingPriceCommit = vi.fn();
+    const view = await dragRender({ onPendingPriceCommit, pendingOwnerKey: OWNER_1 });
+    down(ON_LINE_CLIENT_Y);
+    await view.rerender({ pendingOwnerKey: OWNER_1, pendingLine: dragLine() });
+    up(320);
+    expect(onPendingPriceCommit).toHaveBeenCalledWith('o1', 4700);
+  });
+
+  /*
+   * POINTER OWNERSHIP. A drag belongs to the ONE pointer that started it; a
+   * second touch, stylus or mouse publishes on the same window listeners and may
+   * not move the candidate, commit, cancel, or release the captured pointer.
+   */
+  const SECOND_POINTER = 2;
+  const stranger = (type: string, clientY: number) => act(() => {
+    window.dispatchEvent(pointer(type, clientY, 400, { pointerId: SECOND_POINTER }));
+  });
+
+  it('lets ONLY the initiating pointer preview, commit or cancel the drag', async () => {
+    const onPendingPriceCommit = vi.fn();
+    await dragRender({ onPendingPriceCommit });
+    down(ON_LINE_CLIENT_Y);                       // pointerId 7 owns this drag
+    move(320);
+    expect(previewCalls()).toHaveLength(1);
+    const preview = chartMocks.createdLines[chartMocks.createdLines.length - 1];
+    preview.applyOptions.mockClear();
+
+    stranger('pointermove', 460);                 // moves no candidate
+    expect(preview.applyOptions).not.toHaveBeenCalled();
+    expect(previewCalls()).toHaveLength(1);
+
+    stranger('pointerup', 460);                   // commits nothing, ends nothing
+    expect(onPendingPriceCommit).not.toHaveBeenCalled();
+    expect(chartMocks.removePriceLine).not.toHaveBeenCalled();
+
+    stranger('pointercancel', 460);               // and cancels nothing either
+    expect(chartMocks.removePriceLine).not.toHaveBeenCalled();
+
+    // The owning pointer still owns all three: preview, then the ONE commit.
+    move(360);
+    expect(preview.applyOptions).toHaveBeenCalledWith({ price: 4660, title: '4660' });
+    up(360);
+    expect(onPendingPriceCommit).toHaveBeenCalledTimes(1);
+    expect(onPendingPriceCommit).toHaveBeenCalledWith('o1', 4660);
+  });
+
+  it('still cancels and cleans up for the OWNING pointer', async () => {
+    const onPendingPriceCommit = vi.fn();
+    await dragRender({ onPendingPriceCommit });
+    down(ON_LINE_CLIENT_Y);
+    move(320);
+    stranger('pointercancel', 460);
+    expect(chartMocks.removePriceLine).not.toHaveBeenCalled();
+    cancel(320);
+    expect(chartMocks.removePriceLine).toHaveBeenCalledTimes(1);
+    expect(gesturePatches()[gesturePatches().length - 1]).toEqual(chartMocks.chartOptions());
+    up(320);
+    expect(onPendingPriceCommit).not.toHaveBeenCalled();
+  });
+
+  it('never releases the owning pointer capture for a second pointer', async () => {
+    const element = stubChartElementRect();
+    const setPointerCapture = vi.fn();
+    const releasePointerCapture = vi.fn();
+    Object.assign(element, { setPointerCapture, releasePointerCapture });
+    await dragRender();
+    down(ON_LINE_CLIENT_Y);
+    expect(setPointerCapture).toHaveBeenCalledWith(7);
+    stranger('pointerup', 460);
+    stranger('pointercancel', 460);
+    expect(releasePointerCapture).not.toHaveBeenCalled();
+    up(320);
+    expect(releasePointerCapture).toHaveBeenCalledTimes(1);
+    expect(releasePointerCapture).toHaveBeenCalledWith(7);
   });
 });

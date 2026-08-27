@@ -5,7 +5,7 @@ import {
 import { MINUTE_MS, type HistoricalBar } from '@apptypes/marketData.js';
 import {
   PENDING_ORDER_TYPES,
-  type PendingOrderCreatedEvent, type PendingOrderEvent, type PendingOrderFilledEvent,
+  type PendingOrderCancelledEvent, type PendingOrderCreatedEvent, type PendingOrderEvent, type PendingOrderFilledEvent,
   type PendingOrderTerms, type PendingOrderTriggerDecision, type PendingOrderType, type ProjectedPendingOrder,
 } from '@apptypes/pendingOrder.js';
 import { REPLAY_SPEEDS, type ReplaySpeed, type ReplayTimeframe } from '@apptypes/replay.js';
@@ -59,6 +59,27 @@ export interface PendingOrderPlacement {
   type: PendingOrderType;
   price: number;
   quantity: number;
+}
+
+/**
+ * The canonical terms a pending-order PRICE REPLACEMENT command supplies.
+ *
+ * Deliberately THREE fields. The order TYPE and QUANTITY are absent because a
+ * replacement preserves them by definition, and accepting either would let a
+ * caller silently re-type or re-size an order under the name of a price edit.
+ * Both are read from O1's own durable CREATED event instead. The replacement
+ * instant is absent for the same reason it is absent from a placement: it is
+ * derived from the progress persisted with the command.
+ *
+ * `newOrderId` is minted ONCE by the caller and replayed verbatim, which is what
+ * makes an interrupted replacement recoverable.
+ */
+export interface PendingOrderReplacement {
+  /** O1 — the working order whose price is being changed. */
+  orderId: string;
+  /** O2 — the brand-new identity the replacement order is created under. */
+  newOrderId: string;
+  price: number;
 }
 
 /**
@@ -965,6 +986,90 @@ export function appendPendingOrderCancelled(
   const next: BacktestSession = {
     ...session, ...progress, updatedAt, revision: session.revision + 1,
     orderEvents: [...session.orderEvents, { kind: 'cancelled', orderId, eventUtcMs: progress.cursorUtcMs }],
+  };
+  if (!validateBacktestSession(next)) throw new Error('invalid_session');
+  return next;
+}
+
+/**
+ * B2e-e — REPLACES one working pending order's PRICE, atomically.
+ *
+ * ── WHY THIS IS ONE TRANSFORM AND NOT TWO APPENDS ──────────────
+ * A price edit is ONE semantic operation, so it produces ONE complete next
+ * session that already holds both halves — CANCELLED O1 and CREATED O2 at the
+ * same instant. Composing it from `appendPendingOrderCancelled` followed by
+ * `appendPendingOrderCreated` would burn TWO revisions, emit an intermediate
+ * state in which the session momentarily holds no working order at all, and let
+ * a crash between the two leave the order silently gone. Nothing here calls
+ * either of those commands, and no orderless half-state is ever constructed,
+ * validated or persisted. The input session is validated first and the next one
+ * afterwards, exactly as every released command does.
+ *
+ * ── WHY THE APPEND ORDER IS PINNED ─────────────────────────────
+ * CANCELLED O1 then CREATED O2, always. `validatePendingOrderEvents` would
+ * accept the reverse — both events are at the same instant and belong to
+ * different orders — but one semantic operation may only have ONE canonical
+ * representation, or two byte-different histories would mean the same thing and
+ * exact-pair recovery would need to recognize both.
+ *
+ * ── WHY THE FRONTIER RULE IS EQUALITY ──────────────────────────
+ * This transform is simultaneously a cancellation and a placement, so it
+ * inherits BOTH released frontier guards: a placement may not be admitted
+ * BEHIND the certified frontier (`behind_frontier`), and a cancellation may not
+ * terminalize a lifetime BEYOND it (`frontier_unresolved`). Together they leave
+ * exactly `E === F`. That is deliberate and is not weakened here: certifying
+ * `(F, E]` first — and re-deciding everything afterwards — belongs to the
+ * caller, which is the only layer that can read market data.
+ *
+ * ── WHAT A REPLACEMENT MAY NEVER CHANGE ────────────────────────
+ * The type and the quantity are NOT inputs. They are copied from O1's own
+ * stored CREATED event, so no caller can re-type or re-size an order under the
+ * name of a price edit, and a same-price "replacement" is refused outright
+ * rather than burning a revision to say nothing.
+ */
+export function appendPendingOrderReplaced(
+  session: BacktestSession, replacement: PendingOrderReplacement,
+  progress: SessionProgress, updatedAt: string,
+): BacktestSession {
+  if (session.status === 'completed') throw new Error('completed');
+  if (!validateBacktestSession(session)) throw new Error('invalid_session');
+  if (!isExactProgress(progress) || !isIsoUtc(updatedAt)) throw new Error('invalid_order');
+  if (!isUuid(replacement.orderId) || !isUuid(replacement.newOrderId)
+    || replacement.orderId === replacement.newOrderId) throw new Error('invalid_order');
+  // O2 must be a genuinely NEW identity in THIS session's history; reusing one
+  // would collide with an order that already exists, whatever its state.
+  if (session.orderEvents.some((event) => event.orderId === replacement.newOrderId)) throw new Error('invalid_order');
+  const created = session.orderEvents.find(
+    (event): event is PendingOrderCreatedEvent => event.kind === 'created' && event.orderId === replacement.orderId,
+  );
+  if (created === undefined) throw new Error('invalid_order');
+  // Validated, never rounded or snapped — exactly as a placement's price is.
+  const { tickSize } = getFuturesInstrument(session.series.root);
+  if (!Number.isFinite(replacement.price) || replacement.price <= 0
+    || !isTickAligned(replacement.price, tickSize)) throw new Error('invalid_order');
+  // Defence in depth over the caller's own no-op gate: a replacement that
+  // changes nothing is not a command, and must not burn a revision.
+  if (replacement.price === created.price) throw new Error('invalid_order');
+  if (projectBacktestSession(session, progress.cursorUtcMs).rewound) throw new Error('rewound');
+  // O1 must be THE durable working order. Terminal and unknown orders alike
+  // simply are not working, and no mutable status exists to resurrect one.
+  if (!workingPendingOrders(session).some((working) => working.orderId === replacement.orderId)) throw new Error('invalid_order');
+  if (progress.cursorUtcMs < created.eventUtcMs) throw new Error('invalid_order');
+  if (progress.cursorUtcMs < session.pendingOrderFrontierUtcMs) throw new Error('behind_frontier');
+  if (progress.cursorUtcMs > session.pendingOrderFrontierUtcMs) throw new Error('frontier_unresolved');
+  const cancelled: PendingOrderCancelledEvent = {
+    kind: 'cancelled', orderId: replacement.orderId, eventUtcMs: progress.cursorUtcMs,
+  };
+  const recreated: PendingOrderCreatedEvent = {
+    kind: 'created', orderId: replacement.newOrderId, eventUtcMs: progress.cursorUtcMs,
+    // TYPE and QUANTITY come from O1's durable terms; only the price differs.
+    type: created.type, price: replacement.price, quantity: created.quantity,
+  };
+  const next: BacktestSession = {
+    ...session, ...progress, updatedAt,
+    // EXACTLY ONE bump for the whole operation.
+    revision: session.revision + 1,
+    orderEvents: [...session.orderEvents, cancelled, recreated],
   };
   if (!validateBacktestSession(next)) throw new Error('invalid_session');
   return next;

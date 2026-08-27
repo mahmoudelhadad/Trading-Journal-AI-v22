@@ -8,7 +8,9 @@ import { ReplayChartSettingsModal } from '@components/replay/ReplayChartSettings
 import { ReplayContextMenu } from '@components/replay/ReplayContextMenu.js';
 import { ReplayToolbar } from '@components/replay/ReplayToolbar.js';
 import { ReplaySecondaryControls } from '@components/replay/ReplaySecondaryControls.js';
-import { deriveReplayOverlay, resolveOverlayEligibility } from '@calculations/replayOverlay.js';
+import {
+  deriveReplayOverlay, derivePendingOrderLine, resolveOverlayEligibility,
+} from '@calculations/replayOverlay.js';
 import { resolveReplayCandleAppearance } from '@calculations/replayAppearance.js';
 import {
   formatReplaySeriesTitle, resolveReplayScaleDisplay,
@@ -18,6 +20,7 @@ import {
   resolveReplayStatusOhlc, resolveReplayStatusOhlcVisible,
 } from '@calculations/replayStatusLine.js';
 import {
+  canCancelPendingOrder, canPlacePendingOrder, chipPendingOrder,
   isStepBackEnabled, lastRevealedClose, roundPriceToTick, selectBarTargetCursor, tickDecimals,
 } from '@calculations/replayWorkspace.js';
 import { useReplayWorkspace, type ResolvedNavTransition } from '@hooks/useReplayWorkspace.js';
@@ -160,6 +163,31 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
   const overlay = useMemo(
     () => deriveReplayOverlay(eligibility, sessions.projection, snapshot.timeframe, renderedBarTimes),
     [eligibility, sessions.projection, snapshot.timeframe, renderedBarTimes]);
+  /*
+   * B2e-d — the pending-order composition boundary, and the NO-LOOKAHEAD SPLIT.
+   *
+   * Three derived values, three different authorities, none of them stored:
+   *
+   *   pendingLine     CURSOR-GATED. The one thing the chart may draw. It shares
+   *                   the overlay's eligibility, so a series mismatch, a load, an
+   *                   import barrier or a session switch removes it for free.
+   *   pendingChip     CURSOR-GATED *and* durable. The detailed read-out, which
+   *                   must never describe an order the cursor has not reached.
+   *   placement /     FULL-HISTORY command authority, including the durable
+   *   cancellation    certification frontier. An order created ahead of the
+   *                   cursor blocks placement while showing nothing at all.
+   *
+   * Every one is recomputed per render from the durable session plus the runtime
+   * snapshot; there is no second pending-order state anywhere.
+   */
+  const pendingLine = useMemo(
+    () => derivePendingOrderLine(eligibility, sessions.activeSession, snapshot.nowUtcMs),
+    [eligibility, sessions.activeSession, snapshot.nowUtcMs]);
+  const pendingChip = useMemo(
+    () => chipPendingOrder(sessions.activeSession, snapshot.nowUtcMs),
+    [sessions.activeSession, snapshot.nowUtcMs]);
+  const pendingPlacementEnabled = canPlacePendingOrder(sessions, snapshot);
+  const pendingCancelEnabled = canCancelPendingOrder(sessions, snapshot);
   // B2d Phase 4 — one shared Order Quantity / Initial Stop for the whole
   // workspace. Transient UI text: nothing here is parsed, executed or persisted.
   const workspace = useReplayWorkspace();
@@ -319,6 +347,19 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
     ? null
     : String(roundPriceToTick(contextRequest.price, getFuturesInstrument(snapshot.series.root).tickSize)
       ?? contextRequest.price);
+  /*
+   * The PLACEMENT candidate, normalized onto the instrument's tick lattice by the
+   * same released authority `Use … as Initial Stop` uses.
+   *
+   * The chart's own `coordinateToPrice` remains the price authority — it returns
+   * an ABSOLUTE canonical price in every scale mode — and this only moves that
+   * answer onto the lattice a valid order price must sit on. It is not a
+   * validation: `appendPendingOrderCreated` re-checks alignment, range and
+   * finiteness, and stays the authority that can refuse.
+   */
+  const pendingPlacementPrice = contextRequest === null || contextRequest.price === null
+    ? null
+    : roundPriceToTick(contextRequest.price, getFuturesInstrument(snapshot.series.root).tickSize);
   const useClickedPriceAsStop = (price: number) => {
     const normalized = roundPriceToTick(price, getFuturesInstrument(snapshot.series.root).tickSize);
     // FORM TEXT ONLY — no action, no repository write, no runtime fill.
@@ -570,7 +611,8 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
       chart={<Card padding={0} style={focusMode ? FOCUS_CHART_CARD : undefined}>
         <div ref={chartRegionRef} data-replay-chart-region=""
           style={focusMode ? FOCUS_CHART_REGION : NORMAL_CHART_REGION}>
-          <ReplayChart bars={snapshot.bars} overlay={overlay} onContextRequest={workspace.openContextRequest}
+          <ReplayChart bars={snapshot.bars} overlay={overlay} pendingLine={pendingLine}
+            onContextRequest={workspace.openContextRequest}
             selectBarActive={workspace.selectBarActive} onSelectBar={selectRenderedBar} fillHeight={focusMode}
             onRightScaleWidthChange={setRightScaleWidthPx} appearance={appearance}
             scaleDisplay={scaleDisplay} autoScaleRef={autoScaleRef} seriesTitle={seriesTitle}
@@ -579,7 +621,8 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
             orderQuantityText={workspace.orderQuantityText}
             onOrderQuantityTextChange={workspace.setOrderQuantityText}
             initialStopText={workspace.initialStopText}
-            lastRevealedClose={advisoryClose} />
+            lastRevealedClose={advisoryClose}
+            pendingOrder={pendingChip} cancelEnabled={pendingCancelEnabled} />
           {/* UX-3 — the FINAL home of the Replay time.
 
               It belongs to this wrapper and not to the page, the viewport or the
@@ -700,6 +743,7 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
     {contextRequest !== null && <ReplayContextMenu request={contextRequest} sessions={sessions}
       orderQuantityText={workspace.orderQuantityText} initialStopText={workspace.initialStopText}
       priceText={contextPriceText} onUseAsInitialStop={useClickedPriceAsStop}
+      placementPrice={pendingPlacementPrice} placementEnabled={pendingPlacementEnabled}
       onGoToBar={goToClickedBar} onClose={closeContextRequest} />}
   </div>;
 }

@@ -109,6 +109,22 @@ export interface ReplayRuntime {
   runImport(series: HistoricalSeriesIdentity, mutation: () => Promise<ReplayMutationResult>): Promise<ReplayMutationResult>;
   beginExecutionCommand(series: BacktestSessionSeries): ReplayCanonicalCaptureResult & ({ ok: true; fill: ExecutionFill } | { ok: false });
   beginCompletionCommand(series: BacktestSessionSeries): ReplayCanonicalCaptureResult;
+  /**
+   * B2e-d — the PENDING-ORDER command seam.
+   *
+   * Deliberately the SAME `'action'` barrier the released execution commands
+   * publish, and deliberately NOT a new `canonicalBarrier` value: nothing
+   * downstream distinguishes a pending-order command from any other manual one,
+   * and a fourth barrier value would fork every existing barrier check.
+   *
+   * It differs from `beginExecutionCommand` in exactly one way — no fill quote
+   * is required. A pending order carries its OWN price, so a stale or missing
+   * revealed close is irrelevant to it and rejecting a placement for
+   * 'stale_quote' would be untruthful. Everything else is identical: the
+   * semantic cursor is frozen, Replay is paused, and the existing
+   * `releaseCanonicalCommand` is what clears it.
+   */
+  beginPendingOrderCommand(series: BacktestSessionSeries): ReplayCanonicalCaptureResult;
   releaseCanonicalCommand(): void;
   setSessionSafetyBlock(blocked: boolean): void;
   setSessionMutationBlocked(blocked: boolean): void;
@@ -916,6 +932,7 @@ export function createReplayRuntime(deps: ReplayRuntimeDependencies): ReplayRunt
       return beginCanonical('action', series, true) as ReplayCanonicalCaptureResult & ({ ok: true; fill: ExecutionFill } | { ok: false });
     },
     beginCompletionCommand(series) { return beginCanonical('completion', series, false); },
+    beginPendingOrderCommand(series) { return beginCanonical('action', series, false); },
     /**
      * Releases only the MANUAL canonical commands this method has always
      * owned. The runtime's own `'pending_fill'` forward-resolution barrier is

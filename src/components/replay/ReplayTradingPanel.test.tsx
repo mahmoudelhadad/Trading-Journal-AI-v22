@@ -2,7 +2,10 @@
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { appendBacktestAction, createBacktestSession, projectBacktestSession } from '@calculations/backtestSession.js';
+import {
+  appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated,
+  createBacktestSession, projectBacktestSession,
+} from '@calculations/backtestSession.js';
 import { ReplayTradingPanel } from './ReplayTradingPanel.js';
 import { useReplayWorkspace } from '@hooks/useReplayWorkspace.js';
 import { parseEntryIntent } from '@calculations/replayWorkspace.js';
@@ -60,6 +63,7 @@ function stateFor(session: BacktestSession, overrides: Partial<ReplaySessionsSta
     createCurrentSession: vi.fn(async () => {}), selectSession: vi.fn(async () => {}),
     leaveSession: vi.fn(async () => {}), enter: vi.fn(async () => {}), exit: vi.fn(async () => {}),
     complete: vi.fn(async () => {}), recover: vi.fn(async () => {}),
+    placePendingOrder: vi.fn(async () => {}), cancelPendingOrder: vi.fn(async () => {}),
     ...overrides,
   };
 }
@@ -538,5 +542,65 @@ describe('ReplayTradingPanel — shared workspace Order Quantity and Initial Sto
     expect(sessions.exit).toHaveBeenCalledWith(2);
     await click(button(container, 'Scale In Long')!);
     expect(sessions.enter).toHaveBeenCalledWith('long', 3, 19995);
+  });
+});
+
+/**
+ * B2e-d — the detailed panel withholds what the repository would refuse.
+ *
+ * These close a live UX defect: before B2e-d, pressing Long or Complete Session
+ * with an order working reached a repository path that rejects with an
+ * `invalid_*` code, which the controller turns into a SAFETY-BLOCKED session.
+ * Losing a session to "cancel your order first" is not an acceptable outcome.
+ */
+describe('ReplayTradingPanel — B2e-d pending-order gating', () => {
+  const OID = 'bbbbbbbb-2222-4222-8222-222222222222';
+  const working = () => appendPendingOrderCreated(FLAT,
+    { orderId: OID, type: 'buy_limit', price: 20000.25, quantity: 2 },
+    { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, ISO);
+
+  it('disables Long, Short and Complete Session while an order works', async () => {
+    const { container } = await render(stateFor(working()));
+    for (const label of ['Long', 'Short', 'Complete Session']) {
+      expect(button(container, label)!.disabled, label).toBe(true);
+    }
+  });
+
+  it('reaches no command path when a disabled control is pressed anyway', async () => {
+    const sessions = stateFor(working());
+    const { container } = await render(sessions);
+    for (const label of ['Long', 'Short', 'Complete Session']) {
+      await click(button(container, label)!);
+    }
+    expect(sessions.enter).not.toHaveBeenCalled();
+    expect(sessions.complete).not.toHaveBeenCalled();
+    // Nothing was attempted, so nothing could safety-block.
+    expect(sessions.safetyBlocked).toBe(false);
+  });
+
+  it('disables Scale In while an order works, and leaves Exit alone', async () => {
+    /*
+     * Hand-built: the domain refuses an order while a position is open, so this
+     * pair is unreachable in valid storage. The gate is defence in depth, and
+     * pinning it here is what keeps it from being quietly dropped later.
+     */
+    const openWithOrder: BacktestSession = {
+      ...OPEN_LONG,
+      orderEvents: [{ kind: 'created', orderId: OID, eventUtcMs: T0 + 60_000, type: 'buy_limit', price: 20000.25, quantity: 1 }],
+    };
+    const { container } = await render(stateFor(openWithOrder));
+    expect(button(container, 'Scale In Long')!.disabled).toBe(true);
+    // Exit semantics are untouched: reducing a position stays legal.
+    expect(button(container, 'Exit All')!.disabled).toBe(false);
+    expect(button(container, 'Exit')!.disabled).toBe(false);
+  });
+
+  it('restores every control once the order is terminal', async () => {
+    const cancelled = appendPendingOrderCancelled(working(), OID,
+      { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, ISO);
+    const { container } = await render(stateFor(cancelled));
+    for (const label of ['Long', 'Short', 'Complete Session']) {
+      expect(button(container, label)!.disabled, label).toBe(false);
+    }
   });
 });

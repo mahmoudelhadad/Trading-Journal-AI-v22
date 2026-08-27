@@ -14,8 +14,20 @@
  * `isStepBackEnabled`.
  */
 import { REPLAY_TIMEFRAME_MS } from './htfDerivation.js';
+import { projectBacktestSession, sameSessionSeries, workingPendingOrders } from './backtestSession.js';
+import { workingPendingOrdersAt } from './pendingOrder.js';
 import { MINUTE_MS, type HistoricalBar } from '@apptypes/marketData.js';
+import type { BacktestSession } from '@apptypes/backtestSession.js';
+import type { ProjectedPendingOrder } from '@apptypes/pendingOrder.js';
 import type { ReplaySnapshot, ReplayTimeframe } from '@apptypes/replay.js';
+
+/**
+ * The cursor that means "the whole canonical history", matching the convention
+ * `workingPendingOrders` and the command boundary already use. A plain literal
+ * rather than a shared export, so this pure module keeps depending on
+ * `backtestSession` for behaviour only and adds nothing to its public surface.
+ */
+const FULL_HISTORY_CURSOR_UTC_MS = Number.MAX_SAFE_INTEGER;
 
 // ─── Workspace navigation history (Undo / Redo) ───────────────
 
@@ -387,4 +399,160 @@ export function isStepBackEnabled(snapshot: ReplaySnapshot, safetyBlocked: boole
   // At or below the first available bar's close the current bar can only be the
   // first one, which has no predecessor.
   return snapshot.nowUtcMs > observedFirstUtcMs + MINUTE_MS;
+}
+
+// ─── Pending-order eligibility (B2e-d) ────────────────────────
+//
+// Kept DELIBERATELY APART from `resolveOverlayEligibility` and
+// `isTradingMutationDisabled`. Those two answer "is the chart overlay derivable"
+// and "is a MARKET mutation allowed"; neither can answer a pending-order
+// question, because a pending order adds two authorities they know nothing
+// about — the durable certification frontier and the full-history working set —
+// and widening either would silently change what a released surface disables.
+//
+// Nothing here is stored. Every value is derived per render from the durable
+// session plus the runtime snapshot, so no second pending-order state exists.
+
+/**
+ * The NO-LOOKAHEAD SPLIT, and the reason there are two helpers below.
+ *
+ * `workingPendingOrders` reads the FULL canonical history, so it sees an order
+ * created ahead of the cursor. That is the correct authority for whether a
+ * MUTATION is legal — the repository will reject a second create or a market
+ * entry against an order it cannot see — and the wrong authority for DISPLAY,
+ * because rendering an order the cursor has not reached yet would leak future
+ * simulated history onto the chart.
+ *
+ * So: commands branch on the full history, and the line, the chip and the price
+ * all come from the cursor-gated projection. An order that exists only in the
+ * cursor's future therefore blocks mutations while showing nothing at all — a
+ * state the released `rewound` UX already covers, and the reason no
+ * future-order copy is introduced anywhere.
+ */
+export function hasDurableWorkingPendingOrder(session: Pick<BacktestSession, 'orderEvents'> | null): boolean {
+  return session !== null && workingPendingOrders(session).length > 0;
+}
+
+/** The single full-history working order, or null. At most one can ever exist. */
+export function durableWorkingPendingOrder(
+  session: Pick<BacktestSession, 'orderEvents'> | null,
+): ProjectedPendingOrder | null {
+  if (session === null) return null;
+  const working = workingPendingOrders(session);
+  return working.length === 1 ? working[0] : null;
+}
+
+/**
+ * The order working AT THE CURSOR — the only pending state any pixel may show.
+ *
+ * This is a HISTORICAL view, not a live one: after a rewind to `R` with
+ * `C <= R < T`, the order was genuinely working at `R`, so the line is drawn
+ * even though the durable order is already terminal. Cancel is not offered
+ * there, and that separation is enforced by `canCancelPendingOrder` below
+ * rather than by hiding the truth about the cursor's own instant.
+ */
+export function visibleWorkingPendingOrder(
+  session: Pick<BacktestSession, 'orderEvents'> | null,
+  cursorUtcMs: number,
+): ProjectedPendingOrder | null {
+  if (session === null) return null;
+  const working = workingPendingOrdersAt(session.orderEvents, cursorUtcMs);
+  return working.length === 1 ? working[0] : null;
+}
+
+/**
+ * The DETAILED chip's gate: a cursor-visible order that IS the durable one.
+ *
+ * Both halves are required. Cursor-visible alone would show a chip for a
+ * historical order that has since filled; durable alone would show one for an
+ * order created in the cursor's future, which is exactly the lookahead the
+ * split above exists to prevent.
+ */
+export function chipPendingOrder(
+  session: Pick<BacktestSession, 'orderEvents'> | null,
+  cursorUtcMs: number,
+): ProjectedPendingOrder | null {
+  const visible = visibleWorkingPendingOrder(session, cursorUtcMs);
+  const durable = durableWorkingPendingOrder(session);
+  return visible !== null && durable !== null && visible.orderId === durable.orderId ? visible : null;
+}
+
+/**
+ * The state every pending-order gate reads. Structurally typed so the real
+ * `ReplaySessionsState` satisfies it without this pure module importing hooks.
+ */
+export interface PendingOrderGateState {
+  pending: boolean;
+  safetyBlocked: boolean;
+  activeSession: BacktestSession | null;
+  projection: { rewound: boolean } | null;
+}
+
+/**
+ * Everything BOTH pending-order commands require, and nothing either one owns
+ * alone: a current active session on the snapshot's own series, a settled
+ * runtime, no in-flight command, and a cursor that is not rewound.
+ */
+function pendingCommandReady(state: PendingOrderGateState, snapshot: ReplaySnapshot): boolean {
+  const session = state.activeSession;
+  return !state.pending
+    && !state.safetyBlocked
+    && session !== null
+    && session.status === 'active'
+    && sameSessionSeries(session.series, snapshot.series)
+    && state.projection?.rewound !== true
+    && snapshot.canonicalBarrier === null
+    && !snapshot.loading
+    && !snapshot.importing
+    && snapshot.error === null;
+}
+
+/**
+ * Whether a NEW pending order may be placed at the current cursor.
+ *
+ * The two conditions the released trading gates cannot express are the last
+ * two: the cursor must be at or beyond the durable certification frontier —
+ * placing behind it would backdate a working condition into history already
+ * resolved without it — and the FULL history must hold neither an open position
+ * nor another working order. Both mirror `appendPendingOrderCreated` exactly;
+ * the repository stays the authority and simply is not asked a question already
+ * known to fail.
+ */
+export function canPlacePendingOrder(
+  state: PendingOrderGateState, snapshot: ReplaySnapshot,
+): boolean {
+  if (!pendingCommandReady(state, snapshot)) return false;
+  const session = state.activeSession!;
+  if (snapshot.nowUtcMs < session.pendingOrderFrontierUtcMs) return false;
+  if (projectBacktestSession(session, FULL_HISTORY_CURSOR_UTC_MS).openAggregate !== null) return false;
+  return !hasDurableWorkingPendingOrder(session);
+}
+
+/**
+ * Whether the CURRENT working order may be cancelled.
+ *
+ * The order must exist in the durable full history AND be visible at the
+ * cursor, so a user can never cancel something the chart is not showing them —
+ * including an order created in the cursor's future, and including a historical
+ * line left over after a rewind past a terminal event.
+ */
+export function canCancelPendingOrder(
+  state: PendingOrderGateState, snapshot: ReplaySnapshot,
+): boolean {
+  if (!pendingCommandReady(state, snapshot)) return false;
+  return chipPendingOrder(state.activeSession, snapshot.nowUtcMs) !== null;
+}
+
+/**
+ * Whether a MARKET mutation must be withheld because a pending order works.
+ *
+ * FULL-HISTORY authority on purpose: `appendBacktestAction` rejects any Entry
+ * while an order works anywhere in the history, and `completeSession` rejects
+ * completion the same way — both as `invalid_*`, which the controller treats as
+ * a hard failure and which would therefore SAFETY-BLOCK the session for what is
+ * an ordinary, recoverable user mistake. Exit is deliberately absent: reducing
+ * an existing position is legal with an order working.
+ */
+export function isPendingOrderBlockingMarketAction(session: BacktestSession | null): boolean {
+  return hasDurableWorkingPendingOrder(session);
 }

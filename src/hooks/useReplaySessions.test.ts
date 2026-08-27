@@ -3,7 +3,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   advancePendingOrderFrontier, appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated,
-  appendPendingOrderFill, createBacktestSession, projectBacktestSession, validateBacktestSession,
+  appendPendingOrderFill, canonicalActionEqual, createBacktestSession, projectBacktestSession, sameSessionSeries,
+  validateBacktestSession,
   workingPendingOrders, type PendingOrderFill, type PendingOrderPlacement,
 } from '@calculations/backtestSession.js';
 import { submitReplayEntryIntent } from '@components/replay/ReplayTradingPanel.js';
@@ -172,6 +173,19 @@ class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderC
   saveCalls: Array<{ sessionId: string; expectedRevision: number; progress: SessionProgress }> = [];
   appendCalls: Array<{ sessionId: string; expectedRevision: number; action: BacktestAction; progress: SessionProgress }> = [];
   completeCalls: Array<{ sessionId: string; expectedRevision: number; progress: SessionProgress }> = [];
+  /**
+   * Runs INSIDE `appendAction`, AFTER the controller's own fresh read has
+   * already returned and BEFORE `expectedRevision` is validated.
+   *
+   * That placement is the whole point: injecting a competing writer before the
+   * read only reproduces the stale-at-command-start window the controller
+   * already closes. Only a mutation landing in THIS gap makes the durable
+   * revision move under a command that read correctly, which is what surfaces
+   * as 'stale_revision' in production.
+   */
+  appendHook: ((action: BacktestAction) => void) | undefined = undefined;
+  /** The same POST-READ / PRE-WRITE gap for `completeSession`. */
+  completeHook: ((sessionId: string) => void) | undefined = undefined;
   listQueue: Array<Promise<BacktestRepositoryResult<BacktestSession[]>>> = [];
   saveQueue: Array<Promise<BacktestRepositoryResult<BacktestSession>>> = [];
   appendQueue: Array<Promise<BacktestRepositoryResult<BacktestSession>>> = [];
@@ -180,6 +194,14 @@ class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderC
   fillQueue: Array<Promise<BacktestPendingFillResult>> = [];
   /** Runs INSIDE the fill command, so a concurrent writer can be simulated mid-flight. */
   fillHook: ((command: PendingOrderFill) => void) | undefined = undefined;
+  placeCalls: Array<{ sessionId: string; expectedRevision: number; order: PendingOrderPlacement; progress: SessionProgress }> = [];
+  placeQueue: Array<Promise<BacktestPendingPlaceResult>> = [];
+  /** Runs INSIDE the place command, so a concurrent writer can be simulated mid-flight. */
+  placeHook: ((order: PendingOrderPlacement) => void) | undefined = undefined;
+  cancelCalls: Array<{ sessionId: string; expectedRevision: number; orderId: string; progress: SessionProgress }> = [];
+  cancelQueue: Array<Promise<BacktestPendingCancelResult>> = [];
+  /** Runs INSIDE the cancel command, so a concurrent writer can be simulated mid-flight. */
+  cancelHook: ((orderId: string) => void) | undefined = undefined;
   frontierCalls: Array<{ sessionId: string; expectedRevision: number; targetUtcMs: number }> = [];
   frontierQueue: Array<Promise<BacktestRepositoryResult<BacktestSession>>> = [];
   /** Runs INSIDE the frontier command, so a concurrent writer can be simulated mid-flight. */
@@ -207,29 +229,88 @@ class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderC
 
   async appendAction(sessionId: string, expectedRevision: number, value: BacktestAction, progress: SessionProgress, updatedAt: string) {
     this.appendCalls.push({ sessionId, expectedRevision, action: clone(value), progress: clone(progress) });
+    const hook = this.appendHook; if (hook !== undefined) hook(clone(value));
     const queued = this.appendQueue.shift(); if (queued) return queued;
     const current = this.sessions.find((item) => item.sessionId === sessionId)!;
+    // The actionId recovery the real command decides AHEAD of its revision
+    // check, then the revision check itself. Reproduced in that order because a
+    // post-read/pre-write CREATE must surface here exactly as production
+    // surfaces it: 'stale_revision', not 'invalid_action'.
+    const duplicate = current.actions.find((candidate) => candidate.actionId === value.actionId);
+    if (duplicate !== undefined) {
+      return canonicalActionEqual(duplicate, value)
+        ? { ok: true as const, value: clone(current), idempotent: true }
+        : { ok: false as const, code: 'id_collision' as const, message: 'id_collision' };
+    }
+    if (current.revision !== expectedRevision) return { ok: false as const, code: 'stale_revision' as const, message: 'stale_revision' };
     const next = appendBacktestAction(current, value, progress, updatedAt);
     this.replace(next); return { ok: true as const, value: clone(next) };
   }
 
   async completeSession(sessionId: string, expectedRevision: number, progress: SessionProgress, updatedAt: string) {
     this.completeCalls.push({ sessionId, expectedRevision, progress: clone(progress) });
+    const hook = this.completeHook; if (hook !== undefined) hook(sessionId);
     const queued = this.completeQueue.shift(); if (queued) return queued;
     const current = this.sessions.find((item) => item.sessionId === sessionId)!;
+    // `completeSession` runs through `updateSession`, which validates the
+    // revision BEFORE the transform. So a competing writer of ANY kind — a
+    // pending CREATE included — reaches the controller as 'stale_revision' and
+    // never as the 'invalid_session' the working-order transform would raise.
+    if (current.revision !== expectedRevision) return { ok: false as const, code: 'stale_revision' as const, message: 'stale_revision' };
+    if (workingPendingOrders(current).length > 0) return { ok: false as const, code: 'invalid_session' as const, message: 'invalid_session' };
     const next: BacktestSession = { ...current, ...progress, status: 'completed', revision: current.revision + 1, updatedAt };
     this.replace(next); return { ok: true as const, value: clone(next) };
   }
 
-  async placePendingOrder(sessionId: string, _expectedRevision: number, order: PendingOrderPlacement, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingPlaceResult> {
+  async placePendingOrder(sessionId: string, expectedRevision: number, order: PendingOrderPlacement, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingPlaceResult> {
+    this.placeCalls.push({ sessionId, expectedRevision, order: clone(order), progress: clone(progress) });
+    const hook = this.placeHook; if (hook !== undefined) hook(clone(order));
+    const queued = this.placeQueue.shift(); if (queued) return queued;
     const current = this.sessions.find((item) => item.sessionId === sessionId)!;
-    const next = appendPendingOrderCreated(current, order, progress, updatedAt);
+    // The exact-terms recovery the real command decides ahead of BOTH the
+    // frontier guard and the revision check. Reproduced here because a retry
+    // reusing one orderId depends on exactly that ordering.
+    const existing = current.orderEvents.find((event) => event.orderId === order.orderId);
+    if (existing !== undefined) {
+      const sameTerms = existing.kind === 'created' && existing.eventUtcMs === progress.cursorUtcMs
+        && existing.type === order.type && existing.price === order.price && existing.quantity === order.quantity;
+      return sameTerms
+        ? { ok: true as const, value: clone(current), idempotent: true }
+        : { ok: false as const, code: 'id_collision' as const, message: 'id_collision' };
+    }
+    if (progress.cursorUtcMs < current.pendingOrderFrontierUtcMs) {
+      return { ok: false as const, code: 'behind_frontier' as const, message: 'behind_frontier' };
+    }
+    if (current.revision !== expectedRevision) return { ok: false as const, code: 'stale_revision' as const, message: 'stale_revision' };
+    let next: BacktestSession;
+    try { next = appendPendingOrderCreated(current, order, progress, updatedAt); }
+    catch (error) {
+      return { ok: false as const, message: 'refused',
+        code: (error instanceof Error && error.message === 'behind_frontier' ? 'behind_frontier' : 'invalid_order') as 'behind_frontier' | 'invalid_order' };
+    }
     this.replace(next); return { ok: true as const, value: clone(next) };
   }
 
-  async cancelPendingOrder(sessionId: string, _expectedRevision: number, orderId: string, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingCancelResult> {
+  async cancelPendingOrder(sessionId: string, expectedRevision: number, orderId: string, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingCancelResult> {
+    this.cancelCalls.push({ sessionId, expectedRevision, orderId, progress: clone(progress) });
+    const hook = this.cancelHook; if (hook !== undefined) hook(orderId);
+    const queued = this.cancelQueue.shift(); if (queued) return queued;
     const current = this.sessions.find((item) => item.sessionId === sessionId)!;
-    const next = appendPendingOrderCancelled(current, orderId, progress, updatedAt);
+    const terminal = current.orderEvents.find((event) => event.orderId === orderId && event.kind !== 'created');
+    if (terminal !== undefined) {
+      // Only a cancellation at THIS cursor proves this caller's command landed.
+      return terminal.kind === 'cancelled' && terminal.eventUtcMs === progress.cursorUtcMs
+        ? { ok: true as const, value: clone(current), idempotent: true }
+        : { ok: false as const, code: 'invalid_order' as const, message: 'invalid_order' };
+    }
+    // Decided BEFORE the revision check, exactly as the real command orders them.
+    if (progress.cursorUtcMs > current.pendingOrderFrontierUtcMs) {
+      return { ok: false as const, code: 'frontier_unresolved' as const, message: 'frontier_unresolved' };
+    }
+    if (current.revision !== expectedRevision) return { ok: false as const, code: 'stale_revision' as const, message: 'stale_revision' };
+    let next: BacktestSession;
+    try { next = appendPendingOrderCancelled(current, orderId, progress, updatedAt); }
+    catch { return { ok: false as const, code: 'invalid_order' as const, message: 'invalid_order' }; }
     this.replace(next); return { ok: true as const, value: clone(next) };
   }
 
@@ -293,6 +374,19 @@ class RuntimeStub {
       decisionUtcMs: this.snapshot.nowUtcMs, sourceBarStartUtcMs: this.snapshot.nowUtcMs - 60_000,
       sourceBarCloseUtcMs: this.snapshot.nowUtcMs, price: this.fillPrice, basis: 'revealed_1m_close' as const,
     }, series };
+  });
+  pendingCaptures = 0;
+  /**
+   * Mirrors production exactly: `beginCanonical('action', series, false)`. No
+   * fill is minted, and the barrier published is the SAME `'action'` one, so a
+   * stub that accidentally invented a fourth barrier value would fail every
+   * released barrier assertion in this file.
+   */
+  beginPendingOrderCommand = vi.fn((series: BacktestSession['series']) => {
+    if (this.snapshot.canonicalBarrier !== null) return { ok: false as const, reason: 'command_pending' as const };
+    if (!sameSessionSeries(series, this.snapshot.series)) return { ok: false as const, reason: 'series_mismatch' as const };
+    this.pendingCaptures += 1; this.snapshot = { ...this.snapshot, canonicalBarrier: 'action', playState: 'paused' };
+    return { ok: true as const, progress: captureReplayProgress(this.snapshot) };
   });
   beginCompletionCommand = vi.fn(() => {
     if (this.snapshot.canonicalBarrier !== null) return { ok: false as const, reason: 'command_pending' as const };
@@ -3067,6 +3161,920 @@ describe('B2e-c4 — concurrent completion during certification', () => {
     await act(async () => { outcome = await h.runtime.resolveForward(T0, T0 + 120_000); });
 
     expect(outcome).toEqual({ kind: 'abort' });
+    expect(h.state().safetyBlocked).toBe(true);
+    await h.unmount();
+  });
+});
+
+/**
+ * B2e-d — the pending-order PLACE controller.
+ *
+ * Everything here goes through the real hook, the real domain and the released
+ * repository double. The surface passes three values; the controller owns the
+ * identity, the cursor, the revision and every canonical event.
+ */
+describe('B2e-d placePendingOrder', () => {
+  const PRICE = 20_000.25;
+
+  /** A flat, order-free session whose frontier sits at its own creation cursor. */
+  const flatSession = (cursorUtcMs = T0) => createBacktestSession({
+    sessionId: SID, series: session().series,
+    progress: { cursorUtcMs, displayTimeframe: '1m', speed: 1 }, createdAt: ISO,
+  });
+
+  async function mountFlat(sessions: BacktestSession[] = [flatSession()]) {
+    const repository = new RepositoryStub(sessions);
+    const h = await mountController(sessions, repository);
+    await h.state().selectSession(sessions[0].sessionId);
+    return h;
+  }
+
+  it('places each of the four types with the cursor, identity and side it owns', async () => {
+    const types: PendingOrderPlacement['type'][] = ['buy_limit', 'sell_limit', 'buy_stop', 'sell_stop'];
+    for (const type of types) {
+      const h = await mountFlat();
+      await act(async () => { await h.state().placePendingOrder(type, PRICE, 3); });
+      const call = h.repository.placeCalls[0];
+      expect(call.order).toMatchObject({ type, price: PRICE, quantity: 3 });
+      // The controller minted the identity; the surface supplied none.
+      expect(call.order.orderId).toMatch(/^[0-9a-f-]{36}$/);
+      // The cursor is the CAPTURED one, never re-read from a later snapshot.
+      expect(call.progress).toEqual({ cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 });
+      const working = workingPendingOrders(h.state().activeSession!);
+      expect(working).toHaveLength(1);
+      expect(working[0]).toMatchObject({ type, price: PRICE, quantity: 3, createdAtUtcMs: T0 });
+      await h.unmount();
+    }
+  });
+
+  it('holds the action barrier for the whole command and ends released and PAUSED', async () => {
+    const h = await mountFlat();
+    h.runtime.pause.mockClear(); h.runtime.releaseCanonicalCommand.mockClear();
+    await act(async () => { await h.state().placePendingOrder('buy_limit', PRICE, 1); });
+    expect(h.runtime.pendingCaptures).toBe(1);
+    expect(h.runtime.releaseCanonicalCommand).toHaveBeenCalled();
+    expect(h.runtime.pause).toHaveBeenCalled();
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    expect(h.runtime.getSnapshot().playState).toBe('paused');
+    expect(h.state().pending).toBe(false);
+    await h.unmount();
+  });
+
+  it('accepts C == F and refuses C < F without touching the repository', async () => {
+    // F is raised to T0 + 5m; the cursor stays at T0, strictly behind it.
+    const behind = advancePendingOrderFrontier(flatSession(T0), T0 + 300_000);
+    const h = await mountFlat([behind]);
+    await act(async () => { await h.state().placePendingOrder('buy_limit', PRICE, 1); });
+    expect(h.repository.placeCalls).toHaveLength(0);       // gated before any write
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(workingPendingOrders(h.state().activeSession!)).toHaveLength(0);
+    await h.unmount();
+
+    // Exactly AT the frontier is legal: no eligible close exists at or before C.
+    const atFrontier = { ...advancePendingOrderFrontier(flatSession(T0), T0), cursorUtcMs: T0 };
+    const equal = await mountFlat([atFrontier]);
+    await act(async () => { await equal.state().placePendingOrder('buy_limit', PRICE, 1); });
+    expect(workingPendingOrders(equal.state().activeSession!)).toHaveLength(1);
+    await equal.unmount();
+  });
+
+  it('converges softly on a behind_frontier RACE, without safety-blocking', async () => {
+    const h = await mountFlat();
+    // Another tab certifies past our captured cursor after we passed the gate.
+    h.repository.placeHook = () => {
+      const current = h.repository.sessions.find((item) => item.sessionId === SID)!;
+      h.repository.replace(advancePendingOrderFrontier(current, T0 + 600_000));
+    };
+    await act(async () => { await h.state().placePendingOrder('buy_limit', PRICE, 1); });
+    expect(h.repository.placeCalls).toHaveLength(1);
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(h.state().error).toBe('The Replay cursor is behind resolved pending-order history.');
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    expect(h.runtime.getSnapshot().playState).toBe('paused');
+    // Nothing was invented locally: the durable session is what is shown.
+    expect(workingPendingOrders(h.state().activeSession!)).toHaveLength(0);
+    await h.unmount();
+  });
+
+  it('refuses a SECOND working order and never reaches the repository for it', async () => {
+    const h = await mountFlat();
+    await act(async () => { await h.state().placePendingOrder('buy_limit', PRICE, 1); });
+    expect(h.repository.placeCalls).toHaveLength(1);
+    await act(async () => { await h.state().placePendingOrder('sell_stop', PRICE + 100, 1); });
+    expect(h.repository.placeCalls).toHaveLength(1);       // withheld, not attempted
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(workingPendingOrders(h.state().activeSession!)).toHaveLength(1);
+    await h.unmount();
+  });
+
+  it('converges softly when ANOTHER tab created an order first', async () => {
+    const h = await mountFlat();
+    // The remote CREATE lands between our eligibility read and our write.
+    h.repository.placeHook = () => {
+      const current = h.repository.sessions.find((item) => item.sessionId === SID)!;
+      h.repository.replace(appendPendingOrderCreated(current,
+        { orderId: OID, type: 'buy_limit', price: 100, quantity: 1 },
+        { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, ISO));
+    };
+    await act(async () => { await h.state().placePendingOrder('sell_stop', PRICE, 1); });
+    expect(h.state().safetyBlocked).toBe(false);
+    // The remote order won, and it is what the controller now shows.
+    const working = workingPendingOrders(h.state().activeSession!);
+    expect(working).toHaveLength(1);
+    expect(working[0].orderId).toBe(OID);
+    await h.unmount();
+  });
+
+  it('retries stale_revision ONCE with the SAME orderId and no second order', async () => {
+    const h = await mountFlat();
+    h.repository.placeQueue = [Promise.resolve({ ok: false as const, code: 'stale_revision' as const, message: 'stale_revision' })];
+    await act(async () => { await h.state().placePendingOrder('buy_limit', PRICE, 1); });
+    expect(h.repository.placeCalls).toHaveLength(2);
+    expect(h.repository.placeCalls[1].order.orderId).toBe(h.repository.placeCalls[0].order.orderId);
+    expect(workingPendingOrders(h.state().activeSession!)).toHaveLength(1);
+    expect(h.state().safetyBlocked).toBe(false);
+    await h.unmount();
+  });
+
+  it('recovers an outcome_unknown write idempotently, never placing twice', async () => {
+    const h = await mountFlat();
+    // The write LANDED and then reported an unknown outcome. The retry reissues
+    // the identical command and the repository recognizes its own event.
+    h.repository.placeHook = (order) => {
+      const current = h.repository.sessions.find((item) => item.sessionId === SID)!;
+      if (current.orderEvents.length === 0) {
+        h.repository.replace(appendPendingOrderCreated(current,
+          { orderId: order.orderId, type: order.type, price: order.price, quantity: order.quantity },
+          { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, ISO));
+      }
+    };
+    h.repository.placeQueue = [Promise.resolve({ ok: false as const, code: 'outcome_unknown' as const, message: 'outcome_unknown' })];
+    await act(async () => { await h.state().placePendingOrder('buy_limit', PRICE, 1); });
+    expect(h.repository.placeCalls).toHaveLength(2);
+    expect(h.repository.placeCalls[1].order.orderId).toBe(h.repository.placeCalls[0].order.orderId);
+    expect(workingPendingOrders(h.state().activeSession!)).toHaveLength(1);
+    expect(h.state().safetyBlocked).toBe(false);
+    await h.unmount();
+  });
+
+  it('hard-fails on storage damage and on an identity collision', async () => {
+    for (const code of ['corrupt', 'verification_failed', 'owner_mismatch', 'id_collision'] as const) {
+      const h = await mountFlat();
+      h.repository.placeQueue = [Promise.resolve({ ok: false as const, code, message: code })];
+      await act(async () => { await h.state().placePendingOrder('buy_limit', PRICE, 1); });
+      expect(h.state().safetyBlocked, code).toBe(true);
+      // The barrier belongs to `recover` now; the command never releases it.
+      expect(h.runtime.getSnapshot().canonicalBarrier, code).toBe('action');
+      await h.unmount();
+    }
+  });
+
+  it('is refused outright while a canonical barrier is already held', async () => {
+    const h = await mountFlat();
+    h.runtime.snapshot = { ...h.runtime.snapshot, canonicalBarrier: 'pending_fill' };
+    await h.setSnapshot({ canonicalBarrier: 'pending_fill' });
+    await act(async () => { await h.state().placePendingOrder('buy_limit', PRICE, 1); });
+    expect(h.repository.placeCalls).toHaveLength(0);
+    expect(h.runtime.pendingCaptures).toBe(0);
+    await h.unmount();
+  });
+});
+
+/**
+ * B2e-d — the pending-order CANCEL controller.
+ *
+ * The interesting half is `K > F`: a cancel beyond certified history must
+ * certify `(F, K]` FIRST, because CANCELLED is final and could otherwise bury a
+ * real trigger forever.
+ */
+describe('B2e-d cancelPendingOrder', () => {
+  async function mountWithOrder(
+    sessions: BacktestSession[], bars: HistoricalBar[] = FLAT_BARS, failReads = false,
+  ) {
+    const repository = new RepositoryStub(sessions);
+    const reader = barReader(bars, failReads);
+    const h = await mountController(sessions, repository, async () => reader);
+    await h.state().selectSession(sessions[0].sessionId);
+    return { ...h, reader };
+  }
+
+  it('cancels DIRECTLY when K <= F, with no scan and no frontier write', async () => {
+    // Order created at T0; F is already certified through T0 + 2m; K = T0 + 1m.
+    const stored = { ...advancePendingOrderFrontier(orderSession(T0, T0), T0 + 120_000), cursorUtcMs: T0 + 60_000 };
+    const h = await mountWithOrder([stored]);
+    h.reader.reads.length = 0; h.repository.frontierCalls.length = 0;
+    await act(async () => { await h.state().cancelPendingOrder(); });
+    expect(h.reader.reads).toHaveLength(0);                // K <= F: nothing to certify
+    expect(h.repository.frontierCalls).toHaveLength(0);
+    expect(h.repository.cancelCalls).toHaveLength(1);
+    expect(h.repository.cancelCalls[0].progress.cursorUtcMs).toBe(T0 + 60_000);
+    expect(workingPendingOrders(h.state().activeSession!)).toHaveLength(0);
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    expect(h.runtime.getSnapshot().playState).toBe('paused');
+    await h.unmount();
+  });
+
+  it('passes NO orderId from the surface — the controller reads which order works', async () => {
+    const stored = { ...orderSession(T0, T0) };
+    const h = await mountWithOrder([stored]);
+    await act(async () => { await h.state().cancelPendingOrder(); });
+    expect(h.repository.cancelCalls[0].orderId).toBe(OID);
+    await h.unmount();
+  });
+
+  it('K > F, no trigger: SCANS, advances F through K, RECLASSIFIES, then cancels', async () => {
+    /*
+     * The cursor moves AFTER selection, deliberately. Resuming a STORED cursor
+     * ahead of F certifies that span during `selectSession`, which would leave
+     * K <= F and exercise the wrong branch entirely.
+     */
+    const h = await mountWithOrder([orderSession(T0, T0)], FLAT_BARS);
+    await h.setSnapshot({ nowUtcMs: T0 + 180_000 });
+    h.reader.reads.length = 0; h.repository.frontierCalls.length = 0;
+    await act(async () => { await h.state().cancelPendingOrder(); });
+    // The order was proven not to trigger anywhere in (F, K] before anything final.
+    expect(h.reader.reads.length).toBeGreaterThan(0);
+    expect(h.repository.frontierCalls).toEqual([
+      { sessionId: SID, expectedRevision: expect.any(Number), targetUtcMs: T0 + 180_000 },
+    ]);
+    // The frontier write happened BEFORE the cancel write, never after.
+    expect(h.repository.cancelCalls).toHaveLength(1);
+    expect(h.repository.cancelCalls[0].progress.cursorUtcMs).toBe(T0 + 180_000);
+    const fresh = h.state().activeSession!;
+    expect(workingPendingOrders(fresh)).toHaveLength(0);
+    expect(fresh.pendingOrderFrontierUtcMs).toBeGreaterThanOrEqual(T0 + 180_000);
+    expect(h.state().safetyBlocked).toBe(false);
+    await h.unmount();
+  });
+
+  it('advances the frontier even when the interval holds no canonical close', async () => {
+    /*
+     * Cancel's repository precondition is literally K <= F, so an EMPTY interval
+     * still needs F advanced through K. Eliding the write with a
+     * `findLatestCanonicalClose` shortcut would produce 'frontier_unresolved'.
+     */
+    // (T0, T0 + 30s] holds no canonical bar close at all: the bar starting at T0
+    // does not close until T0 + 60s.
+    const h = await mountWithOrder([orderSession(T0, T0)], FLAT_BARS);
+    await h.setSnapshot({ nowUtcMs: T0 + 30_000 });
+    h.repository.frontierCalls.length = 0;
+    await act(async () => { await h.state().cancelPendingOrder(); });
+    expect(h.repository.frontierCalls.map((call) => call.targetUtcMs)).toEqual([T0 + 30_000]);
+    expect(h.repository.cancelCalls).toHaveLength(1);
+    expect(workingPendingOrders(h.state().activeSession!)).toHaveLength(0);
+    await h.unmount();
+  });
+
+  it('K > F, trigger at T <= K: the FILL wins, no CANCELLED, no runtime rewind', async () => {
+    // PENDING_BARS[1] starts at T0 and triggers, closing at T0 + 1m.
+    const h = await mountWithOrder([orderSession(T0, T0)], PENDING_BARS);
+    await h.setSnapshot({ nowUtcMs: T0 + 180_000 });
+    const cursorBefore = h.runtime.getSnapshot().nowUtcMs;
+    await act(async () => { await h.state().cancelPendingOrder(); });
+    // The atomic fill path ran, and no cancellation was ever attempted.
+    expect(h.repository.fillCalls).toHaveLength(1);
+    expect(h.repository.cancelCalls).toHaveLength(0);
+    const fresh = h.state().activeSession!;
+    expect(fresh.orderEvents.some((event) => event.kind === 'cancelled')).toBe(false);
+    expect(fresh.orderEvents.some((event) => event.kind === 'filled')).toBe(true);
+    // FILLED + its linked Entry, exactly one of each.
+    expect(fresh.actions.filter((action) => action.kind === 'entry')).toHaveLength(1);
+    // The user asked to cancel, not to navigate: the cursor did not move.
+    expect(h.runtime.getSnapshot().nowUtcMs).toBe(cursorBefore);
+    expect(h.runtime.resumeCalls).toHaveLength(1);         // only the initial select
+    expect(h.runtime.getSnapshot().playState).toBe('paused');
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    expect(h.state().safetyBlocked).toBe(false);
+    await h.unmount();
+  });
+
+  it('never derives a trigger from the runtime buffer — a failed READ cancels nothing', async () => {
+    // The runtime snapshot carries triggering bars; the canonical reader refuses.
+    // The command must abstain rather than reason from anything the runtime holds.
+    const h = await mountWithOrder([orderSession(T0, T0)], PENDING_BARS, true);
+    await h.setSnapshot({ nowUtcMs: T0 + 180_000, bars: PENDING_BARS });
+    await act(async () => { await h.state().cancelPendingOrder(); });
+    expect(h.repository.cancelCalls).toHaveLength(0);
+    expect(h.repository.fillCalls).toHaveLength(0);
+    expect(h.repository.frontierCalls).toHaveLength(0);
+    expect(workingPendingOrders(h.state().activeSession!)).toHaveLength(1);
+    expect(h.state().safetyBlocked).toBe(false);           // a read failure is not damage
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    await h.unmount();
+  });
+
+  it('converges truthfully when another tab already FILLED the order', async () => {
+    const h = await mountWithOrder([orderSession(T0, T0)]);
+    // The remote terminalization lands before our fresh read.
+    h.repository.replace(remotelyFilledSession());
+    await act(async () => { await h.state().cancelPendingOrder(); });
+    expect(h.repository.cancelCalls).toHaveLength(0);
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(h.state().error).toBe('The pending order is no longer working; the saved state was reloaded.');
+    expect(h.state().activeSession!.orderEvents.some((event) => event.kind === 'filled')).toBe(true);
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    await h.unmount();
+  });
+
+  it('converges truthfully when another tab already CANCELLED the order', async () => {
+    const h = await mountWithOrder([orderSession(T0, T0)]);
+    h.repository.replace(cancelledOrderSession());
+    await act(async () => { await h.state().cancelPendingOrder(); });
+    expect(h.repository.cancelCalls).toHaveLength(0);
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(workingPendingOrders(h.state().activeSession!)).toHaveLength(0);
+    await h.unmount();
+  });
+
+  it('reclassifies rather than blocking when the cancel write races a terminal event', async () => {
+    const h = await mountWithOrder([{ ...orderSession(T0, T0) }]);
+    // Our own cancel write arrives after a remote fill: 'invalid_order' is a
+    // race here, not damage.
+    h.repository.cancelQueue = [Promise.resolve({ ok: false as const, code: 'invalid_order' as const, message: 'invalid_order' })];
+    h.repository.cancelHook = () => { h.repository.replace(remotelyFilledSession()); };
+    await act(async () => { await h.state().cancelPendingOrder(); });
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(h.state().activeSession!.orderEvents.some((event) => event.kind === 'filled')).toBe(true);
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    await h.unmount();
+  });
+
+  it('retries a contended cancel ONCE and hard-fails only on real damage', async () => {
+    const contended = await mountWithOrder([{ ...orderSession(T0, T0) }]);
+    contended.repository.cancelQueue = [Promise.resolve({ ok: false as const, code: 'stale_revision' as const, message: 'stale_revision' })];
+    await act(async () => { await contended.state().cancelPendingOrder(); });
+    expect(contended.repository.cancelCalls).toHaveLength(2);
+    expect(workingPendingOrders(contended.state().activeSession!)).toHaveLength(0);
+    expect(contended.state().safetyBlocked).toBe(false);
+    await contended.unmount();
+
+    const damaged = await mountWithOrder([{ ...orderSession(T0, T0) }]);
+    damaged.repository.cancelQueue = [Promise.resolve({ ok: false as const, code: 'corrupt' as const, message: 'corrupt' })];
+    await act(async () => { await damaged.state().cancelPendingOrder(); });
+    expect(damaged.state().safetyBlocked).toBe(true);
+    expect(damaged.runtime.getSnapshot().canonicalBarrier).toBe('action');   // owned by `recover`
+    await damaged.unmount();
+  });
+
+  it('is withheld while the cursor cannot SEE the order it would cancel', async () => {
+    // Created five minutes ahead of the stored cursor: full history blocks
+    // mutations, and the cursor-gated view shows nothing to cancel.
+    const ahead = orderSessionAt(SID, T0, T0 + 300_000, ORDER_PRICE);
+    const h = await mountWithOrder([ahead]);
+    await act(async () => { await h.state().cancelPendingOrder(); });
+    expect(h.repository.cancelCalls).toHaveLength(0);
+    expect(h.runtime.pendingCaptures).toBe(0);
+    await h.unmount();
+  });
+});
+
+/**
+ * B2e-d — the invalid-action UX defect this checkpoint closes.
+ *
+ * Each of these reached a repository path that rejects with an `invalid_*` code
+ * and therefore SAFETY-BLOCKED a perfectly healthy session.
+ */
+describe('B2e-d market actions while a pending order works', () => {
+  async function mountOrdered(stored = orderSession(T0, T0)) {
+    const repository = new RepositoryStub([stored]);
+    const h = await mountController([stored], repository);
+    await h.state().selectSession(SID);
+    return h;
+  }
+
+  it('withholds a flat Market Entry without writing or blocking', async () => {
+    const h = await mountOrdered();
+    await act(async () => { await h.state().enter('long', 1, null); });
+    expect(h.repository.appendCalls).toHaveLength(0);
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(h.state().error).toBe('Cancel the working pending order before entering at market.');
+    expect(h.runtime.executionCaptures).toBe(0);           // no barrier was even taken
+    await h.unmount();
+  });
+
+  it('withholds a Scale In on the same authority', async () => {
+    /*
+     * Hand-built: the domain refuses an order while a position is open, so valid
+     * storage cannot hold this pair. The gate is defence in depth, and it must
+     * hold on the working set alone.
+     */
+    const open = openSession();
+    const withOrder: BacktestSession = {
+      ...open,
+      orderEvents: [{ kind: 'created', orderId: OID, eventUtcMs: T0, type: 'buy_limit', price: ORDER_PRICE, quantity: 1 }],
+    };
+    const h = await mountOrdered(withOrder);
+    await act(async () => { await h.state().enter('long', 1, null); });
+    expect(h.repository.appendCalls).toHaveLength(0);
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(h.runtime.executionCaptures).toBe(0);
+    // Exit is deliberately UNCHANGED. It is not exercised against THIS fixture,
+    // which is not a valid stored session; the Exit path stays pinned by the
+    // released suites and by the detailed panel's own gating tests.
+    await h.unmount();
+  });
+
+  it('withholds Complete Session without writing or blocking', async () => {
+    const h = await mountOrdered();
+    await act(async () => { await h.state().complete(); });
+    expect(h.repository.completeCalls).toHaveLength(0);
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(h.state().error).toBe('Cancel the working pending order before completing the session.');
+    expect(h.runtime.completionCaptures).toBe(0);
+    await h.unmount();
+  });
+
+  it('restores Market Entry and Complete once the order is cancelled', async () => {
+    const repository = new RepositoryStub([orderSession(T0, T0)]);
+    const reader = barReader(FLAT_BARS);
+    const h = await mountController([orderSession(T0, T0)], repository, async () => reader);
+    await h.state().selectSession(SID);
+    await act(async () => { await h.state().cancelPendingOrder(); });
+    expect(workingPendingOrders(h.state().activeSession!)).toHaveLength(0);
+    await act(async () => { await h.state().complete(); });
+    expect(repository.completeCalls).toHaveLength(1);
+    expect(h.state().safetyBlocked).toBe(false);
+    await h.unmount();
+  });
+});
+
+/**
+ * B2e-d remediation — CONTROLLER CROSS-TAB RACES.
+ *
+ * B2e-d made a working pending order the owner of the whole full history: no
+ * Entry — flat open or Scale In — and no completion may be recorded while one
+ * exists. The controller's click-time gates read this tab's own `activeRef`,
+ * which proves nothing about what another tab did since, and the repository
+ * reports the refusal as 'invalid_action'/'invalid_session' — codes that
+ * SAFETY-BLOCK a perfectly healthy session.
+ *
+ * These pin that the frozen command cursor is reconciled against FRESH durable
+ * state after the barrier is taken, and that cancel recovery is driven by
+ * semantic reclassification rather than by revision replacement.
+ */
+describe('B2e-d remediation — Entry and Complete reconcile against fresh durable state', () => {
+  const flatSession = () => createBacktestSession({
+    sessionId: SID, series: session().series,
+    progress: { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, createdAt: ISO,
+  });
+
+  /** The CREATED event another tab appended after THIS tab last read the session. */
+  const remoteOrderOn = (repository: RepositoryStub) => {
+    const current = repository.sessions.find((item) => item.sessionId === SID)!;
+    repository.replace(appendPendingOrderCreated(
+      current, { orderId: OID, type: 'buy_limit', price: ORDER_PRICE, quantity: 1 },
+      { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, '2026-08-14T12:05:00.000Z',
+    ));
+  };
+
+  it('withholds a flat Market Entry when another tab placed an order after the barrier', async () => {
+    const stored = flatSession();
+    const repository = new RepositoryStub([stored]);
+    const h = await mountController([stored], repository);
+    await act(async () => { await h.state().selectSession(SID); });
+    // Tab A's local view still says FLAT and ORDER-FREE, so every click-time
+    // gate passes and the canonical barrier is genuinely taken.
+    expect(workingPendingOrders(h.state().activeSession!)).toHaveLength(0);
+    remoteOrderOn(repository);
+    // What the repository WOULD answer if the stale local guard let the command
+    // through — the exact code that used to safety-block a healthy session.
+    repository.appendQueue = [Promise.resolve({ ok: false as const, code: 'invalid_action' as const, message: 'invalid_action' })];
+
+    await act(async () => { await h.state().enter('long', 1, null); });
+
+    expect(h.runtime.executionCaptures).toBe(1);            // the barrier WAS taken
+    expect(repository.appendCalls).toHaveLength(0);         // no Entry ever attempted
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(h.state().error).toBe('Cancel the working pending order before entering at market.');
+    // The fresh durable session — remote order and all — is what is published.
+    expect(workingPendingOrders(h.state().activeSession!).map((order) => order.orderId)).toEqual([OID]);
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    expect(h.runtime.getSnapshot().playState).toBe('paused');
+    await h.unmount();
+  });
+
+  it('withholds a Scale In on the same fresh durable authority', async () => {
+    /*
+     * Scale In shares ONE `intent.kind === 'entry'` branch with the flat open,
+     * so this pins the aggregate-bearing half of it rather than a second
+     * mechanism: same barrier, same fresh read, same full-history refusal, and
+     * the aggregate's tradeId never reaches the repository.
+     */
+    const open = openSession();
+    const repository = new RepositoryStub([open]);
+    const h = await mountController([open], repository);
+    await act(async () => { await h.state().selectSession(SID); });
+    expect(h.state().projection!.openAggregate).not.toBeNull();
+    // Hand-built, exactly as the released Scale-In gate test is: the domain
+    // refuses an order while a position is open, so valid storage cannot hold
+    // this pair and the gate must hold on the working set alone.
+    const current = repository.sessions.find((item) => item.sessionId === SID)!;
+    repository.replace({
+      ...current, revision: current.revision + 1, updatedAt: '2026-08-14T12:05:00.000Z',
+      orderEvents: [{ kind: 'created', orderId: OID, eventUtcMs: T0, type: 'buy_limit', price: ORDER_PRICE, quantity: 1 }],
+    });
+    repository.appendQueue = [Promise.resolve({ ok: false as const, code: 'invalid_action' as const, message: 'invalid_action' })];
+
+    await act(async () => { await h.state().enter('long', 1, null); });
+
+    expect(h.runtime.executionCaptures).toBe(1);
+    expect(repository.appendCalls).toHaveLength(0);
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(h.state().error).toBe('Cancel the working pending order before entering at market.');
+    expect(workingPendingOrders(h.state().activeSession!).map((order) => order.orderId)).toEqual([OID]);
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    expect(h.runtime.getSnapshot().playState).toBe('paused');
+    await h.unmount();
+  });
+
+  it('leaves Exit untouched by the fresh-read reconciliation', async () => {
+    // Exit stays legal with an order working, so it must reach the repository
+    // exactly as before — the remediation is scoped to Entry-producing paths.
+    const open = openSession();
+    const repository = new RepositoryStub([open]);
+    const h = await mountController([open], repository);
+    await act(async () => { await h.state().selectSession(SID); });
+    const listsBefore = repository.listCalls;
+    await act(async () => { await h.state().exit(1); });
+    expect(repository.appendCalls).toHaveLength(1);
+    expect(repository.appendCalls[0].action.kind).toBe('exit');
+    // Not one extra durable read was introduced on the Exit path.
+    expect(repository.listCalls).toBe(listsBefore);
+    expect(h.state().safetyBlocked).toBe(false);
+    await h.unmount();
+  });
+
+  it('withholds Complete when another tab placed an order after the barrier', async () => {
+    const stored = flatSession();
+    const repository = new RepositoryStub([stored]);
+    const h = await mountController([stored], repository);
+    await act(async () => { await h.state().selectSession(SID); });
+    expect(workingPendingOrders(h.state().activeSession!)).toHaveLength(0);
+    remoteOrderOn(repository);
+    repository.completeQueue = [Promise.resolve({ ok: false as const, code: 'invalid_session' as const, message: 'invalid_session' })];
+
+    await act(async () => { await h.state().complete(); });
+
+    expect(h.runtime.completionCaptures).toBe(1);           // the barrier WAS taken
+    expect(repository.completeCalls).toHaveLength(0);       // completeSession never reached
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(h.state().error).toBe('Cancel the working pending order before completing the session.');
+    expect(h.state().activeSession!.status).toBe('active');
+    expect(workingPendingOrders(h.state().activeSession!).map((order) => order.orderId)).toEqual([OID]);
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    expect(h.runtime.getSnapshot().playState).toBe('paused');
+    await h.unmount();
+  });
+});
+
+/**
+ * B2e-d remediation — CANCEL RECOVERY IS SEMANTIC, NEVER REVISION-ONLY.
+ *
+ * `orderId` is captured once, before the operation begins, and stays this
+ * command's target for its whole lifetime. A contended or ambiguous cancel
+ * proves that something moved and nothing about WHAT, so every recovery
+ * reclassifies fresh durable state before any second destructive write.
+ */
+describe('B2e-d remediation — cancel recovery reclassifies before retrying', () => {
+  const OID_2 = '88888888-8888-4888-8888-888888888888';
+  const CURSOR: SessionProgress = { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 };
+
+  async function mountCancellable() {
+    const stored = orderSession(T0, T0);
+    const repository = new RepositoryStub([stored]);
+    const reader = barReader(FLAT_BARS);
+    const h = await mountController([stored], repository, async () => reader);
+    await act(async () => { await h.state().selectSession(SID); });
+    return h;
+  }
+
+  const currentSession = (h: { repository: RepositoryStub }) =>
+    h.repository.sessions.find((item) => item.sessionId === SID)!;
+
+  it('never cancels a replacement O2 after O1 was terminalized elsewhere', async () => {
+    const h = await mountCancellable();
+    h.repository.cancelQueue = [Promise.resolve({ ok: false as const, code: 'stale_revision' as const, message: 'stale_revision' })];
+    // Tab B cancels O1 and places O2 at the SAME semantic cursor while Tab A's
+    // first cancel write is in flight.
+    let replaced = false;
+    h.repository.cancelHook = () => {
+      if (replaced) return;
+      replaced = true;
+      h.repository.replace(appendPendingOrderCreated(
+        appendPendingOrderCancelled(currentSession(h), OID, CURSOR, '2026-08-14T12:04:00.000Z'),
+        { orderId: OID_2, type: 'buy_limit', price: ORDER_PRICE, quantity: 2 },
+        CURSOR, '2026-08-14T12:05:00.000Z',
+      ));
+    };
+
+    await act(async () => { await h.state().cancelPendingOrder(); });
+
+    // The load-bearing assertion: no SECOND destructive write at all. A
+    // revision-only retry would reissue the cancel here and — because Tab B's
+    // CANCELLED for O1 sits at this very cursor — converge as a success it
+    // never performed, while O2 kept working underneath it.
+    expect(h.repository.cancelCalls).toHaveLength(1);
+    // And no retry ever targets anything but the intended order.
+    expect(h.repository.cancelCalls.every((call) => call.orderId === OID)).toBe(true);
+    // O2 is durable truth to ADOPT and render, never something to terminalize.
+    expect(workingPendingOrders(h.state().activeSession!).map((order) => order.orderId)).toEqual([OID_2]);
+    expect(workingPendingOrders(currentSession(h)).map((order) => order.orderId)).toEqual([OID_2]);
+    expect(h.state().error).toBe('A different pending order is now working; nothing was cancelled.');
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    expect(h.runtime.getSnapshot().playState).toBe('paused');
+    await h.unmount();
+  });
+
+  it('still retries — bounded, against O1 — once reclassification proves O1 works', async () => {
+    const h = await mountCancellable();
+    h.repository.cancelQueue = [Promise.resolve({ ok: false as const, code: 'stale_revision' as const, message: 'stale_revision' })];
+    const baseRevision = currentSession(h).revision;
+    // An UNRELATED durable change bumps the revision; O1 is untouched.
+    let bumped = false;
+    h.repository.cancelHook = () => {
+      if (bumped) return;
+      bumped = true;
+      h.repository.replace({ ...currentSession(h), revision: baseRevision + 1, updatedAt: '2026-08-14T12:06:00.000Z' });
+    };
+
+    await act(async () => { await h.state().cancelPendingOrder(); });
+
+    expect(h.repository.cancelCalls).toHaveLength(2);
+    expect(h.repository.cancelCalls[1].orderId).toBe(OID);
+    expect(h.repository.cancelCalls[1].expectedRevision).toBe(baseRevision + 1);
+    expect(workingPendingOrders(h.state().activeSession!)).toHaveLength(0);
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    await h.unmount();
+  });
+
+  it('recovers an outcome_unknown cancel that LANDED, with no second write', async () => {
+    const h = await mountCancellable();
+    h.repository.cancelQueue = [Promise.resolve({ ok: false as const, code: 'outcome_unknown' as const, message: 'outcome_unknown' })];
+    // The write landed and then reported an unknown outcome.
+    let landed = false;
+    h.repository.cancelHook = () => {
+      if (landed) return;
+      landed = true;
+      h.repository.replace(appendPendingOrderCancelled(currentSession(h), OID, CURSOR, '2026-08-14T12:04:00.000Z'));
+    };
+
+    await act(async () => { await h.state().cancelPendingOrder(); });
+
+    // Fresh history proved the exact CANCELLED for O1 exists, so the operation
+    // converged idempotently instead of reissuing a destructive command.
+    expect(h.repository.cancelCalls).toHaveLength(1);
+    expect(workingPendingOrders(h.state().activeSession!)).toHaveLength(0);
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    expect(h.runtime.getSnapshot().playState).toBe('paused');
+    await h.unmount();
+  });
+
+  it('lets a remote FILL win during recovery, appending no CANCELLED', async () => {
+    const h = await mountCancellable();
+    h.repository.cancelQueue = [Promise.resolve({ ok: false as const, code: 'stale_revision' as const, message: 'stale_revision' })];
+    let filled = false;
+    h.repository.cancelHook = () => {
+      if (filled) return;
+      filled = true;
+      h.repository.replace(remotelyFilledSession());
+    };
+
+    await act(async () => { await h.state().cancelPendingOrder(); });
+
+    expect(h.repository.cancelCalls).toHaveLength(1);
+    const adopted = h.state().activeSession!;
+    expect(adopted.orderEvents.some((event) => event.kind === 'filled' && event.orderId === OID)).toBe(true);
+    expect(adopted.orderEvents.some((event) => event.kind === 'cancelled')).toBe(false);
+    expect(currentSession(h).orderEvents.some((event) => event.kind === 'cancelled')).toBe(false);
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    expect(h.runtime.getSnapshot().playState).toBe('paused');
+    await h.unmount();
+  });
+});
+
+/**
+ * B2e-d remediation — the POST-READ / PRE-WRITE pending-order race.
+ *
+ * The reconciliation pinned above injects the competing CREATE BEFORE the
+ * command's own fresh read, so it only reproduces the stale-at-command-start
+ * window. This suite closes the remaining one: the CREATE lands AFTER that read
+ * returned and BEFORE `expectedRevision` is validated, so the durable revision
+ * moves under a command that read correctly and the refusal arrives as
+ * 'stale_revision' — never as the 'invalid_action'/'invalid_session' the earlier
+ * reconciliation was written to pre-empt.
+ *
+ * Every expectation here is SEMANTIC. Nothing converges on the strength of a
+ * revision number or a failure code; the outcome is chosen from one fresh
+ * durable read, and a 'stale_revision' that does not resolve into a proven
+ * working-order conflict keeps the fail-safe classification it has always had.
+ */
+describe('B2e-d remediation — post-read/pre-write pending-order race', () => {
+  const CURSOR: SessionProgress = { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 };
+  const REMOTE_ISO = '2026-08-14T12:05:00.000Z';
+
+  const flatSession = () => createBacktestSession({
+    sessionId: SID, series: session().series, progress: CURSOR, createdAt: ISO,
+  });
+
+  /** Tab B's CREATE, applied through the real domain command. */
+  const injectRemoteOrder = (repository: RepositoryStub) => {
+    const current = repository.sessions.find((item) => item.sessionId === SID)!;
+    repository.replace(appendPendingOrderCreated(
+      current, { orderId: OID, type: 'buy_limit', price: ORDER_PRICE, quantity: 1 },
+      CURSOR, REMOTE_ISO,
+    ));
+  };
+
+  /** A competing writer that bumps the revision WITHOUT creating any order. */
+  const injectBenignRevisionBump = (repository: RepositoryStub) => {
+    const current = repository.sessions.find((item) => item.sessionId === SID)!;
+    repository.replace({ ...current, revision: current.revision + 1, updatedAt: REMOTE_ISO });
+  };
+
+  /** Fires ONCE, inside the first write only, so no recovery read is shadowed. */
+  const once = (run: () => void) => {
+    let fired = false;
+    return () => { if (fired) return; fired = true; run(); };
+  };
+
+  async function mountSelected(stored: BacktestSession) {
+    const repository = new RepositoryStub([stored]);
+    const h = await mountController([stored], repository);
+    await act(async () => { await h.state().selectSession(SID); });
+    return { h, repository };
+  }
+
+  it('converges softly when a pending order lands between the Entry read and the Entry write', async () => {
+    const stored = flatSession();
+    const { h, repository } = await mountSelected(stored);
+    // Tab A's fresh read WILL see an order-free session: the CREATE has not
+    // happened yet and cannot be pre-empted by any amount of reading.
+    expect(workingPendingOrders(h.state().activeSession!)).toHaveLength(0);
+    const revisionAtRead = h.state().activeSession!.revision;
+    const listsBefore = repository.listCalls;
+    repository.appendHook = once(() => injectRemoteOrder(repository));
+
+    await act(async () => { await h.state().enter('long', 1, null); });
+
+    // The race really happened: the Entry was submitted against R, and R+1 with
+    // a working order is what the repository held by the time it was validated.
+    expect(repository.appendCalls).toHaveLength(1);
+    expect(repository.appendCalls[0].expectedRevision).toBe(revisionAtRead);
+    expect(repository.sessions.find((item) => item.sessionId === SID)!.revision).toBe(revisionAtRead + 1);
+    // Exactly ONE recovery read follows the pre-write reconciliation read.
+    expect(repository.listCalls).toBe(listsBefore + 2);
+    // Soft convergence: no second Entry write, no safety block, barrier released.
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(h.state().error).toBe('Cancel the working pending order before entering at market.');
+    expect(h.state().pending).toBe(false);
+    expect(h.state().activeSession!.revision).toBe(revisionAtRead + 1);
+    expect(workingPendingOrders(h.state().activeSession!).map((order) => order.orderId)).toEqual([OID]);
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    expect(h.runtime.getSnapshot().playState).toBe('paused');
+    await h.unmount();
+  });
+
+  it('converges softly when a Scale In loses the same post-read/pre-write race', async () => {
+    /*
+     * Scale In needs its OWN durable sequence, not a copy of the flat one: the
+     * domain refuses a CREATE while a position is open, so the only reachable
+     * race is a competing writer that first closes the trade and THEN places the
+     * order. That makes the fresh state materially distinct from the flat case —
+     * the aggregate this command captured is gone as well as blocked — and it
+     * must still converge softly rather than safety-block.
+     */
+    const open = p3Open(2, null);
+    const { h, repository } = await mountSelected(open);
+    expect(h.state().projection!.openAggregate).not.toBeNull();
+    const revisionAtRead = h.state().activeSession!.revision;
+    repository.appendHook = once(() => {
+      const current = repository.sessions.find((item) => item.sessionId === SID)!;
+      const closed = appendBacktestAction(current, p3ExitAction(P3_EXIT_A, 2, 2, T0), CURSOR, REMOTE_ISO);
+      repository.replace(appendPendingOrderCreated(
+        closed, { orderId: OID, type: 'buy_limit', price: ORDER_PRICE, quantity: 1 }, CURSOR, REMOTE_ISO,
+      ));
+    });
+
+    await act(async () => { await h.state().enter('long', 1, null); });
+
+    expect(repository.appendCalls).toHaveLength(1);
+    // The captured Scale In was submitted on the aggregate's tradeId and was
+    // never re-minted, re-sequenced or reissued against the fresh revision.
+    expect(repository.appendCalls[0].action).toMatchObject({ kind: 'entry', tradeId: TID, sequence: 2 });
+    expect(repository.appendCalls[0].expectedRevision).toBe(revisionAtRead);
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(h.state().error).toBe('Cancel the working pending order before entering at market.');
+    expect(h.state().projection!.openAggregate).toBeNull();
+    expect(workingPendingOrders(h.state().activeSession!).map((order) => order.orderId)).toEqual([OID]);
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    expect(h.runtime.getSnapshot().playState).toBe('paused');
+    await h.unmount();
+  });
+
+  it('converges softly when a pending order lands between the Complete read and the Complete write', async () => {
+    const stored = flatSession();
+    const { h, repository } = await mountSelected(stored);
+    expect(workingPendingOrders(h.state().activeSession!)).toHaveLength(0);
+    const revisionAtRead = h.state().activeSession!.revision;
+    const listsBefore = repository.listCalls;
+    repository.completeHook = once(() => injectRemoteOrder(repository));
+
+    await act(async () => { await h.state().complete(); });
+
+    expect(repository.completeCalls).toHaveLength(1);
+    expect(repository.completeCalls[0].expectedRevision).toBe(revisionAtRead);
+    expect(repository.listCalls).toBe(listsBefore + 2);
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(h.state().error).toBe('Cancel the working pending order before completing the session.');
+    expect(h.state().pending).toBe(false);
+    // Not completed by us, and the durable session is still active.
+    expect(h.state().activeSession!.status).toBe('active');
+    expect(workingPendingOrders(h.state().activeSession!).map((order) => order.orderId)).toEqual([OID]);
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    expect(h.runtime.getSnapshot().playState).toBe('paused');
+    await h.unmount();
+  });
+
+  it('converges on a completion another writer landed first, without retrying', async () => {
+    // The outcome this command asked for is already durably true. Adopting it is
+    // convergence, not a manufactured success — and `completeSession` carries no
+    // idempotent branch to replay into, so nothing is reissued.
+    const stored = flatSession();
+    const { h, repository } = await mountSelected(stored);
+    repository.completeHook = once(() => {
+      const current = repository.sessions.find((item) => item.sessionId === SID)!;
+      repository.replace({ ...current, status: 'completed', revision: current.revision + 1, updatedAt: REMOTE_ISO });
+    });
+
+    await act(async () => { await h.state().complete(); });
+
+    expect(repository.completeCalls).toHaveLength(1);
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(h.state().error).toBe('The Replay session was already completed in another tab; the saved state was reloaded.');
+    expect(h.state().activeSession!.status).toBe('completed');
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    expect(h.runtime.getSnapshot().playState).toBe('paused');
+    await h.unmount();
+  });
+
+  it('still fails closed on an Entry stale_revision that is NOT a pending-order conflict', async () => {
+    // The remediation is narrow ON PURPOSE. A competing writer that leaves the
+    // fresh session active, order-free and on the same contract proves nothing
+    // benign, so the released fail-safe — safety block plus an action recovery
+    // record — is exactly what must still happen.
+    const open = p3Open(2, null);
+    const { h, repository } = await mountSelected(open);
+    repository.appendHook = once(() => {
+      const current = repository.sessions.find((item) => item.sessionId === SID)!;
+      repository.replace(appendBacktestAction(current, p3ExitAction(P3_EXIT_A, 2, 2, T0), CURSOR, REMOTE_ISO));
+    });
+
+    await act(async () => { await h.state().enter('long', 3, null); });
+
+    expect(repository.appendCalls).toHaveLength(1);
+    expect(workingPendingOrders(repository.sessions.find((item) => item.sessionId === SID)!)).toHaveLength(0);
+    expect(h.state().safetyBlocked).toBe(true);
+    expect(h.state().error).toBe('This session changed in another tab. Reload the session before continuing.');
+    // The recovery record survives, so `recover` can still classify the write.
+    await act(async () => { await h.state().recover(); });
+    expect(h.state().safetyBlocked).toBe(false);
+    expect(repository.appendCalls).toHaveLength(1);
+    await h.unmount();
+  });
+
+  it('still fails closed on a Complete stale_revision that is NOT a pending-order conflict', async () => {
+    const stored = flatSession();
+    const { h, repository } = await mountSelected(stored);
+    repository.completeHook = once(() => injectBenignRevisionBump(repository));
+
+    await act(async () => { await h.state().complete(); });
+
+    expect(repository.completeCalls).toHaveLength(1);
+    const durable = repository.sessions.find((item) => item.sessionId === SID)!;
+    expect(durable.status).toBe('active');
+    expect(workingPendingOrders(durable)).toHaveLength(0);
+    expect(h.state().safetyBlocked).toBe(true);
+    expect(h.state().error).toBe('This session changed in another tab. Reload the session before continuing.');
+    await h.unmount();
+  });
+
+  it('leaves Exit on the released fail-safe, with no recovery read at all', async () => {
+    // Exit is not an Entry-producing path and is deliberately untouched: no
+    // extra durable read, no reclassification, no soft convergence.
+    const open = p3Open(2, null);
+    const { h, repository } = await mountSelected(open);
+    const listsBefore = repository.listCalls;
+    repository.appendHook = once(() => injectBenignRevisionBump(repository));
+
+    await act(async () => { await h.state().exit(1); });
+
+    expect(repository.appendCalls).toHaveLength(1);
+    expect(repository.listCalls).toBe(listsBefore);
     expect(h.state().safetyBlocked).toBe(true);
     await h.unmount();
   });

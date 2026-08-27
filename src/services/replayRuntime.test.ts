@@ -2265,3 +2265,85 @@ describe('B2e-c2 forward-resolution load state and detach recovery', () => {
     expect(h.runtime.getSnapshot().nowUtcMs).toBe(from);
   });
 });
+
+/**
+ * B2e-d — the pending-order command seam.
+ *
+ * It is `beginCanonical('action', series, false)` and nothing else, so what
+ * these pin is exactly the difference that makes it its own method: no fill
+ * quote is required, and no fourth `canonicalBarrier` value exists.
+ */
+describe('B2e-d beginPendingOrderCommand', () => {
+  const wide = {
+    available: true as const, observedFirstUtcMs: T0 - DAY_MS, observedLastUtcMs: T0 + DAY_MS,
+    observedDays: ['2016-02-29', '2016-03-01', '2016-03-02'],
+  };
+  const reader = (): HistoricalBarReader => ({
+    getLocalAvailability: vi.fn(async () => wide),
+    readBars: vi.fn(async () => ok([bar(T0)])),
+  });
+
+  it('captures with NO fill and publishes the existing action barrier', async () => {
+    const h = harness(reader()); h.runtime.attach(); await flush();
+    await h.runtime.resumeSession(SERIES, T0 + 60_000);
+    h.runtime.setTimeframe('15m'); h.runtime.setSpeed(30);
+    const capture = h.runtime.beginPendingOrderCommand(SERIES);
+    // Exactly the completion capture's shape: progress only. A pending order
+    // carries its own price, so no `fill` is minted and none is required.
+    expect(capture).toEqual({ ok: true, progress: { cursorUtcMs: T0 + 60_000, displayTimeframe: '15m', speed: 30 } });
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBe('action');
+  });
+
+  it('freezes the cursor, pauses Replay, and blocks every time navigation', async () => {
+    const h = harness(reader()); h.runtime.attach(); await flush();
+    await h.runtime.resumeSession(SERIES, T0 + 60_000);
+    h.runtime.play();
+    expect(h.runtime.beginPendingOrderCommand(SERIES).ok).toBe(true);
+    expect(h.runtime.getSnapshot().playState).toBe('paused');
+    const cursor = h.runtime.getSnapshot().nowUtcMs;
+    await h.runtime.goTo(T0 + DAY_MS);
+    await h.runtime.stepForward();
+    await h.runtime.stepBackward();
+    h.runtime.play();
+    expect(h.runtime.getSnapshot().nowUtcMs).toBe(cursor);
+    expect(h.runtime.getSnapshot().playState).toBe('paused');
+  });
+
+  it('never mints a fill, so a missing or stale revealed close cannot refuse it', async () => {
+    // A cursor a full day past the only buffered bar makes that bar's close far
+    // older than one minute — exactly the `stale_quote` an execution capture
+    // refuses. Placement is indifferent to it.
+    const h = harness(reader()); h.runtime.attach(); await flush();
+    await h.runtime.resumeSession(SERIES, T0 + 60_000);
+    await h.runtime.goTo(T0 + 6 * 60 * 60_000);
+    const execution = h.runtime.beginExecutionCommand(SERIES);
+    expect(execution.ok).toBe(false);
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    const capture = h.runtime.beginPendingOrderCommand(SERIES);
+    expect(capture.ok).toBe(true);
+    expect(capture).not.toHaveProperty('fill');
+  });
+
+  it('is released by the existing releaseCanonicalCommand, and adds no barrier value', async () => {
+    const h = harness(reader()); h.runtime.attach(); await flush();
+    await h.runtime.resumeSession(SERIES, T0 + 60_000);
+    expect(h.runtime.beginPendingOrderCommand(SERIES).ok).toBe(true);
+    // Held: it is the SAME barrier every other manual command competes for.
+    expect(h.runtime.beginPendingOrderCommand(SERIES)).toEqual({ ok: false, reason: 'command_pending' });
+    expect(h.runtime.beginExecutionCommand(SERIES)).toEqual({ ok: false, reason: 'command_pending' });
+    expect(h.runtime.beginCompletionCommand(SERIES)).toEqual({ ok: false, reason: 'command_pending' });
+    h.runtime.releaseCanonicalCommand();
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    expect(h.runtime.beginPendingOrderCommand(SERIES).ok).toBe(true);
+  });
+
+  it('refuses a mismatched series, a rewound session and a safety block', async () => {
+    const h = harness(reader()); h.runtime.attach(); await flush();
+    await h.runtime.resumeSession(SERIES, T0 + 60_000);
+    expect(h.runtime.beginPendingOrderCommand({ ...SERIES, root: 'ES' })).toEqual({ ok: false, reason: 'series_mismatch' });
+    h.runtime.setSessionMutationBlocked(true);
+    expect(h.runtime.beginPendingOrderCommand(SERIES)).toEqual({ ok: false, reason: 'not_ready' });
+    h.runtime.setSessionMutationBlocked(false); h.runtime.setSessionSafetyBlock(true);
+    expect(h.runtime.beginPendingOrderCommand(SERIES)).toEqual({ ok: false, reason: 'not_ready' });
+  });
+});

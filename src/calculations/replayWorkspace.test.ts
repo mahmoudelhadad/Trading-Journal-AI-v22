@@ -28,8 +28,16 @@ import {
   isTradingMutationDisabled, lastRevealedClose, parseEntryIntent, parseInitialStop,
   parseOrderQuantity, pushNavState, redoNav, roundPriceToTick, selectBarTargetCursor, tickDecimals,
   undoNav,
+  canCancelPendingOrder, canPlacePendingOrder, chipPendingOrder, durableWorkingPendingOrder,
+  hasDurableWorkingPendingOrder, isPendingOrderBlockingMarketAction, visibleWorkingPendingOrder,
   type NavHistory, type TradingMutationState, type WorkspaceNavState,
 } from './replayWorkspace.js';
+import {
+  advancePendingOrderFrontier, appendBacktestAction, appendPendingOrderCancelled,
+  appendPendingOrderCreated, createBacktestSession,
+} from './backtestSession.js';
+import type { BacktestSession } from '@apptypes/backtestSession.js';
+import type { PendingOrderType } from '@apptypes/pendingOrder.js';
 import { getFuturesInstrument } from '@constants/futuresInstruments.js';
 import { REPLAY_TIMEFRAME_MS } from './htfDerivation.js';
 import { MINUTE_MS, type HistoricalBar } from '@apptypes/marketData.js';
@@ -531,5 +539,194 @@ describe('replayWorkspace — single floating threshold authority', () => {
    */
   it('builds the media query from the shared constant', () => {
     expect(toolbarSource).toContain('${FLOATING_MIN_VIEWPORT_WIDTH}px');
+  });
+});
+
+/**
+ * B2e-d — pending-order display and command eligibility.
+ *
+ * The whole point of this group is the NO-LOOKAHEAD SPLIT: full history decides
+ * what a command may do, the cursor decides what a pixel may say, and the two
+ * are proven to disagree in exactly the states where they should.
+ */
+describe('B2e-d pending-order eligibility helpers', () => {
+  const PSID = 'aaaaaaaa-1111-4111-8111-111111111111';
+  const OID = 'bbbbbbbb-2222-4222-8222-222222222222';
+  const PSERIES = { root: 'NQ' as const, expiryYear: 2016, expiryMonth: 3, timeframe: '1m' as const };
+  const PT0 = Date.parse('2016-03-01T00:00:00Z');
+  const PISO = '2016-03-01T00:00:00.000Z';
+  const progressAt = (cursorUtcMs: number) => ({ cursorUtcMs, displayTimeframe: '1m' as const, speed: 1 as const });
+
+  const base = (cursorUtcMs = PT0) => createBacktestSession({
+    sessionId: PSID, series: PSERIES, progress: progressAt(cursorUtcMs), createdAt: PISO,
+  });
+  /** A session whose working order was CREATED at `createdAt`, cursor at `cursor`. */
+  const withOrder = (createdAt: number, cursor = createdAt, type: PendingOrderType = 'buy_limit') => {
+    const placed = appendPendingOrderCreated(base(createdAt),
+      { orderId: OID, type, price: 20000.25, quantity: 2 }, progressAt(createdAt), PISO);
+    return { ...placed, cursorUtcMs: cursor };
+  };
+  /**
+   * Cancelled at `terminalAt`. The frontier is raised through that instant
+   * first, because the domain refuses to terminalize beyond certified history —
+   * so a fixture that skipped it would not describe a state storage can hold.
+   */
+  const cancelledAt = (createdAt: number, terminalAt: number) =>
+    appendPendingOrderCancelled(
+      advancePendingOrderFrontier(withOrder(createdAt), terminalAt),
+      OID, progressAt(terminalAt), PISO);
+
+  const snap = (overrides: Partial<ReplaySnapshot> = {}): ReplaySnapshot => ({
+    series: PSERIES, nowUtcMs: PT0, speed: 1, timeframe: '1m', playState: 'paused', bars: [],
+    availability: { available: true }, coverageStartUtcMs: null, coverageEndUtcMs: null,
+    loading: false, importing: false, error: null, canonicalBarrier: null, ...overrides,
+  });
+  const gate = (session: BacktestSession | null, overrides: Partial<{
+    pending: boolean; safetyBlocked: boolean; rewound: boolean;
+  }> = {}) => ({
+    pending: overrides.pending ?? false,
+    safetyBlocked: overrides.safetyBlocked ?? false,
+    activeSession: session,
+    projection: session === null ? null : { rewound: overrides.rewound ?? false },
+  });
+
+  describe('the display / command split', () => {
+    it('reports a FUTURE-created order to commands and to nothing else', () => {
+      const session = withOrder(PT0 + 5 * MINUTE_MS, PT0);
+      // Command authority sees it: the repository would refuse a second create.
+      expect(hasDurableWorkingPendingOrder(session)).toBe(true);
+      expect(durableWorkingPendingOrder(session)?.orderId).toBe(OID);
+      // Display authority does not. No type, side, price, quantity or Cancel.
+      expect(visibleWorkingPendingOrder(session, PT0)).toBeNull();
+      expect(chipPendingOrder(session, PT0)).toBeNull();
+      expect(canPlacePendingOrder(gate(session), snap())).toBe(false);
+      expect(canCancelPendingOrder(gate(session), snap())).toBe(false);
+    });
+
+    it('restores every detail once the cursor reaches CREATED', () => {
+      const session = withOrder(PT0 + 5 * MINUTE_MS, PT0);
+      const at = snap({ nowUtcMs: PT0 + 5 * MINUTE_MS });
+      expect(visibleWorkingPendingOrder(session, at.nowUtcMs)).toMatchObject({
+        orderId: OID, type: 'buy_limit', price: 20000.25, quantity: 2,
+      });
+      expect(chipPendingOrder(session, at.nowUtcMs)?.orderId).toBe(OID);
+      expect(canCancelPendingOrder(gate(session), at)).toBe(true);
+    });
+
+    it('shows a HISTORICAL working order at C<=R<T while refusing to cancel it', () => {
+      // Created at C, cancelled at T, cursor rewound to R strictly between them.
+      const session = cancelledAt(PT0, PT0 + 10 * MINUTE_MS);
+      const R = PT0 + 4 * MINUTE_MS;
+      // The line is TRUE about R: the order really was working then.
+      expect(visibleWorkingPendingOrder(session, R)?.orderId).toBe(OID);
+      // The durable order is terminal, so no detailed chip and no Cancel — and
+      // the released rewound semantics block the command in any case.
+      expect(hasDurableWorkingPendingOrder(session)).toBe(false);
+      expect(chipPendingOrder(session, R)).toBeNull();
+      expect(canCancelPendingOrder(gate(session, { rewound: true }), snap({ nowUtcMs: R }))).toBe(false);
+      expect(canCancelPendingOrder(gate(session), snap({ nowUtcMs: R }))).toBe(false);
+    });
+
+    it('removes the line once the cursor rewinds before CREATED', () => {
+      const session = withOrder(PT0 + 5 * MINUTE_MS, PT0);
+      expect(visibleWorkingPendingOrder(session, PT0 + 5 * MINUTE_MS - 1)).toBeNull();
+      expect(visibleWorkingPendingOrder(session, PT0 + 5 * MINUTE_MS)).not.toBeNull();
+    });
+
+    it('answers null for a null session rather than inventing an empty one', () => {
+      expect(hasDurableWorkingPendingOrder(null)).toBe(false);
+      expect(durableWorkingPendingOrder(null)).toBeNull();
+      expect(visibleWorkingPendingOrder(null, PT0)).toBeNull();
+      expect(chipPendingOrder(null, PT0)).toBeNull();
+      expect(canPlacePendingOrder(gate(null), snap())).toBe(false);
+      expect(canCancelPendingOrder(gate(null), snap())).toBe(false);
+    });
+  });
+
+  describe('placement eligibility', () => {
+    it('allows placement on a settled, flat, order-free active session at F', () => {
+      // `createBacktestSession` seeds F at the creation cursor, so this IS C == F.
+      const session = base(PT0);
+      expect(session.pendingOrderFrontierUtcMs).toBe(PT0);
+      expect(canPlacePendingOrder(gate(session), snap({ nowUtcMs: PT0 }))).toBe(true);
+    });
+
+    it('refuses a cursor BEHIND the durable frontier and allows one at or beyond it', () => {
+      const session = advancePendingOrderFrontier(base(PT0), PT0 + 10 * MINUTE_MS);
+      expect(canPlacePendingOrder(gate(session), snap({ nowUtcMs: PT0 + 10 * MINUTE_MS - 1 }))).toBe(false);
+      expect(canPlacePendingOrder(gate(session), snap({ nowUtcMs: PT0 + 10 * MINUTE_MS }))).toBe(true);
+      expect(canPlacePendingOrder(gate(session), snap({ nowUtcMs: PT0 + 11 * MINUTE_MS }))).toBe(true);
+    });
+
+    it('refuses a SECOND working order, an open position and a completed session', () => {
+      expect(canPlacePendingOrder(gate(withOrder(PT0)), snap())).toBe(false);
+      const open = appendBacktestAction(base(PT0), {
+        actionVersion: 1, actionId: 'cccccccc-3333-4333-8333-333333333333',
+        tradeId: 'dddddddd-4444-4444-8444-444444444444', sessionId: PSID, sequence: 1,
+        kind: 'entry', side: 'long', quantity: 1, initialStopPrice: null, clientCreatedAt: PISO,
+        fill: {
+          decisionUtcMs: PT0, sourceBarStartUtcMs: PT0 - MINUTE_MS, sourceBarCloseUtcMs: PT0,
+          price: 20000, basis: 'revealed_1m_close',
+        },
+      }, progressAt(PT0), PISO);
+      expect(canPlacePendingOrder(gate(open), snap())).toBe(false);
+      expect(canPlacePendingOrder(gate({ ...base(PT0), status: 'completed' }), snap())).toBe(false);
+    });
+
+    it('refuses an unsettled runtime, a held barrier, a rewind, pending and safety block', () => {
+      const session = base(PT0);
+      const refused: Array<[string, boolean]> = [
+        ['loading', canPlacePendingOrder(gate(session), snap({ loading: true }))],
+        ['importing', canPlacePendingOrder(gate(session), snap({ importing: true }))],
+        ['error', canPlacePendingOrder(gate(session), snap({ error: 'x' }))],
+        ['barrier', canPlacePendingOrder(gate(session), snap({ canonicalBarrier: 'action' }))],
+        ['fill barrier', canPlacePendingOrder(gate(session), snap({ canonicalBarrier: 'pending_fill' }))],
+        ['series', canPlacePendingOrder(gate(session), snap({ series: { ...PSERIES, root: 'ES' } }))],
+        ['rewound', canPlacePendingOrder(gate(session, { rewound: true }), snap())],
+        ['pending', canPlacePendingOrder(gate(session, { pending: true }), snap())],
+        ['blocked', canPlacePendingOrder(gate(session, { safetyBlocked: true }), snap())],
+      ];
+      expect(refused.filter(([, allowed]) => allowed)).toEqual([]);
+    });
+  });
+
+  describe('cancel eligibility', () => {
+    it('allows cancel for a durable order the cursor can see', () => {
+      expect(canCancelPendingOrder(gate(withOrder(PT0)), snap({ nowUtcMs: PT0 }))).toBe(true);
+    });
+
+    it('refuses when nothing is working, when rewound, and under every runtime gate', () => {
+      const session = withOrder(PT0);
+      expect(canCancelPendingOrder(gate(base(PT0)), snap())).toBe(false);
+      const refused: Array<[string, boolean]> = [
+        ['rewound', canCancelPendingOrder(gate(session, { rewound: true }), snap())],
+        ['pending', canCancelPendingOrder(gate(session, { pending: true }), snap())],
+        ['blocked', canCancelPendingOrder(gate(session, { safetyBlocked: true }), snap())],
+        ['barrier', canCancelPendingOrder(gate(session), snap({ canonicalBarrier: 'action' }))],
+        ['loading', canCancelPendingOrder(gate(session), snap({ loading: true }))],
+        ['series', canCancelPendingOrder(gate(session), snap({ series: { ...PSERIES, root: 'ES' } }))],
+      ];
+      expect(refused.filter(([, allowed]) => allowed)).toEqual([]);
+    });
+
+    it('does NOT require the cursor to be at or beyond the frontier', () => {
+      // Cancel's own K > F case is the controller's certification problem, not a
+      // reason to hide the control: the user may always ask.
+      const session = withOrder(PT0);
+      expect(canCancelPendingOrder(gate(session), snap({ nowUtcMs: PT0 + 30 * MINUTE_MS }))).toBe(true);
+    });
+  });
+
+  describe('market-action withholding', () => {
+    it('withholds while ANY full-history order works, including a future one', () => {
+      expect(isPendingOrderBlockingMarketAction(withOrder(PT0))).toBe(true);
+      expect(isPendingOrderBlockingMarketAction(withOrder(PT0 + 5 * MINUTE_MS, PT0))).toBe(true);
+    });
+
+    it('stops withholding once the order is terminal, and never withholds without one', () => {
+      expect(isPendingOrderBlockingMarketAction(cancelledAt(PT0, PT0))).toBe(false);
+      expect(isPendingOrderBlockingMarketAction(base(PT0))).toBe(false);
+      expect(isPendingOrderBlockingMarketAction(null)).toBe(false);
+    });
   });
 });

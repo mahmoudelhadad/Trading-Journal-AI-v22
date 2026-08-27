@@ -13,20 +13,28 @@
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { appendBacktestAction, createBacktestSession, projectBacktestSession } from '@calculations/backtestSession.js';
+import {
+  appendBacktestAction, appendPendingOrderCreated, createBacktestSession, projectBacktestSession,
+} from '@calculations/backtestSession.js';
 import { ReplayContextMenu } from './ReplayContextMenu.js';
 import { roundPriceToTick } from '@calculations/replayWorkspace.js';
 import { getFuturesInstrument } from '@constants/futuresInstruments.js';
 import type { BacktestAction, BacktestSession } from '@apptypes/backtestSession.js';
 import type { ReplaySessionsState } from '@hooks/useReplaySessions.js';
+import type { PendingOrderType } from '@apptypes/pendingOrder.js';
 import type { ReplayWorkspaceContextRequest } from '@hooks/useReplayWorkspace.js';
 
 const SID = '11111111-1111-4111-8111-111111111111';
 const TID = '33333333-3333-4333-8333-333333333333';
 const T0 = 1_700_000_040_000;
 const ISO = '2026-08-14T12:00:00.000Z';
-/** Exact labels that must never appear in any state — pending orders are B2e. */
-const FORBIDDEN = ['Buy Limit', 'Sell Limit', 'Buy Stop', 'Sell Stop'];
+/**
+ * The four pending-order labels. Before B2e-d they were forbidden outright; they
+ * are now the four explicit commands, so this list is what the OMISSION cases
+ * assert the absence of rather than a permanent prohibition.
+ */
+const PENDING_LABELS = ['Buy Limit', 'Sell Limit', 'Buy Stop', 'Sell Stop'];
+const OID = 'bbbbbbbb-2222-4222-8222-222222222222';
 
 const baseSession = () => createBacktestSession({
   sessionId: SID, series: { root: 'NQ', expiryYear: 2026, expiryMonth: 9, timeframe: '1m' },
@@ -69,6 +77,7 @@ function stateFor(session: BacktestSession | null, overrides: Partial<ReplaySess
     createCurrentSession: vi.fn(async () => {}), selectSession: vi.fn(async () => {}),
     leaveSession: vi.fn(async () => {}), enter: vi.fn(async () => {}), exit: vi.fn(async () => {}),
     complete: vi.fn(async () => {}), recover: vi.fn(async () => {}),
+    placePendingOrder: vi.fn(async () => {}), cancelPendingOrder: vi.fn(async () => {}),
     ...overrides,
   };
 }
@@ -81,6 +90,8 @@ interface MenuOptions {
   quantity?: string;
   stop?: string;
   priceText?: string | null;
+  placementPrice?: number | null;
+  placementEnabled?: boolean;
   onUseAsInitialStop?: (price: number) => void;
   onGoToBar?: (barStartUtcMs: number) => void;
   onClose?: () => void;
@@ -89,6 +100,7 @@ interface MenuOptions {
 async function render(options: MenuOptions = {}) {
   const {
     sessions = stateFor(FLAT), quantity = '1', stop = '', priceText = '20000.25',
+    placementPrice = null, placementEnabled = false,
     onUseAsInitialStop = () => {}, onGoToBar = () => {}, onClose = () => {},
   } = options;
   const request: ReplayWorkspaceContextRequest = {
@@ -101,6 +113,7 @@ async function render(options: MenuOptions = {}) {
   await act(async () => {
     root.render(<ReplayContextMenu request={request} sessions={sessions}
       orderQuantityText={quantity} initialStopText={stop} priceText={priceText}
+      placementPrice={placementPrice} placementEnabled={placementEnabled}
       onUseAsInitialStop={onUseAsInitialStop} onGoToBar={onGoToBar} onClose={onClose} />);
   });
   return { container };
@@ -193,7 +206,14 @@ describe('ReplayContextMenu — item matrix', () => {
     expect(labels(none.container).some((label) => label.includes('as Initial Stop'))).toBe(false);
   });
 
-  it('never renders a pending-order label in any state', async () => {
+  /*
+   * B2e-d SUPERSEDES the released "no pending-order label, ever" rule. What that
+   * rule protected is preserved and re-pinned in the B2e-d group below: nothing
+   * about an order is inferred, and the four types are OMITTED — never shown
+   * disabled — whenever placement is unavailable. Kept here is the half that did
+   * not change: a state that cannot place shows no pending-order label at all.
+   */
+  it('renders no pending-order label from any state that cannot place one', async () => {
     const states = [
       stateFor(FLAT), stateFor(OPEN_LONG), stateFor(OPEN_SHORT), stateFor(null),
       stateFor(OPEN_LONG, { pending: true }), stateFor(OPEN_LONG, { safetyBlocked: true }),
@@ -201,8 +221,8 @@ describe('ReplayContextMenu — item matrix', () => {
     ];
     for (const sessions of states) {
       for (const request of [{}, { price: null }, { barStartUtcMs: null }]) {
-        const { container } = await render({ sessions, request });
-        for (const forbidden of FORBIDDEN) {
+        const { container } = await render({ sessions, request, placementEnabled: false });
+        for (const forbidden of PENDING_LABELS) {
           expect(labels(container), forbidden).not.toContain(forbidden);
           expect(container.textContent, forbidden).not.toContain(forbidden);
         }
@@ -414,5 +434,99 @@ describe('ReplayContextMenu — dismissal and position', () => {
     const clamped = offscreen.container.querySelector<HTMLElement>('[role="menu"]')!;
     expect(Number(clamped.style.left.replace('px', ''))).toBeLessThanOrEqual(window.innerWidth);
     expect(Number(clamped.style.top.replace('px', ''))).toBeLessThanOrEqual(window.innerHeight);
+  });
+});
+
+/**
+ * B2e-d — the four explicit placement commands.
+ *
+ * This group SUPERSEDES the B2d rule that no pending-order label may ever
+ * appear. What survives from it, and is re-pinned below, is the reason that rule
+ * existed: nothing about an order may be INFERRED. The user names the type; the
+ * menu never derives it from the market.
+ */
+describe('ReplayContextMenu — B2e-d pending-order placement', () => {
+  const ENABLED = { placementPrice: 20000.25, placementEnabled: true };
+
+  it('offers exactly the four explicit types, each at the normalized price', async () => {
+    const { container } = await render({ ...ENABLED });
+    expect(labels(container).filter((label) => /Limit|Stop @/.test(label))).toEqual([
+      'Buy Limit @ 20000.25', 'Sell Limit @ 20000.25',
+      'Buy Stop @ 20000.25', 'Sell Stop @ 20000.25',
+    ]);
+  });
+
+  it('never infers the type from the market, so both sides offer both kinds', async () => {
+    // Same click, same everything. A menu that compared the price with the last
+    // revealed close would have to drop two of these four.
+    const above = await render({ ...ENABLED, placementPrice: 99999 });
+    const below = await render({ ...ENABLED, placementPrice: 1 });
+    for (const view of [above, below]) {
+      const offered = labels(view.container).filter((label) => /Limit|Stop @/.test(label));
+      expect(offered).toHaveLength(4);
+    }
+  });
+
+  it('submits the type, the NORMALIZED price and the SHARED workspace quantity', async () => {
+    const sessions = stateFor(FLAT);
+    const cases: Array<[string, PendingOrderType]> = [
+      ['Buy Limit @ 20000.25', 'buy_limit'], ['Sell Limit @ 20000.25', 'sell_limit'],
+      ['Buy Stop @ 20000.25', 'buy_stop'], ['Sell Stop @ 20000.25', 'sell_stop'],
+    ];
+    for (const [label, type] of cases) {
+      (sessions.placePendingOrder as ReturnType<typeof vi.fn>).mockClear();
+      // The click resolved 20000.2649; the menu carries the tick-normalized value.
+      const { container } = await render({
+        sessions, quantity: '4', placementEnabled: true, placementPrice: 20000.25,
+      });
+      await click(item(container, label)!);
+      expect(sessions.placePendingOrder).toHaveBeenCalledWith(type, 20000.25, 4);
+    }
+  });
+
+  it('passes NO order identity, cursor, side or event from the surface', async () => {
+    const sessions = stateFor(FLAT);
+    const { container } = await render({ sessions, quantity: '1', ...ENABLED });
+    await click(item(container, 'Buy Limit @ 20000.25')!);
+    const call = (sessions.placePendingOrder as ReturnType<typeof vi.fn>).mock.calls[0];
+    expect(call).toHaveLength(3);
+    expect(call.every((argument) => typeof argument === 'string' || typeof argument === 'number')).toBe(true);
+  });
+
+  it('OMITS the four items — never disables them — while placement is unavailable', async () => {
+    const unavailable = [
+      { placementEnabled: false, placementPrice: 20000.25 },
+      { placementEnabled: true, placementPrice: null },
+    ];
+    for (const options of unavailable) {
+      const { container } = await render(options);
+      expect(labels(container).some((label) => /Limit|Stop @/.test(label))).toBe(false);
+      expect(container.querySelectorAll('button[disabled]')).toHaveLength(0);
+    }
+  });
+
+  it('omits them for an unparseable shared quantity, adding no quantity of its own', async () => {
+    for (const quantity of ['', '0', '-1', '1.5', 'x']) {
+      const { container } = await render({ quantity, ...ENABLED });
+      expect(labels(container).some((label) => /Limit|Stop @/.test(label))).toBe(false);
+    }
+  });
+
+  it('withholds Market entries and Scale In while a pending order works', async () => {
+    const working = appendPendingOrderCreated(FLAT,
+      { orderId: OID, type: 'buy_limit', price: 20000.25, quantity: 1 },
+      { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, ISO);
+    const { container } = await render({ sessions: stateFor(working), ...ENABLED });
+    const offered = labels(container);
+    expect(offered).not.toContain('Buy Market');
+    expect(offered).not.toContain('Sell Market');
+    // Placement is withheld too, but by `placementEnabled` upstream — the menu
+    // restates no eligibility rule of its own.
+    expect(offered).toContain('Copy Price');
+  });
+
+  it('leaves Exit All reachable for an open position, pending order or not', async () => {
+    const { container } = await render({ sessions: stateFor(OPEN_LONG), ...ENABLED });
+    expect(labels(container)).toContain('Exit All at Market');
   });
 });

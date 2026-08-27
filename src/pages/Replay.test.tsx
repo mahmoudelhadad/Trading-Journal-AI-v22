@@ -27,6 +27,10 @@ import type { HistoricalBar } from '@apptypes/marketData.js';
 import type { ReplayPriceScaleMode } from '@calculations/replayScaleDisplay.js';
 import { getFuturesInstrument } from '@constants/futuresInstruments.js';
 import type { ReplaySnapshot } from '@apptypes/replay.js';
+import {
+  appendPendingOrderCreated, createBacktestSession, projectBacktestSession,
+} from '@calculations/backtestSession.js';
+import type { BacktestSession } from '@apptypes/backtestSession.js';
 import type { ReplaySessionsState } from '@hooks/useReplaySessions.js';
 
 const chartMocks = vi.hoisted(() => {
@@ -146,9 +150,15 @@ function actionsOf(): ReplayPageProps['actions'] {
   };
 }
 
-/** Only the fields the page actually reads: identity, series and status. */
+/**
+ * Only the fields the page actually reads: identity, series, status — and, since
+ * B2e-d, the canonical order history and certification frontier the pending-order
+ * derivations project. An empty `orderEvents` array is the honest stand-in for a
+ * session that never placed an order; omitting it would make this stub
+ * structurally unlike every session the repository can produce.
+ */
 const sessionStub = (sessionId: string) => ({
-  sessionId, status: 'active',
+  sessionId, status: 'active', actions: [], orderEvents: [], pendingOrderFrontierUtcMs: 0,
   series: { root: 'NQ', expiryYear: 2016, expiryMonth: 3, timeframe: '1m' },
 }) as unknown as ReplaySessionsState['activeSession'];
 
@@ -159,6 +169,7 @@ function sessionsOf(overrides: Partial<ReplaySessionsState> = {}): ReplaySession
     createCurrentSession: vi.fn(async () => {}), selectSession: vi.fn(async () => {}),
     leaveSession: vi.fn(async () => {}), enter: vi.fn(async () => {}), exit: vi.fn(async () => {}),
     complete: vi.fn(async () => {}), recover: vi.fn(async () => {}),
+    placePendingOrder: vi.fn(async () => {}), cancelPendingOrder: vi.fn(async () => {}),
     ...overrides,
   };
 }
@@ -2831,5 +2842,151 @@ describe('ReplayPage — UX-5C-b status line', () => {
   it('leaves the Quick Trade last-revealed-close readout in place', async () => {
     const { container } = await render({ snapshot: snapshotOf({ bars: ohlcBars() }) });
     expect(container.textContent).toContain('Last revealed close');
+  });
+});
+
+/**
+ * B2e-d — the pending-order composition boundary.
+ *
+ * The page owns no pending-order rule. It supplies the durable session and the
+ * runtime snapshot, and the pure derivations decide the rest — which is what
+ * these prove end to end, through the REAL chart against the mocked library.
+ */
+describe('ReplayPage — B2e-d pending-order composition', () => {
+  const PSID = 'aaaaaaaa-1111-4111-8111-111111111111';
+  const OID = 'bbbbbbbb-2222-4222-8222-222222222222';
+  const PISO = '2016-03-01T00:00:00.000Z';
+  const PSERIES = { root: 'NQ' as const, expiryYear: 2016, expiryMonth: 3, timeframe: '1m' as const };
+  const progressAt = (cursorUtcMs: number) => ({ cursorUtcMs, displayTimeframe: '1m' as const, speed: 1 as const });
+
+  const plain = (sessionId = PSID, series = PSERIES) => createBacktestSession({
+    sessionId, series, progress: progressAt(T0), createdAt: PISO,
+  });
+  const working = (createdAt = T0, type: 'buy_limit' | 'sell_stop' = 'buy_limit', sessionId = PSID) =>
+    appendPendingOrderCreated(plain(sessionId), { orderId: OID, type, price: 20000.25, quantity: 2 },
+      progressAt(createdAt), PISO);
+
+  const sessionsWith = (session: BacktestSession, cursorUtcMs: number) => sessionsOf({
+    sessions: [session], activeSession: session,
+    projection: projectBacktestSession(session, cursorUtcMs),
+  });
+
+  const pendingLines = () => chartMocks.series.createPriceLine.mock.calls
+    .map((call) => (call[0] ?? {}) as { title?: string; price?: number })
+    .filter((options) => /LIMIT|STOP \d/.test(options.title ?? ''));
+
+  it('draws the working line with the type and the ABSOLUTE price, and the chip beside it', async () => {
+    const { container } = await render({
+      snapshot: snapshotOf({ nowUtcMs: T0 + MINUTE, series: PSERIES }),
+      sessions: sessionsWith(working(), T0 + MINUTE),
+    });
+    expect(pendingLines()).toHaveLength(1);
+    expect(pendingLines()[0]).toMatchObject({ title: 'BUY LIMIT 20000.25', price: 20000.25 });
+    const chip = container.querySelector('[data-replay-pending-order]');
+    expect(chip?.textContent).toContain('BUY LIMIT');
+    expect(chip?.textContent).toContain('2 @ 20000.25');
+  });
+
+  it('restores the line and the chip from durable events alone, as a refresh would', async () => {
+    // No local placement ever happened in this render: the stored session IS the
+    // whole input, which is exactly the hydration case.
+    const { container } = await render({
+      snapshot: snapshotOf({ nowUtcMs: T0 + 5 * MINUTE, series: PSERIES }),
+      sessions: sessionsWith(working(T0, 'sell_stop'), T0 + 5 * MINUTE),
+    });
+    expect(pendingLines()[0]).toMatchObject({ title: 'SELL STOP 20000.25' });
+    expect(container.querySelector('[data-replay-pending-order]')).not.toBeNull();
+  });
+
+  it('shows NO line, NO chip and NO Cancel for an order created ahead of the cursor', async () => {
+    const ahead = working(T0 + 20 * MINUTE);
+    const { container } = await render({
+      snapshot: snapshotOf({ nowUtcMs: T0 + MINUTE, series: PSERIES }),
+      sessions: sessionsWith(ahead, T0 + MINUTE),
+    });
+    expect(pendingLines()).toHaveLength(0);
+    expect(container.querySelector('[data-replay-pending-order]')).toBeNull();
+    expect(container.textContent).not.toContain('Cancel Order');
+    // It still withholds Market entry, because the repository would refuse one.
+    const buy = Array.from(container.querySelectorAll('button')).find((item) => item.textContent === 'BUY MARKET');
+    expect(buy!.disabled).toBe(true);
+  });
+
+  it('removes the line when the cursor rewinds before CREATED and restores it going forward', async () => {
+    const session = working(T0 + 5 * MINUTE);
+    const view = await render({
+      snapshot: snapshotOf({ nowUtcMs: T0 + 5 * MINUTE, series: PSERIES }),
+      sessions: sessionsWith(session, T0 + 5 * MINUTE),
+    });
+    expect(pendingLines()).toHaveLength(1);
+    chartMocks.series.removePriceLine.mockClear();
+
+    await view.rerender({
+      snapshot: snapshotOf({ nowUtcMs: T0 + 4 * MINUTE, series: PSERIES }),
+      sessions: sessionsWith(session, T0 + 4 * MINUTE),
+    });
+    expect(chartMocks.series.removePriceLine).toHaveBeenCalledTimes(1);
+
+    await view.rerender({
+      snapshot: snapshotOf({ nowUtcMs: T0 + 6 * MINUTE, series: PSERIES }),
+      sessions: sessionsWith(session, T0 + 6 * MINUTE),
+    });
+    expect(pendingLines()).toHaveLength(2);            // recreated, never duplicated
+  });
+
+  it('removes the line when the session is left or another one is selected', async () => {
+    const view = await render({
+      snapshot: snapshotOf({ nowUtcMs: T0 + MINUTE, series: PSERIES }),
+      sessions: sessionsWith(working(), T0 + MINUTE),
+    });
+    expect(pendingLines()).toHaveLength(1);
+    chartMocks.series.removePriceLine.mockClear();
+
+    await view.rerender({ sessions: sessionsOf() });    // left the session
+    expect(chartMocks.series.removePriceLine).toHaveBeenCalled();
+
+    // A different session with no order of its own draws nothing.
+    const other = plain('cccccccc-3333-4333-8333-333333333333');
+    chartMocks.series.createPriceLine.mockClear();
+    await view.rerender({ sessions: sessionsWith(other, T0 + MINUTE) });
+    expect(pendingLines()).toHaveLength(0);
+  });
+
+  it('removes the line when the runtime series stops matching the session', async () => {
+    const view = await render({
+      snapshot: snapshotOf({ nowUtcMs: T0 + MINUTE, series: PSERIES }),
+      sessions: sessionsWith(working(), T0 + MINUTE),
+    });
+    expect(pendingLines()).toHaveLength(1);
+    chartMocks.series.removePriceLine.mockClear();
+    await view.rerender({ snapshot: snapshotOf({ nowUtcMs: T0 + MINUTE, series: { ...PSERIES, root: 'ES' } }) });
+    expect(chartMocks.series.removePriceLine).toHaveBeenCalled();
+  });
+
+  it('offers the four placement commands at the TICK-NORMALIZED right-clicked price', async () => {
+    // The mocked `coordinateToPrice` answers 20000.5, already on the NQ lattice.
+    const { container } = await render({
+      snapshot: snapshotOf({ nowUtcMs: T0 + MINUTE, series: PSERIES }),
+      sessions: sessionsWith(plain(), T0 + MINUTE),
+    });
+    await rightClickChart();
+    const labels = Array.from(container.querySelectorAll('[role="menuitem"]'))
+      .map((item) => item.textContent?.trim() ?? '');
+    expect(labels).toContain('Buy Limit @ 20000.5');
+    expect(labels).toContain('Sell Limit @ 20000.5');
+    expect(labels).toContain('Buy Stop @ 20000.5');
+    expect(labels).toContain('Sell Stop @ 20000.5');
+  });
+
+  it('withholds those commands once an order works, without hiding Copy Price', async () => {
+    const { container } = await render({
+      snapshot: snapshotOf({ nowUtcMs: T0 + MINUTE, series: PSERIES }),
+      sessions: sessionsWith(working(), T0 + MINUTE),
+    });
+    await rightClickChart();
+    const labels = Array.from(container.querySelectorAll('[role="menuitem"]'))
+      .map((item) => item.textContent?.trim() ?? '');
+    expect(labels.some((label) => /Limit @|Stop @/.test(label))).toBe(false);
+    expect(labels).toContain('Copy Price');
   });
 });

@@ -1,7 +1,12 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
-import { isTradingMutationDisabled, parseEntryIntent, parseOrderQuantity } from '@calculations/replayWorkspace.js';
-import { submitReplayEntryIntent, submitReplayExitAllIntent } from './ReplayTradingPanel.js';
+import {
+  isPendingOrderBlockingMarketAction, isTradingMutationDisabled, parseEntryIntent, parseOrderQuantity,
+} from '@calculations/replayWorkspace.js';
+import {
+  submitReplayEntryIntent, submitReplayExitAllIntent, submitReplayPendingOrderIntent,
+} from './ReplayTradingPanel.js';
 import { COLORS as C } from '@constants/lists.js';
+import type { PendingOrderType } from '@apptypes/pendingOrder.js';
 import type { ReplayWorkspaceContextRequest } from '@hooks/useReplayWorkspace.js';
 import type { ReplaySessionsState } from '@hooks/useReplaySessions.js';
 
@@ -15,9 +20,18 @@ import type { ReplaySessionsState } from '@hooks/useReplaySessions.js';
  * already computed by the chart's own scales (Phase 3).
  *
  * ── SAFETY BOUNDARIES ──────────────────────────────────────────
- * 1. NO PENDING ORDERS. Buy/Sell Limit and Buy/Sell Stop do not exist here in
- *    any form, not even disabled — replay has no order book, no trigger
- *    evaluation and no gap-fill semantics.
+ * 1. B2e-d — PENDING ORDERS ARE FOUR EXPLICIT COMMANDS, NEVER AN INFERENCE.
+ *    Buy Limit, Sell Limit, Buy Stop and Sell Stop are separate items and the
+ *    user picks one. The menu deliberately does NOT compare the clicked price
+ *    with the last revealed close to decide "limit or stop": that close is
+ *    advisory, it is not a live quote, and letting it choose an order TYPE would
+ *    quietly make an advisory readout into execution authority. A user who wants
+ *    a buy stop below the market gets one.
+ *
+ *    The price these items carry is the TICK-NORMALIZED chart price, resolved by
+ *    the chart's own scales from the native right-click and normalized by the
+ *    page. The repository remains the validation authority; normalizing first
+ *    only stops an off-lattice click from becoming a guaranteed rejection.
  * 2. THE CLICKED PRICE IS NEVER AN EXECUTION PRICE. Market actions submit the
  *    shared workspace quantity and, while flat, the shared stop text; while open
  *    they inherit the aggregate's immutable stop. The clicked price reaches
@@ -41,6 +55,18 @@ export interface ReplayContextMenuProps {
   priceText: string | null;
   /** Writes tick-normalized FORM TEXT. Never executes. */
   onUseAsInitialStop: (price: number) => void;
+  /**
+   * B2e-d — the TICK-NORMALIZED placement candidate, or null when the click
+   * resolved no price. Unlike `priceText` this is the numeric value the command
+   * carries, not a label; the two come from the same normalization.
+   */
+  placementPrice: number | null;
+  /**
+   * B2e-d — the composed placement gate: session, runtime, frontier, flat and
+   * working-order authority, all decided by `canPlacePendingOrder`. This
+   * component restates none of it.
+   */
+  placementEnabled: boolean;
   /** Navigates through the released runtime Go-To authority. */
   onGoToBar: (barStartUtcMs: number) => void;
   onClose: () => void;
@@ -59,9 +85,19 @@ const ITEM: CSSProperties = {
 
 const VIEWPORT_MARGIN = 4;
 
+/**
+ * The four commands, in the frozen order. A `Record` would not preserve an
+ * intended order as legibly, and side is never a separate item: it is carried by
+ * the type, exactly as `pendingOrderSide` derives it in the domain.
+ */
+const PENDING_ITEMS: ReadonlyArray<readonly [PendingOrderType, string]> = [
+  ['buy_limit', 'Buy Limit'], ['sell_limit', 'Sell Limit'],
+  ['buy_stop', 'Buy Stop'], ['sell_stop', 'Sell Stop'],
+];
+
 export function ReplayContextMenu({
   request, sessions, orderQuantityText, initialStopText, priceText,
-  onUseAsInitialStop, onGoToBar, onClose,
+  placementPrice, placementEnabled, onUseAsInitialStop, onGoToBar, onClose,
 }: ReplayContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
   const [position, setPosition] = useState({ left: request.clientX, top: request.clientY });
@@ -101,6 +137,9 @@ export function ReplayContextMenu({
   const mutationDisabled = isTradingMutationDisabled(sessions);
   const entryIntent = parseEntryIntent(orderQuantityText, initialStopText);
   const scaleQuantity = parseOrderQuantity(orderQuantityText);
+  // B2e-d — a working pending order withholds MARKET entries only. Exit is
+  // untouched, exactly as in the detailed panel.
+  const pendingBlocks = isPendingOrderBlockingMarketAction(sessions.activeSession);
 
   const run = (action: () => void) => { action(); onClose(); };
 
@@ -124,7 +163,27 @@ export function ReplayContextMenu({
 
   const items: Array<{ key: string; label: string; onSelect: () => void }> = [];
 
-  if (!mutationDisabled) {
+  /*
+   * B2e-d — the four explicit placement commands.
+   *
+   * OMITTED rather than disabled while unavailable, exactly like the execution
+   * items above them, so a blocked state never looks momentarily actionable.
+   * They share the workspace quantity with every other surface; no
+   * pending-specific quantity exists.
+   */
+  if (placementEnabled && placementPrice !== null && scaleQuantity !== null) {
+    const price = placementPrice;
+    const quantity = scaleQuantity;
+    const priceLabel = String(price);
+    for (const [type, label] of PENDING_ITEMS) {
+      items.push({
+        key: type, label: `${label} @ ${priceLabel}`,
+        onSelect: () => run(() => { void submitReplayPendingOrderIntent(sessions, type, price, quantity); }),
+      });
+    }
+  }
+
+  if (!mutationDisabled && !pendingBlocks) {
     if (open === null) {
       items.push({
         key: 'buy', label: 'Buy Market',

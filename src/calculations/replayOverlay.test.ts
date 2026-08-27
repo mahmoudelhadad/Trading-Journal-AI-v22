@@ -12,14 +12,16 @@
  */
 import { describe, expect, it } from 'vitest';
 import {
-  appendBacktestAction, createBacktestSession, projectBacktestSession,
+  appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated,
+  createBacktestSession, projectBacktestSession,
   sameSessionSeries, validateExecutionFill,
 } from './backtestSession.js';
 import { REPLAY_TIMEFRAME_MS, deriveReplayBars } from './htfDerivation.js';
 import {
-  EMPTY_OVERLAY, deriveReplayOverlay, markerAnchorUtcMs, resolveOverlayEligibility,
+  EMPTY_OVERLAY, derivePendingOrderLine, deriveReplayOverlay, markerAnchorUtcMs, resolveOverlayEligibility,
   type OverlayEligibility,
 } from './replayOverlay.js';
+import type { PendingOrderType } from '@apptypes/pendingOrder.js';
 import { MINUTE_MS, type HistoricalBar } from '@apptypes/marketData.js';
 import type {
   BacktestAction, BacktestSession, BacktestSessionProjection, BacktestSessionSeries, ExecutionFill,
@@ -491,5 +493,97 @@ describe('deriveReplayOverlay — basis and stop lines', () => {
       { kind: 'stop', price: 19995 },
     ]);
     expect(overlay.lines.some((line) => line.price === 12345)).toBe(false);
+  });
+});
+
+/**
+ * B2e-d — the working pending-order line.
+ *
+ * Derived, never stored: an absent line is simply this function's answer, which
+ * is what makes rewind, session switch and series mismatch need no teardown.
+ */
+describe('B2e-d derivePendingOrderLine', () => {
+  const OID = 'bbbbbbbb-2222-4222-8222-222222222222';
+  const OID2 = 'eeeeeeee-6666-4666-8666-666666666666';
+  const progressAt = (cursorUtcMs: number) => ({ cursorUtcMs, displayTimeframe: '1m' as const, speed: 1 as const });
+  const plain = (cursorUtcMs = T0) => createBacktestSession({
+    sessionId: SID, series: SERIES, progress: progressAt(cursorUtcMs), createdAt: ISO,
+  });
+  const placed = (
+    type: PendingOrderType, price: number, quantity = 1, createdAt = T0, orderId = OID,
+  ) => appendPendingOrderCreated(plain(createdAt), { orderId, type, price, quantity }, progressAt(createdAt), ISO);
+
+  it('names each of the four types and carries the ABSOLUTE price in the title', () => {
+    const cases: Array<[PendingOrderType, string, 'buy' | 'sell']> = [
+      ['buy_limit', 'BUY LIMIT 20000.25', 'buy'],
+      ['sell_limit', 'SELL LIMIT 20000.25', 'sell'],
+      ['buy_stop', 'BUY STOP 20000.25', 'buy'],
+      ['sell_stop', 'SELL STOP 20000.25', 'sell'],
+    ];
+    for (const [type, title, side] of cases) {
+      const line = derivePendingOrderLine(ELIGIBLE, placed(type, 20000.25), T0);
+      expect(line).toEqual({ orderId: OID, type, side, price: 20000.25, quantity: 1, title });
+    }
+  });
+
+  it('states the price as itself, whatever a relative price scale would show', () => {
+    // The title is built from the canonical price alone. No percentage, no
+    // indexed value, no formatter and no scale mode can reach it.
+    const line = derivePendingOrderLine(ELIGIBLE, placed('sell_stop', 19875.5, 3), T0);
+    expect(line?.title).toBe('SELL STOP 19875.5');
+    expect(line?.title).toContain(String(19875.5));
+    expect(line?.quantity).toBe(3);
+  });
+
+  it('draws nothing before CREATED and restores the line at and after it', () => {
+    const session = placed('buy_limit', 20000.25, 1, T0 + 5 * MINUTE_MS);
+    expect(derivePendingOrderLine(ELIGIBLE, session, T0 + 5 * MINUTE_MS - 1)).toBeNull();
+    expect(derivePendingOrderLine(ELIGIBLE, session, T0 + 5 * MINUTE_MS)?.orderId).toBe(OID);
+    expect(derivePendingOrderLine(ELIGIBLE, session, T0 + 30 * MINUTE_MS)?.orderId).toBe(OID);
+  });
+
+  it('drops the line on a terminal event, and keeps it for a cursor before that event', () => {
+    const working = placed('buy_limit', 20000.25);
+    const cancelled = appendPendingOrderCancelled(
+      { ...working, pendingOrderFrontierUtcMs: T0 + 10 * MINUTE_MS },
+      OID, progressAt(T0 + 10 * MINUTE_MS), ISO);
+    expect(derivePendingOrderLine(ELIGIBLE, cancelled, T0 + 10 * MINUTE_MS)).toBeNull();
+    // A rewind to an instant the order was genuinely working still shows it.
+    expect(derivePendingOrderLine(ELIGIBLE, cancelled, T0 + 4 * MINUTE_MS)?.orderId).toBe(OID);
+  });
+
+  it('draws nothing for an ineligible overlay or a null session', () => {
+    expect(derivePendingOrderLine(INELIGIBLE, placed('buy_limit', 20000.25), T0)).toBeNull();
+    expect(derivePendingOrderLine(ELIGIBLE, null, T0)).toBeNull();
+  });
+
+  it('inherits the released eligibility, so a series mismatch removes the line', () => {
+    const session = placed('buy_limit', 20000.25);
+    const other: ReplaySnapshot = {
+      series: { ...SERIES, root: 'ES' }, nowUtcMs: T0, speed: 1, timeframe: '1m', playState: 'paused',
+      bars: [{ t: T0 - MINUTE_MS, o: 1, h: 1, l: 1, c: 1, v: 1 }],
+      availability: { available: true }, coverageStartUtcMs: null, coverageEndUtcMs: null,
+      loading: false, importing: false, error: null, canonicalBarrier: null,
+    };
+    expect(derivePendingOrderLine(resolveOverlayEligibility(session, other), session, T0)).toBeNull();
+    expect(derivePendingOrderLine(
+      resolveOverlayEligibility(session, { ...other, series: SERIES }), session, T0)?.orderId).toBe(OID);
+  });
+
+  it('returns ONE line, never a collection, so the chart cannot draw two', () => {
+    const line = derivePendingOrderLine(ELIGIBLE, placed('buy_limit', 20000.25, 1, T0, OID2), T0);
+    expect(line).not.toBeNull();
+    expect(Array.isArray(line)).toBe(false);
+    expect(line?.orderId).toBe(OID2);
+  });
+
+  it('is independent of the execution overlay, which gains no pending line', () => {
+    const session = placed('buy_limit', 20000.25);
+    const projection = projectBacktestSession(session, ALL);
+    const overlay = deriveReplayOverlay(ELIGIBLE, projection, '1m', new Set([T0]));
+    // A working order is not a position: no AVG, no STOP, no marker.
+    expect(overlay.lines).toEqual([]);
+    expect(overlay.markers).toEqual([]);
+    expect(overlay).not.toHaveProperty('pendingLine');
   });
 });

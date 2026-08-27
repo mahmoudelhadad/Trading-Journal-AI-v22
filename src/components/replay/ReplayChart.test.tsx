@@ -23,7 +23,10 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ReplayChart, type ReplayChartContextRequest, type ReplayChartProps } from './ReplayChart.js';
-import { EMPTY_OVERLAY, type MarkerClass, type OverlayMarker, type ReplayOverlay } from '@calculations/replayOverlay.js';
+import {
+  EMPTY_OVERLAY, type MarkerClass, type OverlayMarker, type PendingOrderLine, type ReplayOverlay,
+} from '@calculations/replayOverlay.js';
+import { resolveReplayScaleDisplay } from '@calculations/replayScaleDisplay.js';
 import type { HistoricalBar } from '@apptypes/marketData.js';
 import type { ReplayCandleAppearance } from '@calculations/replayAppearance.js';
 import type { ReplayScaleDisplay } from '@calculations/replayScaleDisplay.js';
@@ -470,7 +473,13 @@ describe('ReplayChart — B2d Phase 3 price-line reconciliation', () => {
     expect(chartMocks.createPriceLine.mock.calls[0][0]).toMatchObject({ title: 'AVG' });
   });
 
-  it('never holds more than two price lines across many overlay updates', async () => {
+  /*
+   * B2e-d note: this cap is about the EXECUTION overlay pair alone. A working
+   * pending order adds its own single line through a separate prop and a
+   * separate reconcile, pinned in the B2e-d group below; it does not widen this
+   * pair, and no overlay update can produce a third line here.
+   */
+  it('never holds more than two OVERLAY price lines across many overlay updates', async () => {
     const view = await render({ overlay: overlayOf([], basisAndStop(4810, 4790)) });
     for (const [basisPrice, stopPrice] of [[4811, 4791], [4812, 4792], [4813, 4793]]) {
       await view.rerender({ overlay: overlayOf([], basisAndStop(basisPrice, stopPrice)) });
@@ -1688,5 +1697,135 @@ describe('ReplayChart — instrument price format', () => {
     const before = lastMarkerArray();
     await view.rerender({ overlay, priceFormat: formatOf(0.5, 1) });
     expect(lastMarkerArray()).toEqual(before);
+  });
+});
+
+/**
+ * B2e-d — the working pending-order price line.
+ *
+ * Native `createPriceLine` only: no custom primitive, no drag, no pointer
+ * handler of its own. Exactly zero or one line exists at any moment.
+ */
+describe('ReplayChart — B2e-d working pending-order line', () => {
+  const pending = (overrides: Partial<PendingOrderLine> = {}): PendingOrderLine => ({
+    orderId: 'o1', type: 'buy_limit', side: 'buy', price: 20000.25, quantity: 2,
+    title: 'BUY LIMIT 20000.25', ...overrides,
+  });
+  const basisAndStop = (basisPrice: number, stopPrice: number): ReplayOverlay['lines'] =>
+    [{ kind: 'basis', price: basisPrice }, { kind: 'stop', price: stopPrice }];
+  const pendingCalls = () => chartMocks.createPriceLine.mock.calls
+    .map((call) => call[0] as { title: string; price: number; color: string })
+    .filter((options) => /LIMIT|STOP \d/.test(options.title));
+
+  it('draws nothing while no order is working', async () => {
+    const view = await render({ pendingLine: null });
+    await view.rerender({ bars: [bar(T0, 100), bar(T0 + 60_000, 200)] });
+    expect(chartMocks.createPriceLine).not.toHaveBeenCalled();
+  });
+
+  it('creates ONE native price line titled with the type and the absolute price', async () => {
+    await render({ pendingLine: pending() });
+    expect(chartMocks.createPriceLine).toHaveBeenCalledTimes(1);
+    expect(chartMocks.createPriceLine.mock.calls[0][0]).toMatchObject({
+      price: 20000.25, title: 'BUY LIMIT 20000.25', lineVisible: true, axisLabelVisible: true,
+    });
+  });
+
+  it('paints each of the four types in the released buy/sell language', async () => {
+    const cases: Array<[PendingOrderLine['type'], PendingOrderLine['side'], string, string]> = [
+      ['buy_limit', 'buy', 'BUY LIMIT 20000.25', '#22C55E'],
+      ['sell_limit', 'sell', 'SELL LIMIT 20000.25', '#EF4444'],
+      ['buy_stop', 'buy', 'BUY STOP 20000.25', '#22C55E'],
+      ['sell_stop', 'sell', 'SELL STOP 20000.25', '#EF4444'],
+    ];
+    for (const [type, side, title, color] of cases) {
+      chartMocks.createPriceLine.mockClear();
+      await render({ pendingLine: pending({ type, side, title }) });
+      expect(chartMocks.createPriceLine.mock.calls[0][0]).toMatchObject({ title, color });
+    }
+  });
+
+  it('keeps the ABSOLUTE price in the title under a relative price scale', async () => {
+    // The scale mode reaches `applyOptions` on the price scale and never the
+    // title, so a percentage axis cannot make the line stop stating its price.
+    await render({
+      pendingLine: pending({ price: 19875.5, title: 'SELL STOP 19875.5', type: 'sell_stop', side: 'sell' }),
+      scaleDisplay: resolveReplayScaleDisplay({ replayPriceScaleMode: 'percentage' }),
+    });
+    expect(chartMocks.createPriceLine.mock.calls[0][0]).toMatchObject({ title: 'SELL STOP 19875.5' });
+  });
+
+  it('holds EXACTLY ONE pending line across many updates of the same order', async () => {
+    const view = await render({ pendingLine: pending() });
+    for (const price of [20000.5, 20000.75, 20001]) {
+      await view.rerender({ pendingLine: pending({ price, title: `BUY LIMIT ${String(price)}` }) });
+    }
+    expect(pendingCalls()).toHaveLength(1);           // updated in place, never a second primitive
+    expect(chartMocks.removePriceLine).not.toHaveBeenCalled();
+  });
+
+  it('removes the line when the order fills, is cancelled, or rewinds out of view', async () => {
+    // Three user-visible reasons, ONE code path: the derivation answers null.
+    for (let occurrence = 0; occurrence < 3; occurrence += 1) {
+      chartMocks.createPriceLine.mockClear(); chartMocks.removePriceLine.mockClear();
+      const view = await render({ pendingLine: pending() });
+      // Filled, cancelled and rewound-before-CREATED all arrive identically.
+      // There is no per-reason teardown path, which is why one case cannot rot.
+      await view.rerender({ pendingLine: null });
+      expect(chartMocks.removePriceLine).toHaveBeenCalledTimes(1);
+      expect(chartMocks.removePriceLine.mock.calls[0][0]).toMatchObject({ title: 'BUY LIMIT 20000.25' });
+    }
+  });
+
+  it('restores the line when the cursor moves forward through CREATED again', async () => {
+    const view = await render({ pendingLine: null });
+    await view.rerender({ pendingLine: pending() });
+    await view.rerender({ pendingLine: null });
+    await view.rerender({ pendingLine: pending() });
+    expect(pendingCalls()).toHaveLength(2);
+    expect(chartMocks.removePriceLine).toHaveBeenCalledTimes(1);
+  });
+
+  it('replaces the primitive when a DIFFERENT order becomes the working one', async () => {
+    const view = await render({ pendingLine: pending() });
+    await view.rerender({ pendingLine: pending({ orderId: 'o2', type: 'sell_stop', side: 'sell', title: 'SELL STOP 19900' , price: 19900 }) });
+    expect(pendingCalls()).toHaveLength(2);
+    expect(chartMocks.removePriceLine).toHaveBeenCalledTimes(1);
+    expect(chartMocks.createPriceLine.mock.calls[1][0]).toMatchObject({ title: 'SELL STOP 19900', price: 19900 });
+  });
+
+  it('coexists with AVG and STOP without disturbing either', async () => {
+    const view = await render({
+      overlay: overlayOf([], basisAndStop(4810, 4790)), pendingLine: pending(),
+    });
+    expect(chartMocks.createPriceLine).toHaveBeenCalledTimes(3);
+    await view.rerender({ overlay: overlayOf([], basisAndStop(4811, 4791)), pendingLine: pending({ price: 20000.5, title: 'BUY LIMIT 20000.5' }) });
+    expect(chartMocks.createPriceLine).toHaveBeenCalledTimes(3);          // all three updated in place
+    expect(chartMocks.removePriceLine).not.toHaveBeenCalled();
+  });
+
+  it('releases the line on unmount, and never double-removes a cleared one', async () => {
+    const held = await render({ pendingLine: pending() });
+    await held.unmount();
+    expect(chartMocks.removePriceLine).toHaveBeenCalledTimes(1);
+
+    chartMocks.removePriceLine.mockClear();
+    const cleared = await render({ pendingLine: pending() });
+    await cleared.rerender({ pendingLine: null });
+    expect(chartMocks.removePriceLine).toHaveBeenCalledTimes(1);
+    await cleared.unmount();
+    expect(chartMocks.removePriceLine).toHaveBeenCalledTimes(1);          // the ref was already cleared
+  });
+
+  it('installs NO drag, edit or pointer behaviour for the line', async () => {
+    await render({ pendingLine: pending() });
+    const created = chartMocks.createPriceLine.mock.calls[0][0] as Record<string, unknown>;
+    // Nothing draggable and nothing custom: the library's own price line, with
+    // presentation options only.
+    for (const key of ['draggable', 'onDrag', 'onMove', 'editable', 'onDragEnd']) {
+      expect(created).not.toHaveProperty(key);
+    }
+    expect(chartMocks.subscribeCrosshairMove).not.toHaveBeenCalled();
+    expect(chartMocks.series).not.toHaveProperty('attachPrimitive');
   });
 });

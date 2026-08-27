@@ -2,8 +2,11 @@ import { Fragment, useState } from 'react';
 import { Button } from '@components/ui/Button.js';
 import { Input } from '@components/ui/Input.js';
 import { Select } from '@components/ui/Select.js';
-import { isTradingMutationDisabled, parseEntryIntent, parseOrderQuantity } from '@calculations/replayWorkspace.js';
+import {
+  isPendingOrderBlockingMarketAction, isTradingMutationDisabled, parseEntryIntent, parseOrderQuantity,
+} from '@calculations/replayWorkspace.js';
 import { COLORS as C } from '@constants/lists.js';
+import type { PendingOrderType } from '@apptypes/pendingOrder.js';
 import type { ReplaySessionsState } from '@hooks/useReplaySessions.js';
 
 function money(value: number): string { return value.toLocaleString(undefined, { style: 'currency', currency: 'USD' }); }
@@ -21,6 +24,27 @@ export function submitReplayEntryIntent(
   initialStopPrice: number | null,
 ): Promise<void> {
   return sessions.enter(side, quantity, initialStopPrice);
+}
+
+/**
+ * B2e-d — the single PLACE call site for every Replay trading surface.
+ *
+ * The surface supplies only what the user chose: the explicit order type, the
+ * tick-normalized chart price and the shared workspace quantity. Order identity,
+ * side, cursor, revision and every canonical event stay inside the controller.
+ */
+export function submitReplayPendingOrderIntent(
+  sessions: ReplaySessionsState,
+  type: PendingOrderType,
+  price: number,
+  quantity: number,
+): Promise<void> {
+  return sessions.placePendingOrder(type, price, quantity);
+}
+
+/** B2e-d — the single CANCEL call site. No orderId: at most one order works. */
+export function submitReplayCancelPendingOrderIntent(sessions: ReplaySessionsState): Promise<void> {
+  return sessions.cancelPendingOrder();
 }
 
 /** The single Exit-All call site. `remainingQuantity` is the verified aggregate. */
@@ -63,6 +87,15 @@ export function ReplayTradingPanel({
   // The one shared trading-disabled authority; the chart surfaces use the same
   // helper, so no second inline expression can drift from it.
   const mutationDisabled = isTradingMutationDisabled(sessions);
+  /*
+   * B2e-d — a working pending order withholds every ENTRY and completion.
+   *
+   * FULL-HISTORY authority, deliberately kept OUT of `isTradingMutationDisabled`:
+   * that predicate governs the whole trading surface including Exit, which stays
+   * legal with an order working. This one governs only the controls the
+   * repository would refuse.
+   */
+  const pendingBlocks = isPendingOrderBlockingMarketAction(active);
 
   // One parsed Order Quantity now serves both the initial Entry and Scale In,
   // through the one shared parsing authority. Accepted and rejected inputs are
@@ -110,11 +143,11 @@ export function ReplayTradingPanel({
         ? <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'end' }}>
           <label style={{ color: C.dim, fontSize: 10 }}>Whole contracts<Input type="number" min={1} step={1} width={110} value={orderQuantityText} onChange={onOrderQuantityTextChange} disabled={mutationDisabled} /></label>
           <label style={{ color: C.dim, fontSize: 10 }}>Initial stop (optional)<Input type="number" step="0.25" width={140} value={initialStopText} onChange={onInitialStopTextChange} disabled={mutationDisabled} /></label>
-          <Button variant="success" disabled={mutationDisabled || !validEntry}
+          <Button variant="success" disabled={mutationDisabled || pendingBlocks || !validEntry}
             onClick={() => { if (entryIntent !== null) void submitReplayEntryIntent(sessions, 'long', entryIntent.quantity, entryIntent.initialStopPrice); }}>Long</Button>
-          <Button variant="danger" disabled={mutationDisabled || !validEntry}
+          <Button variant="danger" disabled={mutationDisabled || pendingBlocks || !validEntry}
             onClick={() => { if (entryIntent !== null) void submitReplayEntryIntent(sessions, 'short', entryIntent.quantity, entryIntent.initialStopPrice); }}>Short</Button>
-          <Button disabled={mutationDisabled} onClick={() => void sessions.complete()}>Complete Session</Button>
+          <Button disabled={mutationDisabled || pendingBlocks} onClick={() => void sessions.complete()}>Complete Session</Button>
         </div>
         : <>
           <dl style={{ display: 'grid', gridTemplateColumns: 'auto 1fr', gap: '2px 12px', margin: 0, fontSize: 11 }}>
@@ -125,7 +158,7 @@ export function ReplayTradingPanel({
           </dl>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'end' }}>
             <label style={{ color: C.dim, fontSize: 10 }}>Scale quantity<Input type="number" min={1} step={1} width={110} value={orderQuantityText} onChange={onOrderQuantityTextChange} disabled={mutationDisabled} /></label>
-            <Button variant={open.side === 'long' ? 'success' : 'danger'} disabled={mutationDisabled || orderQuantity === null}
+            <Button variant={open.side === 'long' ? 'success' : 'danger'} disabled={mutationDisabled || pendingBlocks || orderQuantity === null}
               onClick={() => {
                 // The controller independently inherits the immutable stop; the
                 // third argument only satisfies the existing entry signature, and

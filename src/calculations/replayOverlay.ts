@@ -20,10 +20,13 @@
  * operation performed on price-domain data is the bucket floor on a timestamp.
  */
 import { sameSessionSeries } from './backtestSession.js';
+import { pendingOrderSide } from './pendingOrder.js';
+import { visibleWorkingPendingOrder } from './replayWorkspace.js';
 import { REPLAY_TIMEFRAME_MS } from './htfDerivation.js';
 import type {
   BacktestAction, BacktestSession, BacktestSessionProjection,
 } from '@apptypes/backtestSession.js';
+import type { PendingOrderSide, PendingOrderType } from '@apptypes/pendingOrder.js';
 import type { ReplaySnapshot, ReplayTimeframe } from '@apptypes/replay.js';
 
 /** Semantic marker classes. Side is carried in the class, not a separate field. */
@@ -197,4 +200,64 @@ export function deriveReplayOverlay(
   markers.sort((left, right) => left.anchorUtcMs - right.anchorUtcMs || left.sequence - right.sequence);
 
   return { markers, lines: deriveLines(projection) };
+}
+
+// ─── Working pending-order line (B2e-d) ───────────────────────
+
+/**
+ * The ONE working pending-order line the chart may draw, fully resolved.
+ *
+ * `title` carries the ABSOLUTE price as text and is built here rather than in
+ * the renderer, for a specific reason: under a RELATIVE price scale the axis
+ * labels are percentages or indexed values, so the axis alone can no longer say
+ * what price an order actually rests at. The title is the guarantee that it
+ * always can, whatever scale mode the user is reading.
+ */
+export interface PendingOrderLine {
+  orderId: string;
+  type: PendingOrderType;
+  side: PendingOrderSide;
+  price: number;
+  quantity: number;
+  /** e.g. `BUY LIMIT 20000.25`. Type, then the absolute price — never relative. */
+  title: string;
+}
+
+const PENDING_TYPE_LABEL: Record<PendingOrderType, string> = {
+  buy_limit: 'BUY LIMIT', sell_limit: 'SELL LIMIT',
+  buy_stop: 'BUY STOP', sell_stop: 'SELL STOP',
+};
+
+/**
+ * Derives the working pending-order line for one render, or null.
+ *
+ * ── WHY THE CURSOR, NOT THE FULL HISTORY ───────────────────────
+ * `visibleWorkingPendingOrder` is the display authority, so an order created
+ * ahead of the cursor draws nothing and a rewind before CREATED removes the
+ * line — both without any imperative teardown, because an absent line is simply
+ * the derivation's answer. Rewinding to an instant where the order genuinely
+ * WAS working restores it, truthfully, as history.
+ *
+ * ── WHY IT REUSES `OverlayEligibility` ─────────────────────────
+ * The same readiness the markers and the AVG/STOP lines already obey: a series
+ * mismatch, a load, an import barrier or an emptied bar window must not leave a
+ * line from one contract standing over another. Session switch is covered by
+ * the same check, since eligibility is computed from the active session.
+ */
+export function derivePendingOrderLine(
+  eligibility: OverlayEligibility,
+  session: BacktestSession | null,
+  cursorUtcMs: number,
+): PendingOrderLine | null {
+  if (!eligibility.eligible || session === null) return null;
+  const order = visibleWorkingPendingOrder(session, cursorUtcMs);
+  if (order === null) return null;
+  return {
+    orderId: order.orderId,
+    type: order.type,
+    side: pendingOrderSide(order.type),
+    price: order.price,
+    quantity: order.quantity,
+    title: `${PENDING_TYPE_LABEL[order.type]} ${String(order.price)}`,
+  };
 }

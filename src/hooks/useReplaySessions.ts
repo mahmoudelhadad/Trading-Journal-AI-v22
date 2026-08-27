@@ -2,8 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useUserStorage } from '@contexts/UserStorageContext.js';
 import {
   canonicalActionEqual, createBacktestSession, projectBacktestSession, sameSessionSeries, validateInitialStop,
-  workingPendingOrders, type PendingOrderFill,
+  workingPendingOrders, type PendingOrderFill, type PendingOrderPlacement,
 } from '@calculations/backtestSession.js';
+import {
+  canCancelPendingOrder, canPlacePendingOrder, durableWorkingPendingOrder,
+  isPendingOrderBlockingMarketAction,
+} from '@calculations/replayWorkspace.js';
 import { findLatestCanonicalClose, scanPendingOrderForward } from '@services/pendingOrderResolver.js';
 import {
   createBacktestSessionRepository, type BacktestPendingFillFailureCode,
@@ -12,6 +16,7 @@ import {
 import type { ForwardResolution, ReplayRuntime } from '@services/replayRuntime.js';
 import type { HistoricalBarReader } from '@services/historicalBarReader.js';
 import type { HistoricalBar } from '@apptypes/marketData.js';
+import type { PendingOrderType, ProjectedPendingOrder } from '@apptypes/pendingOrder.js';
 import type { ReplaySnapshot, ReplaySpeed, ReplayTimeframe } from '@apptypes/replay.js';
 import type {
   BacktestAction, BacktestSession, SessionProgress,
@@ -75,6 +80,22 @@ export interface ReplaySessionsState {
    */
   exit(quantity?: number): Promise<void>;
   complete(): Promise<void>;
+  /**
+   * B2e-d — places ONE working pending order at the frozen command cursor.
+   *
+   * The caller supplies only the three things a user actually chose. The
+   * `orderId`, the session, the revision, the cursor, the side (derived from the
+   * type) and every event object are the controller's, so no surface can mint an
+   * identity, rebase a cursor or construct a canonical event.
+   */
+  placePendingOrder(type: PendingOrderType, price: number, quantity: number): Promise<void>;
+  /**
+   * B2e-d — cancels THE working pending order. No `orderId` argument exists,
+   * because at most one order can ever be working in the full history and the
+   * controller reads which one from fresh durable state rather than from the
+   * caller's possibly stale view.
+   */
+  cancelPendingOrder(): Promise<void>;
   recover(): Promise<void>;
 }
 
@@ -893,6 +914,19 @@ export function useReplaySessions(
     if (sessionAtClick === null || sessionAtClick.status !== 'active' || pending || safetyBlocked) return Promise.resolve();
     const atClickProjection = projectBacktestSession(sessionAtClick, snapshot.nowUtcMs);
     if (atClickProjection.rewound) return Promise.resolve();
+    /*
+     * B2e-d — WITHHELD, not attempted. `appendBacktestAction` rejects EVERY
+     * Entry — flat open and Scale In alike — while a pending order works
+     * anywhere in the full history, and that rejection arrives as 'invalid_action',
+     * which `hardFail` turns into a safety-blocked session. Losing a session to
+     * an ordinary "cancel your order first" is not a truthful outcome, so the
+     * command never leaves the controller. Exit is deliberately untouched:
+     * reducing an open position stays legal with an order working.
+     */
+    if (request.kind === 'entry' && isPendingOrderBlockingMarketAction(sessionAtClick)) {
+      setError('Cancel the working pending order before entering at market.');
+      return Promise.resolve();
+    }
     // Canonical B2c open state. The legacy `openPosition` view is never
     // consulted for any command decision.
     const aggregate = atClickProjection.openAggregate;
@@ -933,29 +967,498 @@ export function useReplaySessions(
     const capturedFill = { ...capture.fill };
     cancelPendingCheckpoint(); setPending(true); setError(null);
     const commandGeneration = ownerGeneration.current;
+    const commandSelection = selectionAuthority.current;
+    const commandSessionId = sessionAtClick.sessionId;
     const identity = { actionId: crypto.randomUUID(), clientCreatedAt: new Date().toISOString() };
     // Flat Entry mints a tradeId; Scale In and Exit reuse the aggregate's.
     const tradeId = aggregate === null ? crypto.randomUUID() : aggregate.tradeId;
+    /**
+     * Still THIS command's session, under THIS command's authority.
+     *
+     * Owner and selection authority can both invalidate the operation without
+     * the session revision moving at all, so all three are asked together.
+     */
+    const isCurrent = () => commandGeneration === ownerGeneration.current
+      && commandSelection === selectionAuthority.current
+      && activeRef.current?.sessionId === commandSessionId;
+    /**
+     * Abandon WITHOUT leaking the barrier this command owns. Skipped when the
+     * OWNER generation moved, because that reset already released the barrier
+     * and a second release could clear one a newer command has since taken.
+     */
+    const abandon = () => {
+      if (commandGeneration !== ownerGeneration.current) return;
+      setPending(false); runtime.releaseCanonicalCommand(); runtime.pause();
+    };
+    /**
+     * Every durable precondition an Entry-producing `appendBacktestAction` will
+     * re-check that is an ordinary CROSS-TAB RACE rather than storage damage.
+     *
+     * Only the pending-order rule and the series contract are asked here: every
+     * other refusal keeps the failure classification it has always had.
+     */
+    const entryRejectionFor = (session: BacktestSession): string | null => {
+      if (!sameSessionSeries(session.series, sessionAtClick.series)) {
+        return 'The Replay contract changed; no entry was recorded.';
+      }
+      if (isPendingOrderBlockingMarketAction(session)) {
+        return 'Cancel the working pending order before entering at market.';
+      }
+      return null;
+    };
     return (async () => {
       const priorOk = await mutationTail.current;
       if (commandGeneration !== ownerGeneration.current) return;
       if (!priorOk) { setPending(false); hardFail('write_failed'); return; }
-      const latest = activeRef.current;
+      let latest = activeRef.current;
       if (latest === null) { setPending(false); hardFail('not_found'); return; }
+      /*
+       * B2e-d remediation — DURABLE authority for the Entry-producing paths.
+       *
+       * The click-time gate above reads `activeRef`, which is this tab's own
+       * view and says nothing about what another tab did since. B2e-d's
+       * ownership rule makes EVERY Entry — flat open and Scale In alike —
+       * illegal while a pending order works anywhere in the full history, and
+       * `appendBacktestAction` reports that refusal as 'invalid_action', which
+       * `hardFail` turns into a safety-blocked session. A healthy session must
+       * never be lost to an ordinary "cancel your order first", so the frozen
+       * command cursor is reconciled against FRESH durable state before the
+       * repository is touched at all. Exit is deliberately untouched: reducing
+       * an open position stays legal with an order working.
+       */
+      if (intent.kind === 'entry') {
+        const listed = await repository.listSessions();
+        if (!isCurrent()) { abandon(); return; }
+        if (!listed.ok) { setPending(false); hardFail(listed.code); return; }
+        const fresh = listed.value.find((item) => item.sessionId === commandSessionId);
+        if (fresh === undefined) { setPending(false); hardFail('not_found'); return; }
+        // Durable truth is published whatever this command goes on to decide.
+        adopt(fresh);
+        const rejected = entryRejectionFor(fresh);
+        // A normal semantic race: truthful message, barrier released, paused,
+        // NO repository Entry attempt and NO safety block.
+        if (rejected !== null) {
+          setPending(false); setError(rejected);
+          runtime.releaseCanonicalCommand(); runtime.pause(); return;
+        }
+        latest = fresh;
+      }
       const action = buildCanonicalReplayAction(latest, capturedFill,
         { ...identity, tradeId }, intent);
       const operation = repository.appendAction(latest.sessionId, latest.revision, action, capturedProgress, new Date().toISOString());
       mutationTail.current = operation.then((result) => result.ok, () => false);
       const result = await operation;
       if (commandGeneration !== ownerGeneration.current) return;
+      if (result.ok) {
+        setPending(false);
+        adopt(result.value); runtime.releaseCanonicalCommand(); runtime.pause(); return;
+      }
+      /*
+       * B2e-d — the POST-READ / PRE-WRITE remainder of the same race.
+       *
+       * The reconciliation above closes only the window that was already stale
+       * when the command started. Between that fresh read and this write another
+       * tab can still CREATE a pending order, and because that CREATE bumps the
+       * revision the refusal arrives as 'stale_revision' rather than as
+       * 'invalid_action'. Failing closed on the code alone would safety-block a
+       * perfectly healthy session for an ordinary "cancel your order first".
+       *
+       * So ONE fresh durable read decides it, and SEMANTIC TRUTH — never the
+       * revision number, never the code — chooses the outcome. Owner generation,
+       * selection authority and the captured session identity are re-asked
+       * through `isCurrent`, the series is re-asked explicitly, and only a fresh
+       * session that is still ACTIVE, still THIS contract, and now owns a
+       * FULL-HISTORY working pending order converges softly. Every other
+       * 'stale_revision' — a competing Exit, a competing Scale In, a remote
+       * completion, anything that is not this one proven benign conflict — keeps
+       * the fail-safe classification it has always had.
+       *
+       * The Entry is NOT retried on this path, and not for a mechanical reason.
+       * On the branch above the fresh read has PROVEN a working order, which
+       * makes an Entry semantically forbidden — there is nothing to reissue.
+       * Below it, a 'stale_revision' proves that something moved and nothing
+       * about WHAT: the aggregate side, the inherited stop contract and the
+       * remaining quantity this command captured may all have changed. A pending
+       * CREATE alone would leave the frozen `sequence` valid, but nothing here
+       * can prove that is what happened, and rebuilding the action against the
+       * fresh session would publish DIFFERENT canonical content under the SAME
+       * already-issued actionId — `buildCanonicalReplayAction` freezes
+       * `sequence` at build time and `canonicalActionEqual` compares it. Exact
+       * idempotent replay therefore cannot be proven in general, so the released
+       * fail-safe is kept rather than retry semantics invented in its place.
+       */
+      if (intent.kind === 'entry' && result.code === 'stale_revision') {
+        const relisted = await repository.listSessions();
+        if (!isCurrent()) { abandon(); return; }
+        if (!relisted.ok) { setPending(false); hardFail(relisted.code); return; }
+        const refreshed = relisted.value.find((item) => item.sessionId === commandSessionId);
+        if (refreshed === undefined) { setPending(false); hardFail('not_found'); return; }
+        if (refreshed.status === 'active'
+          && sameSessionSeries(refreshed.series, sessionAtClick.series)
+          && isPendingOrderBlockingMarketAction(refreshed)) {
+          adopt(refreshed); setPending(false);
+          setError('Cancel the working pending order before entering at market.');
+          runtime.releaseCanonicalCommand(); runtime.pause(); return;
+        }
+      }
       setPending(false);
-      if (!result.ok) { hardFail(result.code, { kind: 'action', action }); return; }
-      adopt(result.value); runtime.releaseCanonicalCommand(); runtime.pause();
+      hardFail(result.code, { kind: 'action', action });
     })();
   }, [adopt, hardFail, pending, repository, runtime, safetyBlocked, snapshot.nowUtcMs]);
 
   const enter = useCallback((side: 'long' | 'short', quantity: number, initialStopPrice: number | null) => execute({ kind: 'entry', side, quantity, initialStopPrice }), [execute]);
   const exit = useCallback((quantity?: number) => execute({ kind: 'exit', quantity }), [execute]);
+
+
+  /**
+   * B2e-d — PLACE one working pending order.
+   *
+   * ── WHY EVERY GUARD IS RE-ASKED AFTER THE READ ─────────────────
+   * The click-time gate is a UX affordance and nothing more. Another tab may
+   * have filled, cancelled, completed, opened a position or advanced the
+   * frontier since this render, so the ONLY state this command acts on is the
+   * one it reads back from the repository under its own barrier. A guard that
+   * fails there is an ordinary race, not damage: the durable truth is adopted,
+   * a soft message is shown, the barrier is released and Replay stays paused.
+   *
+   * ── ONE IDENTITY, MINTED ONCE ──────────────────────────────────
+   * `orderId` is minted after the eligibility read and reused verbatim by every
+   * retry, which is what makes an ambiguous write recoverable: `placePendingOrder`
+   * decides exact-terms recovery BEFORE both the frontier guard and the revision
+   * check, so re-issuing the identical command either recognizes the write that
+   * landed or performs the one that did not. A fresh id would place a SECOND
+   * order instead.
+   */
+  const placePendingOrder = useCallback(async (
+    type: PendingOrderType, price: number, quantity: number,
+  ): Promise<void> => {
+    const sessionAtClick = activeRef.current;
+    if (sessionAtClick === null) return;
+    if (!canPlacePendingOrder(
+      {
+        pending, safetyBlocked, activeSession: sessionAtClick,
+        projection: projectBacktestSession(sessionAtClick, snapshot.nowUtcMs),
+      },
+      snapshot,
+    )) return;
+    const capture = runtime.beginPendingOrderCommand(sessionAtClick.series);
+    if (!capture.ok) { setError(`Pending order unavailable: ${capture.reason}.`); return; }
+    // C — the frozen semantic cursor. Every guard below and the durable CREATED
+    // event use this one value; nothing is ever recomputed from a later snapshot.
+    const progress = { ...capture.progress };
+    const cursorUtcMs = progress.cursorUtcMs;
+    cancelPendingCheckpoint(); setPending(true); setError(null);
+    const generation = ownerGeneration.current;
+    const selection = selectionAuthority.current;
+    const sessionId = sessionAtClick.sessionId;
+    const isCurrent = () => generation === ownerGeneration.current
+      && selection === selectionAuthority.current
+      && activeRef.current?.sessionId === sessionId;
+    /**
+     * Abandon WITHOUT leaking the barrier this command owns.
+     *
+     * Skipped when the OWNER generation moved, and that exception is the whole
+     * safety argument: the owner reset already released the barrier and cleared
+     * `pending`, so releasing again here could clear a barrier a newer command
+     * has since taken.
+     */
+    const abandon = () => {
+      if (generation !== ownerGeneration.current) return;
+      setPending(false); runtime.releaseCanonicalCommand(); runtime.pause();
+    };
+    /** A truthful non-failure: adopt what is durably true, say so, stay paused. */
+    const converge = (session: BacktestSession, message: string) => {
+      adopt(session); setPending(false); setError(message);
+      runtime.releaseCanonicalCommand(); runtime.pause();
+    };
+
+    const priorOk = await mutationTail.current;
+    if (!isCurrent()) { abandon(); return; }
+    if (!priorOk) { setPending(false); hardFail('write_failed'); return; }
+    const listed = await repository.listSessions();
+    if (!isCurrent()) { abandon(); return; }
+    if (!listed.ok) { setPending(false); hardFail(listed.code); return; }
+    sessionsRef.current = listed.value; setSessions(listed.value);
+    const fresh = listed.value.find((item) => item.sessionId === sessionId);
+    if (fresh === undefined) { setPending(false); hardFail('not_found'); return; }
+
+    /** Every durable precondition `appendPendingOrderCreated` will re-check. */
+    const rejectionFor = (session: BacktestSession): string | null => {
+      if (!sameSessionSeries(session.series, sessionAtClick.series)
+        || !sameSessionSeries(session.series, runtime.getSnapshot().series)) {
+        return 'The Replay contract changed; no pending order was placed.';
+      }
+      if (session.status !== 'active') return 'The Replay session is no longer active; no pending order was placed.';
+      if (cursorUtcMs < session.pendingOrderFrontierUtcMs) return resultMessage('behind_frontier');
+      if (projectBacktestSession(session, Number.MAX_SAFE_INTEGER).openAggregate !== null) {
+        return 'A position is already open; no pending order was placed.';
+      }
+      if (workingPendingOrders(session).length > 0) {
+        return 'A pending order is already working; only one is allowed at a time.';
+      }
+      return null;
+    };
+    const rejected = rejectionFor(fresh);
+    if (rejected !== null) { converge(fresh, rejected); return; }
+
+    const orderId = crypto.randomUUID();
+    const order: PendingOrderPlacement = { orderId, type, price, quantity };
+    let expectedRevision = fresh.revision;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const operation = repository.placePendingOrder(sessionId, expectedRevision, order, progress, new Date().toISOString());
+      mutationTail.current = operation.then((result) => result.ok, () => false);
+      const result = await operation;
+      if (!isCurrent()) { abandon(); return; }
+      if (result.ok) {
+        adopt(result.value); setPending(false);
+        runtime.releaseCanonicalCommand(); runtime.pause(); return;
+      }
+      // Contention and ambiguity are retryable ONCE; a semantic refusal is soft;
+      // everything else — storage, verification, ownership, schema, identity
+      // collision — is the truthful hard failure it has always been.
+      const retryable = attempt === 0 && (result.code === 'stale_revision' || result.code === 'outcome_unknown');
+      const soft = result.code === 'behind_frontier' || result.code === 'invalid_order';
+      if (!retryable && !soft) { setPending(false); hardFail(result.code); return; }
+      const relisted = await repository.listSessions();
+      if (!isCurrent()) { abandon(); return; }
+      if (!relisted.ok) { setPending(false); hardFail(relisted.code); return; }
+      sessionsRef.current = relisted.value; setSessions(relisted.value);
+      const refreshed = relisted.value.find((item) => item.sessionId === sessionId);
+      if (refreshed === undefined) { setPending(false); hardFail('not_found'); return; }
+      if (!retryable) { converge(refreshed, resultMessage(result.code)); return; }
+      // NO SILENT REBASING. A retry is authorized only where it is still
+      // semantically the same command — either our own write already landed and
+      // the reissue merely recovers it, or every precondition still holds.
+      const ourWriteLanded = refreshed.orderEvents.some((event) => event.orderId === orderId);
+      if (!ourWriteLanded) {
+        const blocked = rejectionFor(refreshed);
+        if (blocked !== null) { converge(refreshed, blocked); return; }
+      }
+      expectedRevision = refreshed.revision;
+    }
+  }, [adopt, hardFail, pending, repository, runtime, safetyBlocked, snapshot]);
+
+  /**
+   * B2e-d — CANCEL the working pending order.
+   *
+   * ── WHY CANCEL IS NOT A SINGLE WRITE ───────────────────────────
+   * `appendPendingOrderCancelled` refuses any cancel instant beyond the durable
+   * frontier, because CANCELLED is final: terminalizing a lifetime whose
+   * canonical trigger opportunities in `(F, K]` were never resolved could bury a
+   * real fill forever. So when `K > F` this command CERTIFIES that interval
+   * first, and what certification finds decides the outcome:
+   *
+   *   no trigger    raise F through K, RECLASSIFY fresh durable state, then cancel
+   *   trigger T<=K  the FILL wins — it is canonically true — and no CANCELLED
+   *                 event is ever appended on top of it
+   *
+   * ── WHY NO NAVIGATION HAPPENS EITHER WAY ───────────────────────
+   * A discovered fill at `T <= K` is history the user was already past. The user
+   * asked to cancel an order, not to travel to the instant it filled, so the
+   * runtime cursor is left exactly where it is: no rewind to T, no `settled`
+   * publication, no barrier handed to the navigation path. The command ends
+   * paused, with the durable fill adopted and stated.
+   */
+  const cancelPendingOrder = useCallback(async (): Promise<void> => {
+    const sessionAtClick = activeRef.current;
+    if (sessionAtClick === null) return;
+    if (!canCancelPendingOrder(
+      {
+        pending, safetyBlocked, activeSession: sessionAtClick,
+        projection: projectBacktestSession(sessionAtClick, snapshot.nowUtcMs),
+      },
+      snapshot,
+    )) return;
+    const orderAtClick = durableWorkingPendingOrder(sessionAtClick);
+    if (orderAtClick === null) return;
+    const capture = runtime.beginPendingOrderCommand(sessionAtClick.series);
+    if (!capture.ok) { setError(`Pending order unavailable: ${capture.reason}.`); return; }
+    // K — the frozen cancellation instant. Certification targets exactly this
+    // value and the CANCELLED event carries exactly this cursor.
+    const progress = { ...capture.progress };
+    const cancelCursorUtcMs = progress.cursorUtcMs;
+    cancelPendingCheckpoint(); setPending(true); setError(null);
+    const generation = ownerGeneration.current;
+    const selection = selectionAuthority.current;
+    const capturedSeries = sessionAtClick.series;
+    const sessionId = sessionAtClick.sessionId;
+    const orderId = orderAtClick.orderId;
+    const isCurrent = () => generation === ownerGeneration.current
+      && selection === selectionAuthority.current
+      && activeRef.current?.sessionId === sessionId;
+    const abandon = () => {
+      if (generation !== ownerGeneration.current) return;
+      setPending(false); runtime.releaseCanonicalCommand(); runtime.pause();
+    };
+    const converge = (session: BacktestSession, message: string) => {
+      adopt(session); setPending(false); setError(message);
+      runtime.releaseCanonicalCommand(); runtime.pause();
+    };
+    /** Fresh durable truth, or null once this command has already failed closed. */
+    const refresh = async (): Promise<BacktestSession | null> => {
+      const listed = await repository.listSessions();
+      if (!isCurrent()) { abandon(); return null; }
+      if (!listed.ok) { setPending(false); hardFail(listed.code); return null; }
+      sessionsRef.current = listed.value; setSessions(listed.value);
+      const found = listed.value.find((item) => item.sessionId === sessionId);
+      if (found === undefined) { setPending(false); hardFail('not_found'); return null; }
+      return found;
+    };
+
+    /**
+     * The ONE semantic classification, re-entered after EVERY frontier result,
+     * fill outcome and contended write.
+     *
+     * A satisfied frontier postcondition proves the frontier and nothing else:
+     * authority, selection, series, status, a durable fill and the working set
+     * can all have moved without it. `attempt` bounds the rounds, so a contended
+     * session converges truthfully instead of spinning.
+     */
+    async function reclassify(session: BacktestSession, attempt: number): Promise<void> {
+      if (!isCurrent()) { abandon(); return; }
+      if (attempt > 2) { converge(session, resultMessage('frontier_unresolved')); return; }
+      if (!sameSessionSeries(session.series, capturedSeries)
+        || !sameSessionSeries(session.series, runtime.getSnapshot().series)) {
+        converge(session, 'The Replay contract changed; nothing was cancelled.'); return;
+      }
+      if (session.status !== 'active') {
+        converge(session, 'The Replay session is no longer active; nothing was cancelled.'); return;
+      }
+      const working = workingPendingOrders(session);
+      if (working.length > 1) { setPending(false); hardFail('corrupt'); return; }
+      if (working.length === 0) {
+        // Filled or cancelled elsewhere. Truthful convergence, never a block.
+        converge(session, 'The pending order is no longer working; the saved state was reloaded.'); return;
+      }
+      // NO SILENT TARGET SUBSTITUTION. `orderId` is the durable working order
+      // this operation captured before it began, and it stays this command's
+      // semantic target for the operation's whole lifetime. A replacement O2
+      // another tab placed after terminalizing O1 is durable truth to ADOPT and
+      // render — never something this cancel may terminalize on O1's behalf.
+      if (working[0].orderId !== orderId) {
+        converge(session, 'A different pending order is now working; nothing was cancelled.'); return;
+      }
+      if (cancelCursorUtcMs <= session.pendingOrderFrontierUtcMs) {
+        await cancelDirect(session, attempt); return;
+      }
+      await certifyThenCancel(session, working[0], attempt);
+    }
+
+    /**
+     * `K > F`. Certify `(F, K]` before terminalizing anything.
+     *
+     * `findLatestCanonicalClose` is deliberately NOT used to skip this step:
+     * cancel's repository precondition is literally `K <= F`, so even an interval
+     * holding no canonical close at all still requires F to be advanced through K
+     * before a direct cancel can be accepted. Eliding the write would simply
+     * produce 'frontier_unresolved'.
+     */
+    async function certifyThenCancel(
+      session: BacktestSession, order: ProjectedPendingOrder, attempt: number,
+    ): Promise<void> {
+      const openReader = openReaderRef.current;
+      if (openReader === null) { converge(session, resultMessage('frontier_unresolved')); return; }
+      let reader: HistoricalBarReader;
+      try { reader = await openReader(); }
+      catch { converge(session, resultMessage('frontier_unresolved')); return; }
+      if (!isCurrent()) { abandon(); return; }
+      const scan = await scanPendingOrderForward(reader, {
+        series: session.series, order,
+        // The DURABLE frontier is the floor, never this controller's in-memory
+        // watermark: that watermark can sit above F and would silently skip
+        // `(F, scannedThrough]`.
+        previousCursorUtcMs: session.pendingOrderFrontierUtcMs,
+        targetCursorUtcMs: cancelCursorUtcMs,
+      });
+      if (!isCurrent()) { abandon(); return; }
+      // A partial or failed scan is never degraded into "nothing triggered".
+      if (scan.kind === 'failed') { converge(session, resultMessage('frontier_unresolved')); return; }
+      if (scan.kind === 'first_trigger') {
+        const commit = await commitPendingFill(
+          session, order.orderId, scan.bar,
+          { displayTimeframe: progress.displayTimeframe, speed: progress.speed }, isCurrent,
+        );
+        if (commit.kind === 'abandoned') {
+          // Either authority was lost — release what we own — or `commitPendingFill`
+          // already failed closed, and that barrier belongs to `recover`.
+          if (!isCurrent()) abandon(); else setPending(false);
+          return;
+        }
+        if (commit.kind === 'reclassify') { await reclassify(commit.session, attempt + 1); return; }
+        forgetScannedThrough(scannedThrough.current, sessionId, order.orderId);
+        // FILLED + Entry wins. No CANCELLED is appended, and the runtime is not
+        // moved to the fill instant.
+        converge(commit.session,
+          'The pending order had already filled before the cancel instant; the fill was applied and no cancellation was recorded.');
+        return;
+      }
+      recordScannedThrough(scannedThrough.current, sessionId, order.orderId, cancelCursorUtcMs);
+      const advanced = await repository.advancePendingOrderFrontier(
+        session.sessionId, session.revision, cancelCursorUtcMs,
+      );
+      if (!isCurrent()) { abandon(); return; }
+      if (!advanced.ok) {
+        const reclassifiable = advanced.code === 'stale_revision'
+          || advanced.code === 'outcome_unknown' || advanced.code === 'invalid_session';
+        if (!reclassifiable) { setPending(false); hardFail(advanced.code); return; }
+        const refreshed = await refresh();
+        if (refreshed === null) return;
+        await reclassify(refreshed, attempt + 1); return;
+      }
+      // UNCONDITIONAL reclassification — including the idempotent `F >= K` path,
+      // which proves the frontier and nothing about the rest of the session.
+      await reclassify(advanced.value, attempt + 1);
+    }
+
+    /**
+     * `K <= F` is proven; append CANCELLED subject to the released guards.
+     *
+     * ── WHY THERE IS NO REVISION-ONLY RETRY HERE ───────────────────
+     * A contended ('stale_revision') or ambiguous ('outcome_unknown') outcome
+     * proves that SOMETHING moved and nothing whatsoever about WHAT. Copying
+     * the newer revision and reissuing would be a destructive command driven by
+     * revision replacement alone: between the two writes another tab may have
+     * cancelled O1 and placed a replacement O2, or O1 may have filled, or our
+     * own write may already have landed. So every failure that is not damage
+     * re-enters `reclassify` from FRESH durable state, which re-derives owner
+     * and selection authority, session identity, series, status, the
+     * full-history working set, the frontier and — through `orderId`, frozen
+     * for this operation's whole lifetime — the intended order's own terminal
+     * truth. Only a proof that the SAME O1 is still working leads back here.
+     *
+     * `attempt` bounds those rounds exactly as every other cancel path bounds
+     * them, so a contended session converges truthfully instead of spinning.
+     */
+    async function cancelDirect(session: BacktestSession, attempt: number): Promise<void> {
+      const operation = repository.cancelPendingOrder(
+        sessionId, session.revision, orderId, progress, new Date().toISOString(),
+      );
+      mutationTail.current = operation.then((result) => result.ok, () => false);
+      const result = await operation;
+      if (!isCurrent()) { abandon(); return; }
+      if (result.ok) {
+        adopt(result.value); setPending(false);
+        runtime.releaseCanonicalCommand(); runtime.pause(); return;
+      }
+      // 'invalid_order' means another writer terminalized the order,
+      // 'frontier_unresolved' means F moved back under our feet, and the other
+      // two are contention and ambiguity. All four are RECLASSIFIABLE races,
+      // and none of them is evidence about the intended order.
+      const reclassifiable = result.code === 'invalid_order' || result.code === 'frontier_unresolved'
+        || result.code === 'stale_revision' || result.code === 'outcome_unknown';
+      if (!reclassifiable) { setPending(false); hardFail(result.code); return; }
+      const refreshed = await refresh();
+      if (refreshed === null) return;
+      await reclassify(refreshed, attempt + 1);
+    }
+
+    const priorOk = await mutationTail.current;
+    if (!isCurrent()) { abandon(); return; }
+    if (!priorOk) { setPending(false); hardFail('write_failed'); return; }
+    const fresh = await refresh();
+    if (fresh === null) return;
+    await reclassify(fresh, 0);
+  }, [adopt, commitPendingFill, hardFail, pending, repository, runtime, safetyBlocked, snapshot]);
 
   const complete = useCallback(async () => {
     const sessionAtClick = activeRef.current;
@@ -963,24 +1466,114 @@ export function useReplaySessions(
     const projected = projectBacktestSession(sessionAtClick, snapshot.nowUtcMs);
     // Flat is decided by the aggregate: a partial Exit still leaves it open.
     if (projected.rewound || projected.openAggregate !== null || !sameSessionSeries(sessionAtClick.series, snapshot.series)) return;
+    // B2e-d — `completeSession` refuses a session holding a working order and
+    // reports 'invalid_session', which would safety-block. Same reasoning as the
+    // Entry gate above: withhold the command, keep the session usable.
+    if (isPendingOrderBlockingMarketAction(sessionAtClick)) {
+      setError('Cancel the working pending order before completing the session.');
+      return;
+    }
     const capture = runtime.beginCompletionCommand(sessionAtClick.series);
     if (!capture.ok) { setError(`Completion unavailable: ${capture.reason}.`); return; }
     cancelPendingCheckpoint(); setPending(true); setError(null);
     const commandGeneration = ownerGeneration.current;
+    const commandSelection = selectionAuthority.current;
+    const commandSessionId = sessionAtClick.sessionId;
+    const isCurrent = () => commandGeneration === ownerGeneration.current
+      && commandSelection === selectionAuthority.current
+      && activeRef.current?.sessionId === commandSessionId;
     const priorOk = await mutationTail.current;
     if (commandGeneration !== ownerGeneration.current) return;
     if (!priorOk) { setPending(false); hardFail('write_failed'); return; }
-    const latest = activeRef.current;
-    if (latest === null || projectBacktestSession(latest, Number.MAX_SAFE_INTEGER).openAggregate !== null) {
+    /*
+     * B2e-d remediation — the SAME durable-authority principle as the Entry
+     * paths. `completeSession` refuses a session holding a working order and
+     * reports 'invalid_session', so deciding on this tab's own `activeRef`
+     * would safety-block a healthy session the moment another tab placed an
+     * order. The command capture is already frozen; only the state it is
+     * reconciled against is read afresh.
+     */
+    const listed = await repository.listSessions();
+    if (!isCurrent()) {
+      if (commandGeneration !== ownerGeneration.current) return;
+      setPending(false); runtime.releaseCanonicalCommand(); runtime.pause(); return;
+    }
+    if (!listed.ok) { setPending(false); hardFail(listed.code); return; }
+    const latest = listed.value.find((item) => item.sessionId === commandSessionId);
+    if (latest === undefined) { setPending(false); hardFail('not_found'); return; }
+    // Durable truth is published whatever this command goes on to decide.
+    adopt(latest);
+    if (!sameSessionSeries(latest.series, sessionAtClick.series)) {
+      setPending(false); setError('The Replay contract changed; the session was not completed.');
+      runtime.releaseCanonicalCommand(); runtime.pause(); return;
+    }
+    if (projectBacktestSession(latest, Number.MAX_SAFE_INTEGER).openAggregate !== null) {
       setPending(false); hardFail('invalid_session'); return;
+    }
+    // FULL-HISTORY ownership, re-asked against fresh durable state. Soft, for
+    // the same reason the click-time gate is: adopt, say so, release, stay
+    // paused, and never reach `completeSession` at all.
+    if (isPendingOrderBlockingMarketAction(latest)) {
+      setPending(false); setError('Cancel the working pending order before completing the session.');
+      runtime.releaseCanonicalCommand(); runtime.pause(); return;
     }
     const operation = repository.completeSession(latest.sessionId, latest.revision, capture.progress, new Date().toISOString());
     mutationTail.current = operation.then((result) => result.ok, () => false);
     const result = await operation;
     if (commandGeneration !== ownerGeneration.current) return;
+    if (result.ok) {
+      setPending(false);
+      adopt(result.value); runtime.releaseCanonicalCommand(); runtime.pause(); return;
+    }
+    /*
+     * B2e-d — the POST-READ / PRE-WRITE remainder, exactly as the Entry paths.
+     *
+     * `completeSession` checks the revision BEFORE its own transform, so a
+     * pending order another tab created after the read above is reported as
+     * 'stale_revision' and never as the 'invalid_session' the reconciliation
+     * above was written to pre-empt. ONE fresh durable read resolves which it
+     * actually is, and the outcome is chosen from semantics alone.
+     *
+     *   working order now owns the boundary  soft, adopt, release, paused
+     *   already completed by another writer   soft, adopt, release, paused
+     *   anything else                         the fail-safe it has always been
+     *
+     * The already-completed case converges because the controller ALREADY
+     * treats a competing completion as an ordinary race everywhere else it can
+     * observe one — `reclassify` in cancel, `classifyForward` and the
+     * 'invalid_session' reclassification in `certifyThrough` — and because the
+     * durable state it converges on IS the outcome this command asked for.
+     *
+     * Completion is NOT retried. A 'stale_revision' proves only that something
+     * moved, `completeSession` carries no idempotent recovery branch to replay
+     * into, and a bounded reissue against a fresh revision would be a terminal
+     * write driven by revision replacement rather than by proof, so the existing
+     * fail-safe is retained for every outcome the two soft cases do not cover.
+     */
+    if (result.code === 'stale_revision') {
+      const relisted = await repository.listSessions();
+      if (!isCurrent()) {
+        if (commandGeneration !== ownerGeneration.current) return;
+        setPending(false); runtime.releaseCanonicalCommand(); runtime.pause(); return;
+      }
+      if (!relisted.ok) { setPending(false); hardFail(relisted.code); return; }
+      const refreshed = relisted.value.find((item) => item.sessionId === commandSessionId);
+      if (refreshed === undefined) { setPending(false); hardFail('not_found'); return; }
+      if (sameSessionSeries(refreshed.series, sessionAtClick.series)) {
+        if (refreshed.status === 'active' && isPendingOrderBlockingMarketAction(refreshed)) {
+          adopt(refreshed); setPending(false);
+          setError('Cancel the working pending order before completing the session.');
+          runtime.releaseCanonicalCommand(); runtime.pause(); return;
+        }
+        if (refreshed.status === 'completed') {
+          adopt(refreshed); setPending(false);
+          setError('The Replay session was already completed in another tab; the saved state was reloaded.');
+          runtime.releaseCanonicalCommand(); runtime.pause(); return;
+        }
+      }
+    }
     setPending(false);
-    if (!result.ok) { hardFail(result.code, { kind: 'completion' }); return; }
-    adopt(result.value); runtime.releaseCanonicalCommand(); runtime.pause();
+    hardFail(result.code, { kind: 'completion' });
   }, [adopt, hardFail, pending, repository, runtime, safetyBlocked, snapshot]);
 
   const recover = useCallback(async () => {
@@ -1018,5 +1611,6 @@ export function useReplaySessions(
   }, [adopt, hardFail, repository, runtime]);
 
   return { sessions, activeSession, projection, hydrated, pending, safetyBlocked, error,
-    createCurrentSession, selectSession, leaveSession, enter, exit, complete, recover };
+    createCurrentSession, selectSession, leaveSession, enter, exit, complete,
+    placePendingOrder, cancelPendingOrder, recover };
 }

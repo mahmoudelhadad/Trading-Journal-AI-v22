@@ -13,11 +13,14 @@
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { appendBacktestAction, createBacktestSession, projectBacktestSession } from '@calculations/backtestSession.js';
+import {
+  appendBacktestAction, appendPendingOrderCreated, createBacktestSession, projectBacktestSession,
+} from '@calculations/backtestSession.js';
 import { ReplayQuickTrade } from './ReplayQuickTrade.js';
 import { ReplayContextMenu } from './ReplayContextMenu.js';
 import { ReplayTradingPanel } from './ReplayTradingPanel.js';
 import type { BacktestAction, BacktestSession } from '@apptypes/backtestSession.js';
+import type { ProjectedPendingOrder } from '@apptypes/pendingOrder.js';
 import type { ReplaySessionsState } from '@hooks/useReplaySessions.js';
 
 const SID = '11111111-1111-4111-8111-111111111111';
@@ -66,6 +69,7 @@ function stateFor(session: BacktestSession | null, overrides: Partial<ReplaySess
     createCurrentSession: vi.fn(async () => {}), selectSession: vi.fn(async () => {}),
     leaveSession: vi.fn(async () => {}), enter: vi.fn(async () => {}), exit: vi.fn(async () => {}),
     complete: vi.fn(async () => {}), recover: vi.fn(async () => {}),
+    placePendingOrder: vi.fn(async () => {}), cancelPendingOrder: vi.fn(async () => {}),
     ...overrides,
   };
 }
@@ -78,16 +82,22 @@ interface QuickProps {
   stop?: string;
   onQuantity?: (text: string) => void;
   close?: number | null;
+  pendingOrder?: ProjectedPendingOrder | null;
+  cancelEnabled?: boolean;
 }
 
-async function render({ sessions, quantity = '1', stop = '', onQuantity = () => {}, close = 21042.75 }: QuickProps) {
+async function render({
+  sessions, quantity = '1', stop = '', onQuantity = () => {}, close = 21042.75,
+  pendingOrder = null, cancelEnabled = false,
+}: QuickProps) {
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
   roots.push({ root, container });
   await act(async () => {
     root.render(<ReplayQuickTrade sessions={sessions} orderQuantityText={quantity}
-      onOrderQuantityTextChange={onQuantity} initialStopText={stop} lastRevealedClose={close} />);
+      onOrderQuantityTextChange={onQuantity} initialStopText={stop} lastRevealedClose={close}
+      pendingOrder={pendingOrder} cancelEnabled={cancelEnabled} />);
   });
   return { container };
 }
@@ -231,11 +241,17 @@ describe('ReplayQuickTrade — advisory readout and forbidden surfaces', () => {
     expect(container.textContent).toContain('Last revealed close · —');
   });
 
-  it('never renders bid, ask, spread or any pending-order control', async () => {
+  /*
+   * B2e-d SUPERSEDES the chip half of this rule: a WORKING order is now read out
+   * here, with its Cancel. Everything else the rule protected is unchanged and
+   * still asserted — no fabricated two-sided quote, and no PLACEMENT control,
+   * because placement needs a price and only the chart has one.
+   */
+  it('renders no quote and no placement control, and nothing at all without an order', async () => {
     for (const sessions of [stateFor(FLAT), stateFor(OPEN_LONG), stateFor(OPEN_SHORT), stateFor(null)]) {
       const { container } = await render({ sessions });
       const text = container.textContent ?? '';
-      for (const forbidden of ['Bid', 'Ask', 'Spread', 'Buy Limit', 'Sell Limit', 'Buy Stop', 'Sell Stop']) {
+      for (const forbidden of ['Bid', 'Ask', 'Spread', 'Buy Limit', 'Sell Limit', 'Buy Stop', 'Sell Stop', 'Cancel Order']) {
         expect(text, forbidden).not.toContain(forbidden);
       }
     }
@@ -269,7 +285,8 @@ describe('Replay trading surfaces — cross-surface argument consistency', () =>
       root.render(<ReplayContextMenu
         request={{ clientX: 10, clientY: 10, price: 30000, barStartUtcMs: T0 }}
         sessions={sessions} orderQuantityText={quantity} initialStopText={stop}
-        priceText="30000" onUseAsInitialStop={() => {}} onGoToBar={() => {}} onClose={() => {}} />);
+        priceText="30000" placementPrice={null} placementEnabled={false}
+        onUseAsInitialStop={() => {}} onGoToBar={() => {}} onClose={() => {}} />);
     });
     return container;
   }
@@ -318,6 +335,112 @@ describe('Replay trading surfaces — cross-surface argument consistency', () =>
     await click(button(menu, 'Exit All at Market')!);
     for (const state of [viaPanel, viaQuick, viaMenu]) {
       expect(state.exit).toHaveBeenCalledWith(3);
+    }
+  });
+});
+
+/**
+ * B2e-d — the working-order chip.
+ *
+ * This group SUPERSEDES the released "no pending-order control here, ever" rule
+ * for the CHIP alone. PLACEMENT is still absent from this strip and is asserted
+ * to stay absent: an order needs a price, and only the chart has one.
+ */
+describe('ReplayQuickTrade — B2e-d working-order chip', () => {
+  const OID = 'bbbbbbbb-2222-4222-8222-222222222222';
+  const order = (overrides: Partial<ProjectedPendingOrder> = {}): ProjectedPendingOrder => ({
+    orderId: OID, type: 'buy_limit', price: 20000.25, quantity: 2,
+    createdAtUtcMs: T0, state: 'working', terminalUtcMs: null, actionId: null, ...overrides,
+  });
+  const working = () => appendPendingOrderCreated(FLAT,
+    { orderId: OID, type: 'buy_limit', price: 20000.25, quantity: 2 },
+    { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, ISO);
+  const chip = (c: HTMLElement) => c.querySelector<HTMLElement>('[data-replay-pending-order]');
+
+  it('renders nothing at all while no order is handed to it', async () => {
+    const { container } = await render({ sessions: stateFor(FLAT) });
+    expect(chip(container)).toBeNull();
+    expect(container.textContent).not.toContain('Cancel Order');
+  });
+
+  it('shows type, side colour, quantity, price and Cancel for a visible order', async () => {
+    const { container } = await render({
+      sessions: stateFor(working()), pendingOrder: order(), cancelEnabled: true,
+    });
+    const box = chip(container)!;
+    expect(box.textContent).toContain('BUY LIMIT');
+    expect(box.textContent).toContain('2 @ 20000.25');
+    expect(box.querySelector('span')!.getAttribute('style')).toContain('rgb(34, 197, 94)');
+  });
+
+  it('names each of the four types and paints its released side colour', async () => {
+    const cases: Array<[ProjectedPendingOrder['type'], string, string]> = [
+      ['buy_limit', 'BUY LIMIT', 'rgb(34, 197, 94)'],
+      ['sell_limit', 'SELL LIMIT', 'rgb(239, 68, 68)'],
+      ['buy_stop', 'BUY STOP', 'rgb(34, 197, 94)'],
+      ['sell_stop', 'SELL STOP', 'rgb(239, 68, 68)'],
+    ];
+    for (const [type, label, colour] of cases) {
+      const { container } = await render({
+        sessions: stateFor(working()), pendingOrder: order({ type }), cancelEnabled: true,
+      });
+      const box = chip(container)!;
+      expect(box.textContent).toContain(label);
+      expect(box.querySelector('span')!.getAttribute('style')).toContain(colour);
+    }
+  });
+
+  it('cancels through the shared command path, passing NO orderId', async () => {
+    const sessions = stateFor(working());
+    const { container } = await render({ sessions, pendingOrder: order(), cancelEnabled: true });
+    await click(button(container, 'Cancel Order')!);
+    expect(sessions.cancelPendingOrder).toHaveBeenCalledTimes(1);
+    expect((sessions.cancelPendingOrder as ReturnType<typeof vi.fn>).mock.calls[0]).toEqual([]);
+  });
+
+  it('disables Cancel — but still SHOWS the order — when cancellation is unavailable', async () => {
+    // The historical-rewind case: the line and chip describe the cursor, while
+    // the command is not offered.
+    const sessions = stateFor(working());
+    const { container } = await render({ sessions, pendingOrder: order(), cancelEnabled: false });
+    expect(chip(container)).not.toBeNull();
+    expect(button(container, 'Cancel Order')!.disabled).toBe(true);
+    await click(button(container, 'Cancel Order')!);
+    expect(sessions.cancelPendingOrder).not.toHaveBeenCalled();
+  });
+
+  it('withholds Market entry and Scale In while an order works, whether or not it is visible', async () => {
+    // Visible, and invisible-because-created-ahead-of-the-cursor: the market
+    // controls are withheld identically, because the repository would refuse.
+    for (const pendingOrder of [order(), null]) {
+      const { container } = await render({ sessions: stateFor(working()), pendingOrder });
+      expect(button(container, 'BUY MARKET')!.disabled).toBe(true);
+      expect(button(container, 'SELL MARKET')!.disabled).toBe(true);
+    }
+    /*
+     * Built by hand, deliberately. `appendPendingOrderCreated` refuses an order
+     * while a position is open, so valid storage cannot hold this pair — which is
+     * exactly why the Scale In gate is DEFENCE IN DEPTH and worth pinning: the
+     * component must withhold on the working set alone, without relying on the
+     * domain having made the state unreachable.
+     */
+    const open: BacktestSession = {
+      ...OPEN_LONG,
+      orderEvents: [{ kind: 'created', orderId: OID, eventUtcMs: T0 + 60_000, type: 'buy_limit', price: 20000.25, quantity: 1 }],
+    };
+    const { container } = await render({ sessions: stateFor(open) });
+    expect(button(container, 'SCALE IN LONG')!.disabled).toBe(true);
+    // Exit is untouched: reducing a position stays legal with an order working.
+    expect(button(container, 'EXIT ALL')!.disabled).toBe(false);
+  });
+
+  it('still offers NO placement control of its own', async () => {
+    const { container } = await render({
+      sessions: stateFor(working()), pendingOrder: order(), cancelEnabled: true,
+    });
+    const text = container.textContent ?? '';
+    for (const forbidden of ['Bid', 'Ask', 'Spread', 'Buy Limit @', 'Sell Limit @', 'Buy Stop @', 'Sell Stop @']) {
+      expect(text, forbidden).not.toContain(forbidden);
     }
   });
 });

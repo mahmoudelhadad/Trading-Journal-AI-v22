@@ -5,7 +5,9 @@ import {
   type MouseEventParams, type PriceFormatCustom, type SeriesMarker, type Time, type UTCTimestamp,
 } from 'lightweight-charts';
 import { formatReplayChartTime } from '@calculations/displayTime.js';
-import type { MarkerClass, OverlayLine, ReplayOverlay } from '@calculations/replayOverlay.js';
+import type {
+  MarkerClass, OverlayLine, PendingOrderLine, ReplayOverlay,
+} from '@calculations/replayOverlay.js';
 import {
   resolveReplayCandleAppearance, type ReplayCandleAppearance,
 } from '@calculations/replayAppearance.js';
@@ -124,6 +126,23 @@ const BASIS_STYLE: PriceLineStyle = {
 
 const STOP_STYLE: PriceLineStyle = {
   title: 'STOP', color: PALETTE.short, lineWidth: 1,
+  lineStyle: LineStyle.Dashed, lineVisible: true, axisLabelVisible: true,
+};
+
+/**
+ * B2e-d — the WORKING PENDING-ORDER level.
+ *
+ * `title` is a placeholder here and is overwritten on every reconcile, because
+ * unlike AVG and STOP the title carries the order's TYPE and its ABSOLUTE price
+ * rather than a fixed word. Colour is decided per reconcile too, from the
+ * order's side, using the released buy/sell language: a resting buy order reads
+ * in the same green a long entry does.
+ *
+ * Dashed and one pixel wide, so it is legible as an ORDER — something that has
+ * not happened yet — beside the solid AVG line of a position that has.
+ */
+const PENDING_STYLE: PriceLineStyle = {
+  title: '', color: PALETTE.neutral, lineWidth: 1,
   lineStyle: LineStyle.Dashed, lineVisible: true, axisLabelVisible: true,
 };
 
@@ -345,6 +364,20 @@ export interface ReplayChartProps {
    * default format exactly as released.
    */
   priceFormat?: PriceFormatCustom;
+  /**
+   * B2e-d — the ONE working pending-order line, already derived, or null.
+   *
+   * PRESENTATION IN, exactly like `overlay`. This component never sees a
+   * session, an order event, a cursor or the durable frontier, so it cannot
+   * decide whether an order is working, whether it is visible at the cursor, or
+   * whether it may be cancelled. A null is not a teardown instruction — it is
+   * simply the state in which no line is wanted.
+   *
+   * The title arrives pre-built and carries the ABSOLUTE price, which is what
+   * keeps the line readable under a relative price scale whose axis labels no
+   * longer state prices at all.
+   */
+  pendingLine?: PendingOrderLine | null;
 }
 
 const NORMAL_CHART_HEIGHT = 520;
@@ -415,8 +448,42 @@ function reconcileReferenceLine(
   return existing;
 }
 
+/**
+ * One deterministic reconcile step for the SINGLE working pending-order line.
+ *
+ * A third sibling rather than a widening of either helper above, because this
+ * line's TITLE and COLOUR both change with the order while AVG/STOP keep fixed
+ * ones and the reference levels change only visibility. Four cases and no other
+ * path, so exactly zero or one pending line can ever exist.
+ *
+ * An order whose IDENTITY changed is torn down and recreated rather than
+ * re-titled in place: a different order at the same price is a different thing,
+ * and recreating keeps the primitive's identity honest for the lifecycle tests.
+ */
+function reconcilePendingLine(
+  series: ISeriesApi<'Candlestick'>,
+  existing: { line: IPriceLine; orderId: string } | null,
+  desired: PendingOrderLine | null,
+): { line: IPriceLine; orderId: string } | null {
+  if (desired === null) {
+    if (existing !== null) series.removePriceLine(existing.line);
+    return null;
+  }
+  const style = {
+    ...PENDING_STYLE,
+    title: desired.title,
+    color: desired.side === 'buy' ? PALETTE.long : PALETTE.short,
+  };
+  if (existing === null || existing.orderId !== desired.orderId) {
+    if (existing !== null) series.removePriceLine(existing.line);
+    return { line: series.createPriceLine({ ...style, price: desired.price }), orderId: desired.orderId };
+  }
+  existing.line.applyOptions({ price: desired.price, title: style.title, color: style.color });
+  return existing;
+}
+
 export function ReplayChart({
-  bars, overlay, onContextRequest, selectBarActive = false, onSelectBar, fillHeight = false,
+  bars, overlay, pendingLine = null, onContextRequest, selectBarActive = false, onSelectBar, fillHeight = false,
   onRightScaleWidthChange, appearance = RELEASED_APPEARANCE,
   scaleDisplay = RELEASED_SCALE_DISPLAY, autoScaleRef, seriesTitle = '',
   canvas = RELEASED_CANVAS, priceFormat,
@@ -436,6 +503,7 @@ export function ReplayChart({
    * component consumes. The bars and the settings are held the same way so the
    * handler always reads the current three without re-subscribing.
    */
+  const pendingLineRef = useRef<{ line: IPriceLine; orderId: string } | null>(null);
   const highLineRef = useRef<IPriceLine | null>(null);
   const lowLineRef = useRef<IPriceLine | null>(null);
   const visibleRangeRef = useRef<ReplayLogicalRange | null>(null);
@@ -831,6 +899,7 @@ export function ReplayChart({
       // so a later reconcile can never remove an already-removed line.
       if (basisLineRef.current !== null) { series.removePriceLine(basisLineRef.current); basisLineRef.current = null; }
       if (stopLineRef.current !== null) { series.removePriceLine(stopLineRef.current); stopLineRef.current = null; }
+      if (pendingLineRef.current !== null) { series.removePriceLine(pendingLineRef.current.line); pendingLineRef.current = null; }
       if (highLineRef.current !== null) { series.removePriceLine(highLineRef.current); highLineRef.current = null; }
       if (lowLineRef.current !== null) { series.removePriceLine(lowLineRef.current); lowLineRef.current = null; }
       reconcileExtremesRef.current = null;
@@ -879,6 +948,12 @@ export function ReplayChart({
     stopLineRef.current = reconcilePriceLine(series, stopLineRef.current,
       overlay.lines.find((line) => line.kind === 'stop'), STOP_STYLE);
   }, [overlay.lines]);
+
+  useEffect(() => {
+    const series = seriesRef.current;
+    if (series === null) return;
+    pendingLineRef.current = reconcilePendingLine(series, pendingLineRef.current, pendingLine);
+  }, [pendingLine]);
 
   return <div ref={containerRef}
     style={fillHeight ? { width: '100%', height: '100%' } : { width: '100%', minHeight: NORMAL_CHART_HEIGHT }}

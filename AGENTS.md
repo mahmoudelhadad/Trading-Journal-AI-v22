@@ -1,236 +1,134 @@
-# AGENTS.md
+# Repository Agent Instructions
 
-How Claude Code and Codex collaborate on this repository.
+These rules are durable, repository-wide defaults. The active task prompt defines the
+current scope and authorization. More specific nested instructions, if later added,
+govern their subtree; higher-level system instructions always retain precedence.
 
-This file is repository-specific. It describes the workflow that already exists in this
-project (phase/RFC-driven development, documented in `docs/`), not a generic agent policy.
+## Authority and scope
 
----
+- Actual repository bytes and tests are the primary implementation authority.
+- The active task prompt defines the contract, allowed files, stop conditions, and
+  authorized mutations for that task.
+- `docs/PROJECT_PLAYBOOK.md.txt` defines the durable workflow and risk tiers.
+- `docs/CURRENT_PHASE.md.txt` identifies active phase context; approved RFCs/specs define
+  frozen phase scope; `docs/ARCHITECTURE_DECISIONS.md.txt` records durable architecture.
+- Inspect relevant repository evidence before acting. Never reconstruct current state
+  from old chat history when repository evidence is available.
+- If code, tests, and durable documentation materially disagree, report the conflict;
+  do not silently choose or invent an architecture.
+- Preserve released behavior unless the active task explicitly authorizes a change.
+- Do not begin the next phase or checkpoint automatically.
 
-## 1. Roles
+## Simplicity first
 
-### Claude Code — lead agent
+- Make the smallest change that satisfies the active contract.
+- Do not perform unrelated refactors, speculative generalization, framework creation,
+  cleanup outside scope, or rewrites of working features.
+- Preserve backward compatibility unless the active contract explicitly supersedes it.
+- Do not change architecture, formulas, persistence, dependencies, or file boundaries
+  without explicit authorization.
+- If the task requires a materially unauthorized path or semantic expansion, stop and
+  report before editing.
+- Follow the Playbook's LOW / MEDIUM / HIGH risk model and approval gates. A risk tier
+  may be raised when evidence requires it, never silently lowered.
 
-Claude Code owns:
+## Working-tree and Git safety
 
-- planning and architecture
-- task decomposition
-- delegation decisions
-- final review
-- phase completion decisions
+- Inspect `git status` before mutation. Treat pre-existing changes as user-owned and
+  never overwrite or discard them.
+- A read-only, audit, or review task means zero file mutation.
+- Never reset, restore, checkout, clean, stash, or otherwise discard working-tree
+  changes unless the active prompt explicitly authorizes the exact action.
+- Never stage or commit unless explicitly authorized.
+- Never amend, rebase, merge, or otherwise rewrite history unless explicitly authorized.
+- Never push, create a pull request, tag, deploy, or version-bump unless explicitly
+  authorized.
+- When staging is authorized, use explicit pathspecs. For a frozen manifest or strict
+  checkpoint, do not use broad commands such as `git add .` or `git add -A`.
 
-Claude must understand the **current** repository state before delegating any work.
+## Implementation and verification
 
-Before meaningful work, read the relevant repository documentation, especially:
+- Prefer targeted affected tests first during implementation.
+- Tests must be deterministic: do not use real sleeps or weaken assertions merely to
+  obtain green results.
+- Characterization tests prove existing behavior; do not use them to invent contracts.
+- When required, derive expected values independently and preserve red-green or mutation
+  evidence.
+- The repository commands are:
+  - `npm run typecheck` — TypeScript (`tsc --noEmit`)
+  - `npm run lint` — ESLint over `src`
+  - `npm run test` — full Vitest run
+  - `npm run verify` — typecheck, lint, then full tests
+  - `npm run build` — production Vite build
+- At product-code checkpoint closure, run `npm run verify`, `npm run build`, and
+  `git diff --check`, unless the frozen task requires stronger verification.
+- For documentation- or instruction-only changes, use proportionate checks and do not
+  rerun functional suites unless repository policy or the active task requires them.
+- High-risk persistence or execution work requires stronger characterization,
+  migration/rollback, and red-green or mutation proof when required by the active task.
+- Automated verification and runtime/manual acceptance are separate gates. Never present
+  one as proof of the other.
 
-- `docs/PROJECT_PLAYBOOK.md.txt`
-- `docs/CURRENT_PHASE.md.txt`
-- `docs/ARCHITECTURE_DECISIONS.md.txt` — when architecture is relevant
-- the current approved RFC/spec, when one exists
+## Review discipline
 
-### Codex — implementation and independent review agent
+- Separate implementation from a final read-only review when the active task requests it.
+- A material finding blocks the gate. Never claim PASS while one remains.
+- If the task says to stop on material review findings, do not repair them during that
+  review stage.
+- Do not overclaim isolation or coverage. When relevant, distinguish `isolated`,
+  `structurally coupled`, `derived guarantee`, and `deferred`.
+- Review delegated or prior evidence proportionally against the repository when it gates
+  scope, mutation, Git closure, deployment, or release state.
 
-Claude may delegate to Codex:
+## Time architecture
 
-- suitable implementation tasks
-- focused investigations
-- bug fixes
-- test writing
-- verification
-- second-opinion / adversarial reviews
+- Canonical timestamps are UTC instants.
+- The default display timezone is `America/New_York`; display timezone may be
+  user-selectable.
+- Trading and session analytics remain anchored to `America/New_York`.
+- Replay time is UTC internally; chart labels use the selected display timezone.
+- Apply IANA timezone rules for DST. Never encode fixed UTC offsets as timezone logic.
 
-Every delegation must give Codex explicit:
+## Market-data and Replay authority
 
-- **Scope**
-- **Allowed Files**
-- **Constraints**
-- **Expected Verification**
-- **Stop Conditions**
+- Canonical Replay historical authority is 1-minute market data; higher timeframes are
+  derived from it.
+- No-lookahead is mandatory.
+- Historical execution and conditional-order decisions use canonical durable market-data
+  authority, never visual chart state.
+- Display timeframe must not redefine execution truth.
+- Cursor-gated display authority and full-history mutation authority are distinct.
 
-Codex must not broaden the task or make architectural decisions unless explicitly asked.
+## Execution and persistence
 
----
+- Replay execution history is append-only and event-sourced.
+- Durable execution and order semantics belong in domain and repository layers, not UI.
+- UI must not construct canonical fills, events, or identities owned by domain/repository
+  authority.
+- Cross-tab mutations must converge from fresh durable truth.
+- Never use revision-only retry when semantic reclassification is required.
+- Stable command identity must not silently retarget another durable object.
+- Do not perform rewrite-on-read migrations unless explicitly designed and approved.
+- Persistence migrations preserve compatible legacy reads where required.
+- Older or stale writers must fail closed when they cannot understand a newer writable
+  schema.
+- Avoid multiple durable authorities for the same semantic fact.
+- Verified writes and readback must preserve repository durability semantics.
 
-## 2. Delegation policy
+## Broker integration policy
 
-Use delegation selectively.
+- Broker and platform integrations are read-only import/sync for journaling and analytics.
+- They must never execute or route orders, or place trades from the website.
+- This applies to NinjaTrader, cTrader, MetaTrader, TradingView, and future providers
+  unless a later explicit architecture decision supersedes it.
 
-- Do **not** use Codex for trivial tasks where delegation adds latency or complexity
-  without adding confidence.
-- **Do** delegate when independent verification, focused implementation, or adversarial
-  review materially improves confidence in the result.
+## Manual acceptance and reporting
 
-### Delegated evidence is reviewed, not trusted
-
-Claude must independently re-check, against the repository itself, any delegated claim
-that gates:
-
-- scope
-- mutation
-- Git closure
-- deployment
-- release tagging
-
-### No duplicated ceremony
-
-Do not duplicate already-valid delegated investigation or verification merely for
-ceremony. Review it proportionally, and rerun only what is needed to establish
-confidence at the relevant risk boundary.
-
----
-
-## 3. No concurrent edits
-
-Never let Claude and Codex modify the same files at the same time.
-
-- One agent owns a change at a time.
-- Wait for delegated work to finish before reviewing it or continuing dependent changes.
-- Do not start parallel edits on overlapping files.
-
----
-
-## 4. Current repository state is the source of truth
-
-- Repository identity and the frozen RFC scope are **authoritative over any agent
-  report**, including Claude's own earlier reports.
-- Repository contents, tests, git state, and current documentation override stale
-  chat/session assumptions.
-- Verify factual claims against the codebase before acting, whenever practical.
-- Do not rely on remembered line numbers, old reports, or prior phase assumptions
-  without re-checking them.
-
----
-
-## 5. Preserve existing behavior
-
-- Never modify unrelated code.
-- Never remove existing functionality unless explicitly approved.
-- Prefer the smallest safe change.
-- Preserve backward compatibility.
-- Do not perform opportunistic refactors during scoped phases.
-
----
-
-## 6. RFC / phase discipline
-
-- Work only on the approved phase or task.
-- Classify every change under the Playbook's **LOW / MEDIUM / HIGH** risk-tier model
-  (`docs/PROJECT_PLAYBOOK.md.txt` §18). The tier is proposed at Discovery, confirmed by
-  the user at Scope Decision, and frozen in the RFC. It may be raised, never silently
-  lowered.
-- Follow the Simplified Hybrid Workflow (§19) and its four default approval gates (§20):
-  **A** analysis → code mutation, **B** local → Git history closure, **C** local →
-  remote/deployment, **D** deployment → canonical release marker. Do not invent extra
-  gates merely because a separate command is being run.
-- HIGH-tier work runs in the stricter exception mode (§29), where gates A–D are never
-  merged.
-- When an RFC/spec is marked **FINAL** or **FROZEN**, treat these sections as binding:
-  - Scope
-  - Allowed Files
-  - Out of Scope
-  - Stop Conditions
-  - Verification Plan
-- Do not change architecture, scope, formulas, persistence, dependencies, or file
-  boundaries unless explicitly approved.
-- If the implementation requires violating a Stop Condition or touching an unapproved
-  file, **stop and report the blocker**.
-- Do not start the next phase automatically.
-
----
-
-## 7. Git safety
-
-- Inspect `git status` before making changes.
-- Never discard pre-existing user changes.
-- Treat already-modified files as user-owned work unless the current task explicitly
-  includes them.
-- Never commit, push, reset, checkout, clean, stash, amend, rebase, tag, merge, create a
-  PR, or rewrite history unless explicitly requested.
-- When staging is approved, prefer explicit file paths over broad commands such as
-  `git add .` or `git add -A`.
-
----
-
-## 8. Verification
-
-Before declaring an implementation complete, run the checks required by the current
-task/RFC.
-
-- Prefer `npm run verify` when applicable
-  (in this repo: `typecheck` → `lint` → `test`).
-- Run `npm run build` when the task affects production behavior, or when the phase
-  requires it.
-- Preserve established baselines when the RFC requires exact warning/test/module counts.
-- Green automated tests are not a substitute for required runtime/manual verification.
-- If runtime verification requires user authentication or user-owned data, stop and guide
-  the user through the checks rather than fabricating results.
-- Report failures and discrepancies honestly; do not silently work around them.
-- A descendant commit proven by diff to change **documentation only** — no application
-  source, tests, package metadata, configuration, or workflow content — does not require
-  full functional re-acceptance. It requires deployment identity, boot/assets smoke, auth
-  initialization smoke, and a fatal-console check only. See Playbook §24.
-
----
-
-## 9. Testing discipline
-
-- Characterization tests must verify **existing** behavior, not invent new contracts.
-- Expected values should be independently derived when the RFC requires it.
-- Do not weaken tests merely to make a change pass.
-- When mutation / red-green proof is required, preserve and report the evidence.
-
----
-
-## 10. Review workflow
-
-For meaningful code changes, Claude should use Codex as an independent reviewer when the
-extra review materially improves confidence.
-
-Reviews should check:
-
-- correctness
-- scope compliance
-- architectural boundaries
-- regressions
-- missing tests
-- verification gaps
-
-Then:
-
-- Fix only validated issues.
-- Re-run the required verification after fixes.
-- Avoid endless review/fix loops — once the approved acceptance criteria are satisfied,
-  stop.
-
----
-
-## 11. Documentation discipline
-
-- Update documentation only when the approved phase/task requires it.
-- Do not rewrite historical records unless explicitly required.
-- Record measured facts, not estimated values.
-- Do not create a new Architecture Decision unless a genuine architectural decision was
-  made.
-- Durable documentation must not read like a live Git status dashboard. Do not write
-  "current HEAD is…", "origin/main is…", ahead/behind counts, "the tag does not exist
-  yet", "next gate is…", "only remaining step…", "Production currently serves build X",
-  or unchecked release-gate checkboxes into committed documentation. Use evidence
-  anchors, historical lineage, release-marker definitions, and time-scoped acceptance
-  statements instead. The Git tag reference is authoritative for canonical release state.
-  See Playbook §26.
-
----
-
-## 12. Completion reporting
-
-At the end of an approved phase/task, stop and report:
-
-- files changed
-- what changed
-- verification run
-- runtime/manual verification, if applicable
-- remaining risks
-- open questions
-- whether all exit criteria were satisfied
-
-Do not proceed into the next phase without explicit approval.
+- When browser/UI acceptance is requested, proceed one scenario or step at a time and
+  never claim an unperformed check.
+- Do not paste full passing logs or entire diffs unless explicitly asked.
+- Report concise command outcomes and counts. For failures, include only material errors,
+  failed test names, and useful `file:line` references.
+- Avoid repeating architecture already recorded here or restating the full task prompt.
+- Prefer compact gate reports: identity, changed paths, verification, material findings,
+  Git state, and decision.

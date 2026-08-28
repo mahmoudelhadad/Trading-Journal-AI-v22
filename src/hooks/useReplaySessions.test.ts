@@ -703,18 +703,18 @@ describe('mounted Replay session controller ordering', () => {
       expect([...storage.values.keys()]).toEqual([physicalKey]);
       const envelope = JSON.parse(storage.values.get(physicalKey)!);
       expect(envelope).toEqual({
-        schemaVersion: 4,
+        schemaVersion: 5,
         ownerUserId: OWNER_A,
         sessions: {
           [generatedSessionId]: expect.objectContaining({
-            schemaVersion: 4, sessionId: generatedSessionId, series: loadedSeries,
+            schemaVersion: 5, sessionId: generatedSessionId, series: loadedSeries,
             status: 'active', revision: 1, actions: [], orderEvents: [], protectionEvents: [],
           }),
         },
       });
       expect(currentState.sessions).toHaveLength(1);
       expect(currentState.sessions[0]).toMatchObject({
-        schemaVersion: 4, sessionId: generatedSessionId, series: loadedSeries,
+        schemaVersion: 5, sessionId: generatedSessionId, series: loadedSeries,
         status: 'active', revision: 1, actions: [], orderEvents: [], protectionEvents: [],
       });
       await act(async () => { await vi.advanceTimersByTimeAsync(REPLAY_CHECKPOINT_INTERVAL_MS * 2); });
@@ -4193,7 +4193,7 @@ describe('B2e-e replacePendingOrderPrice', () => {
     expect(fresh.revision).toBe(before + 1);
     expect(fresh.orderEvents.map((event) => [event.kind, event.eventUtcMs]))
       .toEqual([['created', T0], ['cancelled', T0], ['created', T0]]);
-    expect(fresh.schemaVersion).toBe(4);
+    expect(fresh.schemaVersion).toBe(5);
     await h.unmount();
   });
 

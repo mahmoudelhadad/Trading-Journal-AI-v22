@@ -100,7 +100,7 @@ describe('B2e-f1 A.3 — repository protective create', () => {
     }), progress(T0 + 60_000), ISO)).toMatchObject({ ok: false, code: 'stale_revision' });
   });
 
-  it('preserves outcome_unknown recovery and writes a full v4 envelope on the first legacy mutation', async () => {
+  it('preserves outcome_unknown recovery and writes a full current envelope on the first legacy mutation', async () => {
     const ambiguous = await withOpenTrade(setup());
     const original = ambiguous.storage.getItem.bind(ambiguous.storage);
     let reads = 0;
@@ -118,8 +118,8 @@ describe('B2e-f1 A.3 — repository protective create', () => {
     expect(await legacy.repository.createProtectiveOrder(SID, 1, protectiveCreation(), progress(), ISO))
       .toMatchObject({ ok: true });
     const envelope = JSON.parse(legacy.storage.values.get(legacy.key)!);
-    expect(envelope).toMatchObject({ schemaVersion: 4, sessions: { [SID]: {
-      schemaVersion: 4, revision: 2, protectionEvents: [expect.objectContaining({ protectiveOrderId: PROTECTIVE_ID })],
+    expect(envelope).toMatchObject({ schemaVersion: 5, sessions: { [SID]: {
+      schemaVersion: 5, revision: 2, protectionEvents: [expect.objectContaining({ protectiveOrderId: PROTECTIVE_ID })],
     } } });
     expect(envelope.sessions[SID]).not.toHaveProperty('pendingOrderFrontierUtcMs');
   });
@@ -389,7 +389,7 @@ describe('BacktestSessionRepository', () => {
   it('preserves and reports malformed, unknown-schema, and owner-mismatched raw bytes', async () => {
     for (const [raw, code] of [
       ['{broken', 'corrupt'],
-      [JSON.stringify({ schemaVersion: 5, ownerUserId: OWNER, sessions: {} }), 'unsupported_schema'],
+      [JSON.stringify({ schemaVersion: 6, ownerUserId: OWNER, sessions: {} }), 'unsupported_schema'],
       [JSON.stringify({ schemaVersion: 1, ownerUserId: OTHER, sessions: {} }), 'owner_mismatch'],
     ] as const) {
       const h = setup(); h.storage.values.set(h.key, raw);
@@ -669,7 +669,7 @@ describe('Released v1.8.0 repository characterization (B2c Phase 0)', () => {
     expect(listed.ok).toBe(true);
     if (!listed.ok) return;
     const reloaded = listed.value[0];
-    expect(reloaded.schemaVersion).toBe(4);
+    expect(reloaded.schemaVersion).toBe(5);
     expect(reloaded.orderEvents).toEqual([]);
     expect(reloaded.actions.map((entry) => entry.actionVersion)).toEqual([1, 1]);
     expect(reloaded.actions).toEqual(JSON.parse(JSON.stringify(scaleIn)));
@@ -732,7 +732,7 @@ describe('B2c Phase 2 — repository accepts legal scaled histories unchanged', 
     if (!listed.ok) return;
     expect(listed.value[0]).toEqual(final.value);
     const envelope = JSON.parse(h.storage.values.get(h.key)!);
-    expect(envelope.schemaVersion).toBe(4);
+    expect(envelope.schemaVersion).toBe(5);
     expect(Object.keys(envelope).sort()).toEqual(['ownerUserId', 'schemaVersion', 'sessions']);
     expect(envelope.sessions[SID].actions.map((entry: BacktestAction) => entry.actionVersion)).toEqual([1, 1, 1, 1]);
 
@@ -1130,7 +1130,7 @@ describe('B2e-b1 — versioned reader', () => {
     const listed = await h.repository.listSessions();
     expect(listed.ok).toBe(true);
     if (!listed.ok) return;
-    expect(listed.value[0].schemaVersion).toBe(4);
+    expect(listed.value[0].schemaVersion).toBe(5);
     expect(listed.value[0].orderEvents).toEqual([]);
     // Representation only: every released trading fact survives untouched.
     expect(listed.value[0].revision).toBe(2);
@@ -1185,7 +1185,7 @@ describe('B2e-b1 — versioned reader', () => {
   });
 
   it('classifies an unknown version as unsupported and a versionless root as corrupt', async () => {
-    for (const [schemaVersion, code] of [[5, 'unsupported_schema'], [0, 'unsupported_schema'],
+    for (const [schemaVersion, code] of [[6, 'unsupported_schema'], [0, 'unsupported_schema'],
       ['2', 'corrupt'], [undefined, 'corrupt']] as const) {
       const h = setup();
       // An unknown version is reported before its key set is judged, so a future
@@ -1226,10 +1226,10 @@ describe('B2e-b1 — first mutation upgrades the whole envelope', () => {
     expect(saved.ok).toBe(true);
 
     const envelope = JSON.parse(h.storage.values.get(h.key)!);
-    expect(envelope.schemaVersion).toBe(4);
+    expect(envelope.schemaVersion).toBe(5);
     expect(Object.keys(envelope).sort()).toEqual(['ownerUserId', 'schemaVersion', 'sessions']);
     for (const stored of Object.values<Record<string, unknown>>(envelope.sessions)) {
-      expect(stored.schemaVersion).toBe(4);
+      expect(stored.schemaVersion).toBe(5);
       expect(stored.orderEvents).toEqual([]);
       expect(stored.protectionEvents).toEqual([]);
     }
@@ -1243,7 +1243,7 @@ describe('B2e-b1 — first mutation upgrades the whole envelope', () => {
     const h = setup();
     expect((await h.repository.createSession(makeSession())).ok).toBe(true);
     const envelope = JSON.parse(h.storage.values.get(h.key)!);
-    expect(envelope.schemaVersion).toBe(4);
+    expect(envelope.schemaVersion).toBe(5);
     expect(envelope.sessions[SID].orderEvents).toEqual([]);
   });
 
@@ -1252,9 +1252,9 @@ describe('B2e-b1 — first mutation upgrades the whole envelope', () => {
     h.storage.values.set(h.key, legacyV1Envelope({ [OTHER_SID]: legacyV1Session({ sessionId: OTHER_SID, actions: [] }) }));
     expect((await h.repository.createSession(makeSession())).ok).toBe(true);
     const envelope = JSON.parse(h.storage.values.get(h.key)!);
-    expect(envelope.schemaVersion).toBe(4);
+    expect(envelope.schemaVersion).toBe(5);
     expect(Object.keys(envelope.sessions).sort()).toEqual([SID, OTHER_SID].sort());
-    for (const stored of Object.values<Record<string, unknown>>(envelope.sessions)) expect(stored.schemaVersion).toBe(4);
+    for (const stored of Object.values<Record<string, unknown>>(envelope.sessions)) expect(stored.schemaVersion).toBe(5);
   });
 });
 
@@ -1287,14 +1287,14 @@ describe('B2e-b1 — cross-bundle storage contract', () => {
     expect(BACKTEST_SESSIONS_LOCK_NAME).toBe('trading-journal-ai-backtest-sessions:mutation:v1');
   });
 
-  it('stamps envelope schemaVersion 4 so a v1/v2/v3-only bundle fails closed on it', async () => {
+  it('stamps the current envelope version so a v1/v2/v3-only bundle fails closed on it', async () => {
     const h = setup();
     expect((await h.repository.createSession(makeSession())).ok).toBe(true);
     const stored = JSON.parse(h.storage.values.get(h.key)!);
     // A released v1 bundle rejects any envelope whose version is not 1, before
     // it inspects a session and before it can write.
     expect(stored.schemaVersion).not.toBe(1);
-    expect(stored.schemaVersion).toBe(4);
+    expect(stored.schemaVersion).toBe(5);
   });
 });
 
@@ -2097,7 +2097,7 @@ describe('B2e-f1 RED — v4 repository read and migration language', () => {
     expect(h.storage.values.get(h.key)).toBe(raw);
   });
 
-  it('upgrades stored v3 to canonical v4 memory and preserves the old frontier value without a read rewrite', async () => {
+  it('upgrades stored v3 to canonical memory and preserves the old frontier value without a read rewrite', async () => {
     const h = setup();
     const raw = f1Envelope(3, f1V3Session());
     h.storage.values.set(h.key, raw);
@@ -2106,7 +2106,7 @@ describe('B2e-f1 RED — v4 repository read and migration language', () => {
     if (!listed.ok) return;
     const loaded = listed.value[0] as unknown as Record<string, unknown>;
     expect(loaded).toMatchObject({
-      schemaVersion: 4, protectionEvents: [], conditionalOrderFrontierUtcMs: T0 + 120_000,
+      schemaVersion: 5, protectionEvents: [], conditionalOrderFrontierUtcMs: T0 + 120_000,
     });
     expect(loaded).not.toHaveProperty('pendingOrderFrontierUtcMs');
     expect(h.storage.writes).toBe(0);
@@ -2116,7 +2116,7 @@ describe('B2e-f1 RED — v4 repository read and migration language', () => {
   it.each([
     ['v1', 1, f1V1Session()],
     ['v2', 2, f1V2Session()],
-  ])('upgrades stored %s to canonical v4 memory under the released bootstrap rule', async (_label, version, stored) => {
+  ])('upgrades stored %s to canonical memory under the released bootstrap rule', async (_label, version, stored) => {
     const h = setup();
     const raw = f1Envelope(version as number, stored);
     h.storage.values.set(h.key, raw);
@@ -2125,7 +2125,7 @@ describe('B2e-f1 RED — v4 repository read and migration language', () => {
     if (!listed.ok) return;
     const loaded = listed.value[0] as unknown as Record<string, unknown>;
     expect(loaded).toMatchObject({
-      schemaVersion: 4,
+      schemaVersion: 5,
       orderEvents: [],
       protectionEvents: [],
       conditionalOrderFrontierUtcMs: T0 + 120_000,
@@ -2136,28 +2136,28 @@ describe('B2e-f1 RED — v4 repository read and migration language', () => {
   });
 });
 
-describe('B2e-f1 RED — v4 verified-write language', () => {
-  it('writes the exact current v4 envelope and session shape on first creation', async () => {
+describe('B2e-f1 preserved semantics under the current verified-write language', () => {
+  it('writes the exact current envelope and session shape on first creation', async () => {
     const h = setup();
     expect((await h.repository.createSession(makeSession())).ok).toBe(true);
     const envelope = JSON.parse(h.storage.values.get(h.key)!);
-    expect(envelope.schemaVersion).toBe(4);
+    expect(envelope.schemaVersion).toBe(5);
     expect(envelope.sessions[SID]).toMatchObject({
-      schemaVersion: 4,
+      schemaVersion: 5,
       protectionEvents: [],
       conditionalOrderFrontierUtcMs: T0,
     });
     expect(envelope.sessions[SID]).not.toHaveProperty('pendingOrderFrontierUtcMs');
   });
 
-  it('turns the first real legacy mutation into one complete v4 envelope', async () => {
+  it('turns the first real legacy mutation into one complete current envelope', async () => {
     const h = setup();
     h.storage.values.set(h.key, f1Envelope(1, f1V1Session()));
     expect((await h.repository.saveProgress(SID, 1, progress(T0 + 180_000), ISO)).ok).toBe(true);
     const envelope = JSON.parse(h.storage.values.get(h.key)!);
-    expect(envelope.schemaVersion).toBe(4);
+    expect(envelope.schemaVersion).toBe(5);
     expect(envelope.sessions[SID]).toMatchObject({
-      schemaVersion: 4,
+      schemaVersion: 5,
       protectionEvents: [],
       conditionalOrderFrontierUtcMs: T0 + 120_000,
     });
@@ -2195,7 +2195,7 @@ describe('B2e-f1 verified-write rejection matrix', () => {
 
   it('rejects an unknown-future readback in verified-write mode', async () => {
     const h = setup();
-    h.storage.substituteWrite = f1Envelope(5, f1V4Session({ schemaVersion: 5 }));
+    h.storage.substituteWrite = f1Envelope(6, f1V4Session({ schemaVersion: 6 }));
     expect(await h.repository.createSession(makeSession()))
       .toMatchObject({ ok: false, code: 'verification_failed' });
   });
@@ -2211,6 +2211,129 @@ describe('B2e-f1 verified-write rejection matrix', () => {
         : { ok: true as const };
     };
     expect(staleV3Writer()).toMatchObject({ ok: false, code: 'unsupported_schema' });
+    expect(h.storage.writes).toBe(0);
+    expect(h.storage.values.get(h.key)).toBe(raw);
+  });
+});
+
+// B2e-f3a.1 freezes v4 as an independent decode-only language. This fixture is
+// deliberately not implemented with the current repository/parser: it models
+// the released v4 bundle's own version gate and write ordering.
+const runStaleV4ProgressWriter = (
+  storage: Pick<RawStorage, 'getItem' | 'setItem'>, key: string,
+): { ok: true } | { ok: false; code: 'unsupported_schema' } => {
+  const raw = storage.getItem(key);
+  if (raw === null) return { ok: true };
+  const observed = JSON.parse(raw) as { schemaVersion?: unknown };
+  if (typeof observed.schemaVersion !== 'number' || observed.schemaVersion > 4) {
+    return { ok: false, code: 'unsupported_schema' };
+  }
+  storage.setItem(key, raw);
+  return { ok: true };
+};
+
+describe('B2e-f3a.1 RED — writable schema v5 capability fence', () => {
+  it('writes the exact same-shape v5 language', async () => {
+    const h = setup();
+    expect((await h.repository.createSession(makeSession())).ok).toBe(true);
+    const envelope = JSON.parse(h.storage.values.get(h.key)!);
+    const stored = envelope.sessions[SID];
+    expect(envelope.schemaVersion).toBe(5);
+    expect(stored.schemaVersion).toBe(5);
+    expect(Object.keys(stored).sort()).toEqual([
+      'actions', 'conditionalOrderFrontierUtcMs', 'createdAt', 'cursorUtcMs', 'displayTimeframe',
+      'orderEvents', 'protectionEvents', 'revision', 'schemaVersion', 'series', 'sessionId', 'speed',
+      'startedAtReplayUtcMs', 'status', 'updatedAt',
+    ]);
+  });
+
+  it('round-trips exact v5 bytes without a read write', async () => {
+    const h = setup();
+    expect((await h.repository.createSession(makeSession())).ok).toBe(true);
+    const raw = h.storage.values.get(h.key)!;
+    const stored = JSON.parse(raw).sessions[SID];
+    const writes = h.storage.writes;
+    const listed = await h.repository.listSessions();
+    expect(listed.ok && listed.value[0]).toEqual(stored);
+    expect(h.storage.writes).toBe(writes);
+    expect(h.storage.values.get(h.key)).toBe(raw);
+  });
+
+  it.each([
+    ['v1', 1, f1V1Session()],
+    ['v2', 2, f1V2Session()],
+    ['v3', 3, f1V3Session()],
+    ['v4', 4, f1V4Session()],
+  ])('decodes %s to canonical v5 memory without rewriting storage', async (_label, version, stored) => {
+    const h = setup();
+    const raw = f1Envelope(version as number, stored);
+    h.storage.values.set(h.key, raw);
+    const listed = await h.repository.listSessions();
+    expect(listed.ok && listed.value[0].schemaVersion).toBe(5);
+    expect(h.storage.writes).toBe(0);
+    expect(h.storage.values.get(h.key)).toBe(raw);
+  });
+
+  it('preserves every accepted v4 durable field while changing only schemaVersion in memory', async () => {
+    const h = setup();
+    const stored = f1V4Session({
+      actions: [action()],
+      protectionEvents: [{
+        kind: 'CREATED', protectiveOrderId: PROTECTIVE_ID, tradeId: TID,
+        eventUtcMs: T0, type: 'stop_loss', price: 99.75, capturedReferencePrice: 100.13,
+      }],
+    });
+    const raw = f1Envelope(4, stored);
+    h.storage.values.set(h.key, raw);
+    const listed = await h.repository.listSessions();
+    expect(listed.ok && listed.value[0]).toEqual({ ...stored, schemaVersion: 5 });
+    expect(h.storage.writes).toBe(0);
+    expect(h.storage.values.get(h.key)).toBe(raw);
+  });
+
+  it('keeps a no-op v4 command read-only', async () => {
+    const h = setup();
+    const raw = f1Envelope(4, f1V4Session());
+    h.storage.values.set(h.key, raw);
+    const result = await h.repository.advanceConditionalOrderFrontier(SID, 1, T0 + 60_000);
+    expect(result).toMatchObject({ ok: true, idempotent: true, value: { schemaVersion: 5, revision: 1 } });
+    expect(h.storage.writes).toBe(0);
+    expect(h.storage.values.get(h.key)).toBe(raw);
+  });
+
+  it.each([
+    ['v1', 1, f1V1Session()],
+    ['v2', 2, f1V2Session()],
+    ['v3', 3, f1V3Session()],
+    ['v4', 4, f1V4Session()],
+  ])('writes one complete v5 envelope on the first real %s mutation', async (_label, version, stored) => {
+    const h = setup();
+    h.storage.values.set(h.key, f1Envelope(version as number, stored));
+    expect((await h.repository.saveProgress(SID, 1, progress(T0 + 180_000), ISO)).ok).toBe(true);
+    const envelope = JSON.parse(h.storage.values.get(h.key)!);
+    expect(h.storage.writes).toBe(1);
+    expect(envelope.schemaVersion).toBe(5);
+    expect(envelope.sessions[SID]).toMatchObject({
+      schemaVersion: 5, revision: 2, protectionEvents: [],
+      conditionalOrderFrontierUtcMs: T0 + 120_000,
+    });
+  });
+
+  it('rejects a byte-equivalent v4 readback in verified-write mode', async () => {
+    const h = setup();
+    h.storage.substituteWrite = f1Envelope(4, f1V4Session({
+      cursorUtcMs: T0, conditionalOrderFrontierUtcMs: T0,
+    }));
+    expect(await h.repository.createSession(makeSession()))
+      .toMatchObject({ ok: false, code: 'verification_failed' });
+  });
+
+  it('keeps stale v4 writer logic outside the v5 parser and preserves v5 bytes exactly', async () => {
+    const h = setup();
+    const raw = f1Envelope(5, { ...f1V4Session(), schemaVersion: 5 });
+    h.storage.values.set(h.key, raw);
+    expect(runStaleV4ProgressWriter(h.storage, h.key))
+      .toEqual({ ok: false, code: 'unsupported_schema' });
     expect(h.storage.writes).toBe(0);
     expect(h.storage.values.get(h.key)).toBe(raw);
   });
@@ -2313,14 +2436,14 @@ describe('B2e-c4 — v1/v2/v3 byte language', () => {
     const writes = h.storage.writes;
 
     const listed = await h.repository.listSessions();
-    expect(listed.ok && listed.value[0].schemaVersion).toBe(4);
+    expect(listed.ok && listed.value[0].schemaVersion).toBe(5);
     expect(listed.ok && listed.value[0].conditionalOrderFrontierUtcMs).toBe(T0 + 300_000);
     // Reading NEVER rewrites: the stored bytes are still exactly v2.
     expect(h.storage.writes).toBe(writes);
     expect(h.storage.values.get(h.key)).toBe(raw);
   });
 
-  it('rewrites the WHOLE envelope as v4 on the first real mutation, from either legacy version', async () => {
+  it('rewrites the WHOLE envelope as current on the first real mutation, from either legacy version', async () => {
     for (const [version, session, revision] of [[1, legacyV1Session(), 2], [2, v2Session(), 1]] as const) {
       const h = setup();
       const other = '22222222-2222-4222-8222-222222222222';
@@ -2330,12 +2453,12 @@ describe('B2e-c4 — v1/v2/v3 byte language', () => {
 
       expect((await h.repository.saveProgress(SID, revision, progress(T0 + 60_000), '2026-08-14T12:09:00.000Z')).ok, String(version)).toBe(true);
       const written = JSON.parse(h.storage.values.get(h.key)!);
-      expect(written.schemaVersion, String(version)).toBe(4);
+      expect(written.schemaVersion, String(version)).toBe(5);
       expect(Object.keys(written).sort()).toEqual(['ownerUserId', 'schemaVersion', 'sessions']);
       // EVERY session becomes exact v4 bytes, including the untouched one —
       // whose revision and recency are preserved exactly as stored.
       for (const stored of Object.values<Record<string, unknown>>(written.sessions)) {
-        expect(stored.schemaVersion, String(version)).toBe(4);
+        expect(stored.schemaVersion, String(version)).toBe(5);
         expect(typeof stored.conditionalOrderFrontierUtcMs).toBe('number');
         expect(stored.protectionEvents).toEqual([]);
       }
@@ -2362,19 +2485,19 @@ describe('B2e-c4 — v1/v2/v3 byte language', () => {
   it('fails a stale reader closed on future bytes rather than letting it clobber them', async () => {
     const h = setup();
     await h.repository.createSession(makeSession());
-    const v4Raw = h.storage.values.get(h.key)!;
+    const currentRaw = h.storage.values.get(h.key)!;
     // A bundle that predates v4 recognizes only its own versions, so the shared
     // storage key and Web Lock leave it able to see the newer language and stop.
-    expect(JSON.parse(v4Raw).schemaVersion).toBe(4);
+    expect(JSON.parse(currentRaw).schemaVersion).toBe(5);
     const stale = createBacktestSessionRepository(h.scope, {
       runExclusive: async (_name, task) => task(),
     });
     // Same repository, but proving the reader's own contract: an unknown FUTURE
     // version is unsupported rather than corrupt, so nothing overwrites it.
-    h.storage.values.set(h.key, envelope({}, 5));
+    h.storage.values.set(h.key, envelope({}, 6));
     expect(await stale.listSessions()).toMatchObject({ ok: false, code: 'unsupported_schema' });
     expect(await stale.saveProgress(SID, 1, progress(), ISO)).toMatchObject({ ok: false, code: 'unsupported_schema' });
-    expect(h.storage.values.get(h.key)).toBe(envelope({}, 5));
+    expect(h.storage.values.get(h.key)).toBe(envelope({}, 6));
   });
 });
 
@@ -2410,7 +2533,7 @@ describe('B2e-e — repository replace command', () => {
     ]);
     expect(stored.actions).toEqual([]);
     expect(stored).toMatchObject({ cursorUtcMs: T0, displayTimeframe: '5m', speed: 2, updatedAt: '2026-08-14T12:07:00.000Z' });
-    expect(stored.schemaVersion).toBe(4);
+    expect(stored.schemaVersion).toBe(5);
     expect(validateBacktestSession(stored)).toBe(true);
   });
 

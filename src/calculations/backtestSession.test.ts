@@ -226,7 +226,7 @@ const exit = (overrides: Partial<Extract<BacktestAction, { kind: 'exit' }>> = {}
 
 describe('Backtest session domain', () => {
   it('creates an explicit active session with immutable 1m series facts', () => {
-    expect(session()).toEqual(expect.objectContaining({ schemaVersion: 4, orderEvents: [], protectionEvents: [], sessionId: SESSION_ID, status: 'active', revision: 1, actions: [], startedAtReplayUtcMs: T0 }));
+    expect(session()).toEqual(expect.objectContaining({ schemaVersion: 5, orderEvents: [], protectionEvents: [], sessionId: SESSION_ID, status: 'active', revision: 1, actions: [], startedAtReplayUtcMs: T0 }));
     // A fresh session has crossed nothing, so its creation cursor IS its frontier.
     expect(session().conditionalOrderFrontierUtcMs).toBe(T0);
     expect(session().series).toEqual({ root: 'NQ', expiryYear: 2026, expiryMonth: 9, timeframe: '1m' });
@@ -551,7 +551,7 @@ const scaledSession = (
   initialStopPrice: number | null = null,
   decisionStepMs = 60_000,
 ): BacktestSession => ({
-  schemaVersion: 4, sessionId: SCALE_SESSION_ID,
+  schemaVersion: 5, sessionId: SCALE_SESSION_ID,
   series: { root, expiryYear: 2026, expiryMonth: 9, timeframe: '1m' },
   status: 'active', createdAt: SCALE_ISO, updatedAt: SCALE_ISO,
   startedAtReplayUtcMs: SCALE_T0, cursorUtcMs: SCALE_T0 + legs.length * 60_000,
@@ -1179,7 +1179,7 @@ const pendingEntry = (overrides: Record<string, unknown> = {}) => ({
 
 /** A canonical v4 session whose single pending order created, then filled. */
 const pendingSession = (overrides: Record<string, unknown> = {}): unknown => ({
-  schemaVersion: 4, sessionId: SESSION_ID, conditionalOrderFrontierUtcMs: T0,
+  schemaVersion: 5, sessionId: SESSION_ID, conditionalOrderFrontierUtcMs: T0,
   series: { root: 'NQ', expiryYear: 2026, expiryMonth: 9, timeframe: '1m' },
   status: 'active', createdAt: ISO, updatedAt: ISO,
   startedAtReplayUtcMs: T0, cursorUtcMs: BAR_CLOSE, displayTimeframe: '1m', speed: 1,
@@ -1423,7 +1423,7 @@ describe('B2e-b1 legacy v1 upgrade', () => {
     expect(validateLegacyBacktestSessionV1(closed)).toBe(true);
     const upgraded = upgradeLegacyBacktestSession(closed as never);
     expect(validateBacktestSession(upgraded)).toBe(true);
-    expect(upgraded.schemaVersion).toBe(4);
+    expect(upgraded.schemaVersion).toBe(5);
     expect(upgraded.orderEvents).toEqual([]);
     expect(upgraded.revision).toBe(3);
     expect(upgraded.actions).toEqual(closed.actions);
@@ -2130,7 +2130,7 @@ describe('B2e-c4 v2 byte language and legacy bootstrap', () => {
     };
     expect(validateLegacyBacktestSessionV1(v1)).toBe(true);
     const upgraded = upgradeLegacyBacktestSession(v1 as never);
-    expect(upgraded.schemaVersion).toBe(4);
+    expect(upgraded.schemaVersion).toBe(5);
     expect(upgraded.orderEvents).toEqual([]);
     expect(upgraded.protectionEvents).toEqual([]);
     expect(upgraded.conditionalOrderFrontierUtcMs).toBe(T0 + 120_000);
@@ -2196,7 +2196,7 @@ describe('B2e-e atomic pending-order price replacement', () => {
   it('keeps the session at schema v4 and adds no field of its own', () => {
     const working = workingSession();
     const replaced = appendPendingOrderReplaced(working, replacement(), progress(), ISO);
-    expect(replaced.schemaVersion).toBe(4);
+    expect(replaced.schemaVersion).toBe(5);
     expect(Object.keys(replaced).sort()).toEqual(Object.keys(working).sort());
   });
 

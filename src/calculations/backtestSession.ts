@@ -13,12 +13,14 @@ import { REPLAY_SPEEDS, type ReplaySpeed, type ReplayTimeframe } from '@apptypes
 import {
   BACKTEST_ACTION_VERSION, BACKTEST_FILL_BASIS, BACKTEST_SESSION_SCHEMA_VERSION,
   BACKTEST_SESSION_SCHEMA_VERSION_V1, BACKTEST_SESSION_SCHEMA_VERSION_V2,
-  BACKTEST_SESSION_SCHEMA_VERSION_V3, PENDING_ORDER_FILL_BASIS, PROTECTIVE_ORDER_FILL_BASIS,
+  BACKTEST_SESSION_SCHEMA_VERSION_V3, BACKTEST_SESSION_SCHEMA_VERSION_V4,
+  PENDING_ORDER_FILL_BASIS, PROTECTIVE_ORDER_FILL_BASIS,
   type BacktestAction, type BacktestClosedTrade, type BacktestEntryAction, type BacktestExitAction,
   type BacktestOpenPosition, type BacktestSession, type BacktestSessionProjection,
   type BacktestSessionSeries, type ExecutionFill, type MarketExecutionFill,
   type PendingExecutionFill, type ProtectiveExecutionFill, type SessionProgress,
   type StoredBacktestSessionV1, type StoredBacktestSessionV2, type StoredBacktestSessionV3,
+  type StoredBacktestSessionV4,
 } from '@apptypes/backtestSession.js';
 import {
   PROTECTIVE_ORDER_TYPES, type ProtectiveOrderCreatedEvent, type ProtectiveOrderEvent, type ProtectiveOrderType,
@@ -755,7 +757,8 @@ function scanSessionActions(
 }
 
 function validateSessionCommonFields(
-  s: BacktestSession | StoredBacktestSessionV1 | StoredBacktestSessionV2 | StoredBacktestSessionV3,
+  s: BacktestSession | StoredBacktestSessionV1 | StoredBacktestSessionV2 | StoredBacktestSessionV3
+    | StoredBacktestSessionV4,
 ): boolean {
   return isUuid(s.sessionId) && isValidSessionSeries(s.series)
     && (s.status === 'active' || s.status === 'completed') && isIsoUtc(s.createdAt) && isIsoUtc(s.updatedAt)
@@ -972,6 +975,20 @@ export function validateLegacyBacktestSessionV3(value: unknown): value is Stored
     && validateSessionOrderEvents(s as unknown as BacktestSession, positionSpans);
 }
 
+/** Frozen B2e-f1/f2 v4 bytes: same fields and semantics as canonical v5. */
+export function validateLegacyBacktestSessionV4(value: unknown): value is StoredBacktestSessionV4 {
+  if (!value || typeof value !== 'object') return false;
+  const s = value as StoredBacktestSessionV4;
+  if (!hasExactKeys(value, SESSION_KEYS) || s.schemaVersion !== BACKTEST_SESSION_SCHEMA_VERSION_V4
+    || !validateSessionCommonFields(s) || !Array.isArray(s.orderEvents)
+    || !Array.isArray(s.protectionEvents)
+    || !isUtcMs(s.conditionalOrderFrontierUtcMs)) return false;
+  const positionSpans = scanSessionActions(s as unknown as BacktestSession, true, true);
+  return positionSpans !== null
+    && validateSessionOrderEvents(s as unknown as BacktestSession, positionSpans)
+    && validateSessionProtectionEvents(s as unknown as BacktestSession, positionSpans);
+}
+
 /**
  * The frontier a legacy record is admitted with.
  *
@@ -1027,6 +1044,11 @@ export function upgradeLegacyBacktestSessionV3(session: StoredBacktestSessionV3)
     ...rest, schemaVersion: BACKTEST_SESSION_SCHEMA_VERSION, protectionEvents: [],
     conditionalOrderFrontierUtcMs: pendingOrderFrontierUtcMs,
   };
+}
+
+/** v4 to v5 is a version-only capability cutover; every durable field survives. */
+export function upgradeLegacyBacktestSessionV4(session: StoredBacktestSessionV4): BacktestSession {
+  return { ...session, schemaVersion: BACKTEST_SESSION_SCHEMA_VERSION };
 }
 
 export function validateBacktestSession(value: unknown): value is BacktestSession {

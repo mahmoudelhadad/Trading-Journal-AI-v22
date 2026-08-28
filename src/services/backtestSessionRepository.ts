@@ -4,9 +4,10 @@ import {
   appendPendingOrderFill, appendPendingOrderReplaced, buildPendingFillEntryAction, canonicalActionEqual,
   appendProtectiveOrderCancelled, appendProtectiveOrderCreated, isUuid, projectBacktestSession,
   resolvePendingFillDecision, upgradeLegacyBacktestSession, upgradeLegacyBacktestSessionV2,
-  upgradeLegacyBacktestSessionV3, validateBacktestAction, validateBacktestSession,
+  upgradeLegacyBacktestSessionV3, upgradeLegacyBacktestSessionV4,
+  validateBacktestAction, validateBacktestSession,
   validateLegacyBacktestSessionV1, validateLegacyBacktestSessionV2,
-  validateLegacyBacktestSessionV3, workingPendingOrders,
+  validateLegacyBacktestSessionV3, validateLegacyBacktestSessionV4, workingPendingOrders,
   type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
   type ProtectiveOrderCancellation, type ProtectiveOrderCreation,
 } from '@calculations/backtestSession.js';
@@ -23,7 +24,8 @@ export const BACKTEST_SESSIONS_STORAGE_KEY = 'fxj_v4_backtest_sessions' as const
  * discover a newer schema and fail closed instead of clobbering it.
  */
 export const BACKTEST_SESSIONS_LOCK_NAME = 'trading-journal-ai-backtest-sessions:mutation:v1';
-const BACKTEST_SESSIONS_ENVELOPE_VERSION = 4 as const;
+const BACKTEST_SESSIONS_ENVELOPE_VERSION = 5 as const;
+const BACKTEST_SESSIONS_ENVELOPE_VERSION_V4 = 4 as const;
 const BACKTEST_SESSIONS_ENVELOPE_VERSION_V3 = 3 as const;
 const BACKTEST_SESSIONS_ENVELOPE_VERSION_V2 = 2 as const;
 const BACKTEST_SESSIONS_ENVELOPE_VERSION_V1 = 1 as const;
@@ -33,14 +35,14 @@ const ENVELOPE_KEYS = ['schemaVersion', 'ownerUserId', 'sessions'] as const;
  * How `parseEnvelope` is being used.
  *
  * A boolean named for whichever version happened to be current could not
- * express "v1 through v4 are readable, but only v4 verifies a write", so the
+ * express "v1 through v5 are readable, but only v5 verifies a write", so the
  * intent is named instead. `'read_compatible'` decodes every known version and
  * upgrades legacy records IN MEMORY; `'verify_current'` switches that off so a
  * write is checked against the bytes actually stored.
  */
 type EnvelopeParseMode = 'read_compatible' | 'verify_current';
 
-/** Canonical in-memory envelope. Only v4 is ever written. */
+/** Canonical in-memory envelope. Only v5 is ever written. */
 interface BacktestSessionsEnvelope {
   schemaVersion: typeof BACKTEST_SESSIONS_ENVELOPE_VERSION;
   ownerUserId: string;
@@ -252,7 +254,8 @@ function parseEnvelope(
   const readable = mode === 'read_compatible'
     && (version === BACKTEST_SESSIONS_ENVELOPE_VERSION_V1
       || version === BACKTEST_SESSIONS_ENVELOPE_VERSION_V2
-      || version === BACKTEST_SESSIONS_ENVELOPE_VERSION_V3);
+      || version === BACKTEST_SESSIONS_ENVELOPE_VERSION_V3
+      || version === BACKTEST_SESSIONS_ENVELOPE_VERSION_V4);
   if (version !== BACKTEST_SESSIONS_ENVELOPE_VERSION && !readable) {
     return fail('unsupported_schema', 'Stored Replay sessions use an unsupported schema.');
   }
@@ -277,6 +280,9 @@ function parseEnvelope(
     } else if (version === BACKTEST_SESSIONS_ENVELOPE_VERSION_V3) {
       if (!validateLegacyBacktestSessionV3(session) || id !== session.sessionId) return fail('corrupt', 'Stored Replay sessions failed validation.');
       sessions[id] = upgradeLegacyBacktestSessionV3(session);
+    } else if (version === BACKTEST_SESSIONS_ENVELOPE_VERSION_V4) {
+      if (!validateLegacyBacktestSessionV4(session) || id !== session.sessionId) return fail('corrupt', 'Stored Replay sessions failed validation.');
+      sessions[id] = upgradeLegacyBacktestSessionV4(session);
     } else {
       if (!validateBacktestSession(session) || id !== session.sessionId) return fail('corrupt', 'Stored Replay sessions failed validation.');
       sessions[id] = session;
@@ -350,7 +356,7 @@ export function createBacktestSessionRepository(
     try { observed = scope.getRaw(BACKTEST_SESSIONS_STORAGE_KEY); }
     catch { return fail('outcome_unknown', 'The write may have succeeded but could not be verified.'); }
     if (observed !== serialized) return fail('verification_failed', 'The Replay-session write did not verify.');
-    // Strictly the CURRENT version: the compatible reader upgrades v1/v2/v3
+    // Strictly the CURRENT version: the compatible reader upgrades v1/v2/v3/v4
     // records in memory, so it would happily "verify" bytes that are not what
     // this write intended. The byte comparison above already rejects any such
     // divergence, so this is defence in depth rather than the primary guard.

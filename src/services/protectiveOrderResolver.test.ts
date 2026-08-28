@@ -48,7 +48,7 @@ function cancelled(protectiveOrderId: string, eventUtcMs: number): ProtectiveOrd
 
 function session(overrides: Partial<BacktestSession> = {}): BacktestSession {
   return {
-    schemaVersion: 4, sessionId: SESSION_ID,
+    schemaVersion: 5, sessionId: SESSION_ID,
     series: { root: 'NQ', expiryYear: 2026, expiryMonth: 9, timeframe: '1m' },
     status: 'active', createdAt: ISO, updatedAt: ISO, startedAtReplayUtcMs: DAY1,
     cursorUtcMs: B, displayTimeframe: '1m', speed: 1, revision: 1,

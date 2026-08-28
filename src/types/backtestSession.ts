@@ -4,15 +4,17 @@ import type { ProtectiveOrderEvent } from './protectiveOrder.js';
 import type { ReplaySpeed, ReplayTimeframe } from './replay.js';
 
 /**
- * The canonical persisted session schema. v4 adds protective history and
- * generalizes the conditional-order frontier; v3 is the frozen pending-frontier
- * shape, v2 added pending history, and v1 predates both.
+ * The canonical persisted session schema. v5 is the same durable shape as v4
+ * and exists only as a stale-writer capability fence. v4 added protective
+ * history and generalized the conditional-order frontier; v3 is the frozen
+ * pending-frontier shape, v2 added pending history, and v1 predates both.
  *
- * All four versions remain readable, but only v4 is ever written. Legacy
+ * All five versions remain readable, but only v5 is ever written. Legacy
  * records upgrade in memory on read and the first real persisted mutation
- * serializes the whole envelope as v4.
+ * serializes the whole envelope as v5.
  */
-export const BACKTEST_SESSION_SCHEMA_VERSION = 4 as const;
+export const BACKTEST_SESSION_SCHEMA_VERSION = 5 as const;
+export const BACKTEST_SESSION_SCHEMA_VERSION_V4 = 4 as const;
 export const BACKTEST_SESSION_SCHEMA_VERSION_V3 = 3 as const;
 export const BACKTEST_SESSION_SCHEMA_VERSION_V2 = 2 as const;
 export const BACKTEST_SESSION_SCHEMA_VERSION_V1 = 1 as const;
@@ -145,7 +147,7 @@ export interface BacktestSession extends SessionProgress {
  * The frozen released v1 stored session: identical to the canonical shape except
  * that it carries no `orderEvents`, no frontier, and its fills are all Market.
  * Decode-only — `upgradeLegacyBacktestSession` converts a validated v1 record to
- * canonical v4 in memory, and nothing ever writes this shape back.
+ * canonical v5 in memory, and nothing ever writes this shape back.
  */
 export type StoredBacktestSessionV1 =
   Omit<BacktestSession, 'schemaVersion' | 'orderEvents' | 'protectionEvents' | 'conditionalOrderFrontierUtcMs'>
@@ -166,6 +168,11 @@ export type StoredBacktestSessionV3 =
     schemaVersion: typeof BACKTEST_SESSION_SCHEMA_VERSION_V3;
     pendingOrderFrontierUtcMs: number;
   };
+
+/** Frozen B2e-f1/f2 v4 bytes. Decode-only; v5 has the same fields. */
+export type StoredBacktestSessionV4 =
+  Omit<BacktestSession, 'schemaVersion'>
+  & { schemaVersion: typeof BACKTEST_SESSION_SCHEMA_VERSION_V4 };
 
 /**
  * Derived-only B2c aggregates. These are projected from canonical Entry/Exit

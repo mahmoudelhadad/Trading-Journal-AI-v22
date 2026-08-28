@@ -687,6 +687,12 @@ function spansOverlap(a: Span, b: Span): boolean {
   return a.fromUtcMs < b.toUtcMs && b.fromUtcMs < a.toUtcMs;
 }
 
+function protectiveSiblingPricesOrdered(
+  side: 'long' | 'short', stopPrice: number, takePrice: number,
+): boolean {
+  return side === 'long' ? stopPrice < takePrice : takePrice < stopPrice;
+}
+
 /**
  * The action fold shared by both byte languages: it proves the canonical
  * transition history and reports the spans during which a position is open.
@@ -812,7 +818,8 @@ function validateSessionProtectionEvents(s: BacktestSession, positionSpans: Posi
       if (left.origin.type === right.origin.type) return false;
       const stop = left.origin.type === 'stop_loss' ? left.origin : right.origin;
       const take = left.origin.type === 'take_profit' ? left.origin : right.origin;
-      if (stop.price >= take.price) return false;
+      const side = left.trade?.side;
+      if (side === undefined || !protectiveSiblingPricesOrdered(side, stop.price, take.price)) return false;
     }
   }
 
@@ -1122,7 +1129,7 @@ export function appendProtectiveOrderCreated(
   if (sibling !== undefined) {
     const stopPrice = creation.type === 'stop_loss' ? creation.price : sibling.price;
     const takePrice = creation.type === 'take_profit' ? creation.price : sibling.price;
-    if (stopPrice >= takePrice) throw new Error('invalid_protection');
+    if (!protectiveSiblingPricesOrdered(open.side, stopPrice, takePrice)) throw new Error('invalid_protection');
   }
   if (progress.cursorUtcMs < session.conditionalOrderFrontierUtcMs) throw new Error('behind_frontier');
   if (progress.cursorUtcMs > session.conditionalOrderFrontierUtcMs && working.length > 0) {

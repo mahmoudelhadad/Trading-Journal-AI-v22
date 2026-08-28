@@ -38,6 +38,32 @@ const openSession = (side: 'long' | 'short' = 'long') => appendBacktestAction(
   session(), entry({ side, initialStopPrice: side === 'long' ? 99 : 101 }), progress(), ISO,
 );
 
+const protectiveEvent = (
+  type: ProtectiveOrderCreation['type'], price: number, capturedReferencePrice: number,
+  protectiveOrderId = type === 'stop_loss' ? PROTECTION_ID : PROTECTION_ID_2,
+) => ({
+  kind: 'CREATED' as const, protectiveOrderId, tradeId: TRADE_ID,
+  eventUtcMs: T0, type, price, capturedReferencePrice,
+});
+
+describe('B2e-f1 side-aware protective sibling history', () => {
+  it.each([
+    ['valid long SL < TP', 'long', 99.75, 100.25, 100.13, 100.13, true],
+    ['invalid long SL >= TP', 'long', 100.25, 100.25, 101, 99, false],
+    ['valid short TP < SL', 'short', 100.25, 99.75, 100.13, 100.13, true],
+    ['invalid short TP >= SL', 'short', 100.25, 100.25, 100, 101, false],
+  ] as const)('%s', (_label, side, stopPrice, takePrice, stopQ, takeQ, expected) => {
+    const open = openSession(side);
+    expect(validateBacktestSession({
+      ...open,
+      protectionEvents: [
+        protectiveEvent('stop_loss', stopPrice, stopQ),
+        protectiveEvent('take_profit', takePrice, takeQ),
+      ],
+    })).toBe(expected);
+  });
+});
+
 describe('B2e-f1 A.3 protective create domain', () => {
   it.each([
     ['long SL', 'long', 'stop_loss', 99.75, 100.13],
@@ -78,7 +104,7 @@ describe('B2e-f1 A.3 protective create domain', () => {
     expect(() => appendProtectiveOrderCreated(cancelled, protection(), progress(), ISO)).toThrow('invalid_protection');
   });
 
-  it('rejects duplicate working types, preserves valid siblings, and enforces SL < TP', () => {
+  it('rejects duplicate working types and preserves valid long siblings', () => {
     const first = appendProtectiveOrderCreated(openSession(), protection(), progress(), ISO);
     expect(() => appendProtectiveOrderCreated(first, protection({ protectiveOrderId: PROTECTION_ID_2 }), progress(), ISO))
       .toThrow('invalid_protection');
@@ -90,6 +116,43 @@ describe('B2e-f1 A.3 protective create domain', () => {
     const narrowStop = appendProtectiveOrderCreated(openSession(), protection({ price: 99.75 }), progress(), ISO);
     expect(() => appendProtectiveOrderCreated(narrowStop, protection({
       protectiveOrderId: PROTECTION_ID_2, type: 'take_profit', price: 99.5, capturedReferencePrice: 99.25,
+    }), progress(), ISO)).toThrow('invalid_protection');
+  });
+
+  it.each([
+    ['long', 'stop_loss', 99.75, 100.13, 100.25, 100.13],
+    ['long', 'take_profit', 100.25, 100.13, 99.75, 100.13],
+    ['short', 'stop_loss', 100.25, 100.13, 99.75, 100.13],
+    ['short', 'take_profit', 99.75, 100.13, 100.25, 100.13],
+  ] as const)('accepts valid %s siblings created %s first', (
+    side, firstType, firstPrice, firstQ, secondPrice, secondQ,
+  ) => {
+    const secondType = firstType === 'stop_loss' ? 'take_profit' : 'stop_loss';
+    const first = appendProtectiveOrderCreated(openSession(side), protection({
+      type: firstType, price: firstPrice, capturedReferencePrice: firstQ,
+    }), progress(), ISO);
+    const paired = appendProtectiveOrderCreated(first, protection({
+      protectiveOrderId: PROTECTION_ID_2, type: secondType,
+      price: secondPrice, capturedReferencePrice: secondQ,
+    }), progress(), ISO);
+    expect(validateBacktestSession(paired)).toBe(true);
+  });
+
+  it.each([
+    ['long', 'stop_loss', 100.25, 101, 100.25, 99],
+    ['long', 'take_profit', 100.25, 99, 100.25, 101],
+    ['short', 'stop_loss', 100.25, 100, 100.25, 101],
+    ['short', 'take_profit', 100.25, 101, 100.25, 100],
+  ] as const)('rejects equal %s siblings created %s first', (
+    side, firstType, firstPrice, firstQ, secondPrice, secondQ,
+  ) => {
+    const secondType = firstType === 'stop_loss' ? 'take_profit' : 'stop_loss';
+    const first = appendProtectiveOrderCreated(openSession(side), protection({
+      type: firstType, price: firstPrice, capturedReferencePrice: firstQ,
+    }), progress(), ISO);
+    expect(() => appendProtectiveOrderCreated(first, protection({
+      protectiveOrderId: PROTECTION_ID_2, type: secondType,
+      price: secondPrice, capturedReferencePrice: secondQ,
     }), progress(), ISO)).toThrow('invalid_protection');
   });
 

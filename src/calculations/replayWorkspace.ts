@@ -523,7 +523,7 @@ export function canPlacePendingOrder(
 ): boolean {
   if (!pendingCommandReady(state, snapshot)) return false;
   const session = state.activeSession!;
-  if (snapshot.nowUtcMs < session.pendingOrderFrontierUtcMs) return false;
+  if (snapshot.nowUtcMs < session.conditionalOrderFrontierUtcMs) return false;
   if (projectBacktestSession(session, FULL_HISTORY_CURSOR_UTC_MS).openAggregate !== null) return false;
   return !hasDurableWorkingPendingOrder(session);
 }
@@ -573,7 +573,7 @@ export function canEditPendingOrderPrice(
 ): boolean {
   if (!pendingCommandReady(state, snapshot)) return false;
   if (chipPendingOrder(state.activeSession, snapshot.nowUtcMs) === null) return false;
-  return snapshot.nowUtcMs >= state.activeSession!.pendingOrderFrontierUtcMs;
+  return snapshot.nowUtcMs >= state.activeSession!.conditionalOrderFrontierUtcMs;
 }
 
 /**

@@ -1,3 +1,29 @@
+# Unreleased checkpoint — B2e-f1 Replay Protective Foundation
+
+Package semantic version remains **1.10.0**. This is an accepted local
+checkpoint, not a released version or a claim of Git closure, push, deployment,
+or tagging.
+
+## Summary
+
+- Established `BacktestSession` schema v4 while preserving compatible v1, v2,
+  and v3 decode, no rewrite on read, whole-envelope upgrade on the first real
+  mutation, and fail-closed behavior for stale older writers.
+- Added the separate append-only `protectionEvents` language for `stop_loss` and
+  `take_profit`, including trade/order identity, strict protective FILLED/Exit
+  referential integrity, and `protective_order_trigger` Exit-All provenance.
+- Generalized the pending-only frontier into the monotonic
+  `conditionalOrderFrontierUtcMs` authority while preserving pending-entry
+  behavior and mapping the v3 frontier during compatible decode.
+- Added validated protective CREATED/CANCELLED persistence foundations without
+  quantity, bracket identity, or mutable protective status.
+
+This checkpoint is foundation only. It does not add protective scanning,
+automatic execution, OCO behavior, or protective Replay UI/chart controls.
+Initial Stop remains non-executable risk metadata.
+
+---
+
 # v1.10 — B2d Replay Trading Workspace & Chart Visualization
 
 Package semantic version: **1.10.0**.

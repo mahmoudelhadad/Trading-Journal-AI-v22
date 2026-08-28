@@ -1,23 +1,25 @@
 import type { HistoricalRoot } from './marketData.js';
 import type { PendingOrderEvent } from './pendingOrder.js';
+import type { ProtectiveOrderEvent } from './protectiveOrder.js';
 import type { ReplaySpeed, ReplayTimeframe } from './replay.js';
 
 /**
- * The canonical persisted session schema. v3 adds `pendingOrderFrontierUtcMs`;
- * v2 added `orderEvents` and the pending execution-fill variant; v1 is the
- * released shape that predates both.
+ * The canonical persisted session schema. v4 adds protective history and
+ * generalizes the conditional-order frontier; v3 is the frozen pending-frontier
+ * shape, v2 added pending history, and v1 predates both.
  *
- * All three versions remain readable, but only v3 is ever written: a valid v1 or
- * v2 record is upgraded in memory on read and re-serialized as v3 by the first
- * real persisted mutation. The two legacy constants therefore describe byte
- * languages that are frozen and decode-only, never targets.
+ * All four versions remain readable, but only v4 is ever written. Legacy
+ * records upgrade in memory on read and the first real persisted mutation
+ * serializes the whole envelope as v4.
  */
-export const BACKTEST_SESSION_SCHEMA_VERSION = 3 as const;
+export const BACKTEST_SESSION_SCHEMA_VERSION = 4 as const;
+export const BACKTEST_SESSION_SCHEMA_VERSION_V3 = 3 as const;
 export const BACKTEST_SESSION_SCHEMA_VERSION_V2 = 2 as const;
 export const BACKTEST_SESSION_SCHEMA_VERSION_V1 = 1 as const;
 export const BACKTEST_ACTION_VERSION = 1 as const;
 export const BACKTEST_FILL_BASIS = 'revealed_1m_close' as const;
 export const PENDING_ORDER_FILL_BASIS = 'pending_order_trigger' as const;
+export const PROTECTIVE_ORDER_FILL_BASIS = 'protective_order_trigger' as const;
 
 export interface BacktestSessionSeries {
   root: HistoricalRoot;
@@ -61,7 +63,13 @@ export interface PendingExecutionFill extends ExecutionFillBase {
   orderId: string;
 }
 
-export type ExecutionFill = MarketExecutionFill | PendingExecutionFill;
+/** A protective order can execute only an Exit, at its source bar close. */
+export interface ProtectiveExecutionFill extends ExecutionFillBase {
+  basis: typeof PROTECTIVE_ORDER_FILL_BASIS;
+  protectiveOrderId: string;
+}
+
+export type ExecutionFill = MarketExecutionFill | PendingExecutionFill | ProtectiveExecutionFill;
 
 interface BacktestActionBase {
   actionVersion: typeof BACKTEST_ACTION_VERSION;
@@ -108,8 +116,8 @@ export interface BacktestSession extends SessionProgress {
    */
   orderEvents: PendingOrderEvent[];
   /**
-   * B2e-c4 — the durable monotonic ADMISSION AND CERTIFICATION boundary for
-   * pending-order commands. Not a cursor, not execution high-water, and not
+   * The durable monotonic ADMISSION AND CERTIFICATION boundary for conditional
+   * order commands. Not a cursor, not execution high-water, and not
    * necessarily a bar close.
    *
    * It means: every canonical bar CLOSE at or before this instant has been
@@ -129,17 +137,18 @@ export interface BacktestSession extends SessionProgress {
    * lifetime. No automatic historical re-resolution is promised, and no dataset
    * generation token or immutable snapshot binding exists.
    */
-  pendingOrderFrontierUtcMs: number;
+  protectionEvents: ProtectiveOrderEvent[];
+  conditionalOrderFrontierUtcMs: number;
 }
 
 /**
  * The frozen released v1 stored session: identical to the canonical shape except
  * that it carries no `orderEvents`, no frontier, and its fills are all Market.
  * Decode-only — `upgradeLegacyBacktestSession` converts a validated v1 record to
- * canonical v3 in memory, and nothing ever writes this shape back.
+ * canonical v4 in memory, and nothing ever writes this shape back.
  */
 export type StoredBacktestSessionV1 =
-  Omit<BacktestSession, 'schemaVersion' | 'orderEvents' | 'pendingOrderFrontierUtcMs'>
+  Omit<BacktestSession, 'schemaVersion' | 'orderEvents' | 'protectionEvents' | 'conditionalOrderFrontierUtcMs'>
   & { schemaVersion: typeof BACKTEST_SESSION_SCHEMA_VERSION_V1 };
 
 /**
@@ -147,8 +156,16 @@ export type StoredBacktestSessionV1 =
  * Decode-only in exactly the same way as v1.
  */
 export type StoredBacktestSessionV2 =
-  Omit<BacktestSession, 'schemaVersion' | 'pendingOrderFrontierUtcMs'>
+  Omit<BacktestSession, 'schemaVersion' | 'protectionEvents' | 'conditionalOrderFrontierUtcMs'>
   & { schemaVersion: typeof BACKTEST_SESSION_SCHEMA_VERSION_V2 };
+
+/** Frozen B2e-c4 v3 bytes. Decode-only; its frontier is renamed on upgrade. */
+export type StoredBacktestSessionV3 =
+  Omit<BacktestSession, 'schemaVersion' | 'protectionEvents' | 'conditionalOrderFrontierUtcMs'>
+  & {
+    schemaVersion: typeof BACKTEST_SESSION_SCHEMA_VERSION_V3;
+    pendingOrderFrontierUtcMs: number;
+  };
 
 /**
  * Derived-only B2c aggregates. These are projected from canonical Entry/Exit

@@ -2,7 +2,7 @@ import React, { act, useSyncExternalStore } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  advancePendingOrderFrontier, appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated,
+  advanceConditionalOrderFrontier, appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated,
   appendPendingOrderFill, appendPendingOrderReplaced, canonicalActionEqual, createBacktestSession,
   projectBacktestSession, sameSessionSeries,
   validateBacktestSession,
@@ -286,7 +286,7 @@ class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderC
         ? { ok: true as const, value: clone(current), idempotent: true }
         : { ok: false as const, code: 'id_collision' as const, message: 'id_collision' };
     }
-    if (progress.cursorUtcMs < current.pendingOrderFrontierUtcMs) {
+    if (progress.cursorUtcMs < current.conditionalOrderFrontierUtcMs) {
       return { ok: false as const, code: 'behind_frontier' as const, message: 'behind_frontier' };
     }
     if (current.revision !== expectedRevision) return { ok: false as const, code: 'stale_revision' as const, message: 'stale_revision' };
@@ -312,7 +312,7 @@ class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderC
         : { ok: false as const, code: 'invalid_order' as const, message: 'invalid_order' };
     }
     // Decided BEFORE the revision check, exactly as the real command orders them.
-    if (progress.cursorUtcMs > current.pendingOrderFrontierUtcMs) {
+    if (progress.cursorUtcMs > current.conditionalOrderFrontierUtcMs) {
       return { ok: false as const, code: 'frontier_unresolved' as const, message: 'frontier_unresolved' };
     }
     if (current.revision !== expectedRevision) return { ok: false as const, code: 'stale_revision' as const, message: 'stale_revision' };
@@ -352,10 +352,10 @@ class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderC
         : { ok: false as const, code: 'id_collision' as const, message: 'id_collision' };
     }
     if (terminal !== undefined) return { ok: false as const, code: 'invalid_order' as const, message: 'invalid_order' };
-    if (progress.cursorUtcMs < current.pendingOrderFrontierUtcMs) {
+    if (progress.cursorUtcMs < current.conditionalOrderFrontierUtcMs) {
       return { ok: false as const, code: 'behind_frontier' as const, message: 'behind_frontier' };
     }
-    if (progress.cursorUtcMs > current.pendingOrderFrontierUtcMs) {
+    if (progress.cursorUtcMs > current.conditionalOrderFrontierUtcMs) {
       return { ok: false as const, code: 'frontier_unresolved' as const, message: 'frontier_unresolved' };
     }
     if (current.revision !== expectedRevision) return { ok: false as const, code: 'stale_revision' as const, message: 'stale_revision' };
@@ -365,14 +365,14 @@ class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderC
     this.replace(next); return { ok: true as const, value: clone(next) };
   }
 
-  async advancePendingOrderFrontier(sessionId: string, expectedRevision: number, targetUtcMs: number): Promise<BacktestRepositoryResult<BacktestSession>> {
+  async advanceConditionalOrderFrontier(sessionId: string, expectedRevision: number, targetUtcMs: number): Promise<BacktestRepositoryResult<BacktestSession>> {
     this.frontierCalls.push({ sessionId, expectedRevision, targetUtcMs });
     const hook = this.frontierHook; if (hook !== undefined) hook(targetUtcMs);
     const queued = this.frontierQueue.shift(); if (queued) return queued;
     const current = this.sessions.find((item) => item.sessionId === sessionId)!;
     // The idempotent path the real command decides ahead of its revision and
     // status checks: no write, no revision bump.
-    if (current.pendingOrderFrontierUtcMs >= targetUtcMs) {
+    if (current.conditionalOrderFrontierUtcMs >= targetUtcMs) {
       return { ok: true as const, value: clone(current), idempotent: true };
     }
     // STATUS BEFORE REVISION, exactly as the real command orders them. Without
@@ -380,7 +380,7 @@ class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderC
     // here, and the controller's handling of the real code would go unexercised.
     if (current.status === 'completed') return { ok: false as const, code: 'invalid_session' as const, message: 'Completed sessions are immutable.' };
     if (current.revision !== expectedRevision) return { ok: false as const, code: 'stale_revision' as const, message: 'stale_revision' };
-    const next = advancePendingOrderFrontier(current, targetUtcMs);
+    const next = advanceConditionalOrderFrontier(current, targetUtcMs);
     this.replace(next); return { ok: true as const, value: clone(next) };
   }
 
@@ -614,7 +614,7 @@ function storedRevision(h: { repository: RepositoryStub }, sessionId = SID): num
 
 /** The durable certification frontier as the repository actually holds it. */
 function storedFrontier(h: { repository: RepositoryStub }, sessionId = SID): number {
-  return h.repository.sessions.find((item) => item.sessionId === sessionId)!.pendingOrderFrontierUtcMs;
+  return h.repository.sessions.find((item) => item.sessionId === sessionId)!.conditionalOrderFrontierUtcMs;
 }
 
 async function startCheckpoint(h: MountedHarness, cursorUtcMs: number, pending: ReturnType<typeof deferred<BacktestRepositoryResult<BacktestSession>>>) {
@@ -703,19 +703,19 @@ describe('mounted Replay session controller ordering', () => {
       expect([...storage.values.keys()]).toEqual([physicalKey]);
       const envelope = JSON.parse(storage.values.get(physicalKey)!);
       expect(envelope).toEqual({
-        schemaVersion: 3,
+        schemaVersion: 4,
         ownerUserId: OWNER_A,
         sessions: {
           [generatedSessionId]: expect.objectContaining({
-            schemaVersion: 3, sessionId: generatedSessionId, series: loadedSeries,
-            status: 'active', revision: 1, actions: [], orderEvents: [],
+            schemaVersion: 4, sessionId: generatedSessionId, series: loadedSeries,
+            status: 'active', revision: 1, actions: [], orderEvents: [], protectionEvents: [],
           }),
         },
       });
       expect(currentState.sessions).toHaveLength(1);
       expect(currentState.sessions[0]).toMatchObject({
-        schemaVersion: 3, sessionId: generatedSessionId, series: loadedSeries,
-        status: 'active', revision: 1, actions: [], orderEvents: [],
+        schemaVersion: 4, sessionId: generatedSessionId, series: loadedSeries,
+        status: 'active', revision: 1, actions: [], orderEvents: [], protectionEvents: [],
       });
       await act(async () => { await vi.advanceTimersByTimeAsync(REPLAY_CHECKPOINT_INTERVAL_MS * 2); });
       expect(storage.writes).toBe(1);
@@ -2933,7 +2933,7 @@ describe('B2e-c4 — canonical-opportunity certification', () => {
     const reader = barReader(PENDING_BARS);
     // The frontier already stands at the last crossed close, so `(F, B]` below
     // holds no canonical close at all.
-    const certified = { ...session(), pendingOrderFrontierUtcMs: T0 + 60_000 };
+    const certified = { ...session(), conditionalOrderFrontierUtcMs: T0 + 60_000 };
     const h = await mountController([certified], new RepositoryStub([certified]), async () => reader);
     await select(h);
     const writesBefore = h.repository.frontierCalls.length;
@@ -2959,7 +2959,7 @@ describe('B2e-c4 — canonical-opportunity certification', () => {
 
   it('skips certification entirely when the target is already inside the frontier', async () => {
     const reader = barReader(PENDING_BARS);
-    const certified = { ...session(), pendingOrderFrontierUtcMs: T0 + 600_000 };
+    const certified = { ...session(), conditionalOrderFrontierUtcMs: T0 + 600_000 };
     const h = await mountController([certified], new RepositoryStub([certified]), async () => reader);
     await select(h);
     const readsBefore = reader.reads.length;
@@ -3011,7 +3011,7 @@ describe('B2e-c4 — canonical-opportunity certification', () => {
     await select(h);
     h.repository.frontierHook = () => {
       // Another writer certified further AND committed a fill inside `(A,B]`.
-      h.repository.replace({ ...remotelyFilledSession(), pendingOrderFrontierUtcMs: T0 + 600_000 });
+      h.repository.replace({ ...remotelyFilledSession(), conditionalOrderFrontierUtcMs: T0 + 600_000 });
       h.repository.frontierHook = undefined;
     };
 
@@ -3069,12 +3069,12 @@ describe('B2e-c4 — canonical-opportunity certification', () => {
     const reader = barReader(PENDING_BARS);
     // A frontier committed before a publication that then failed, leaving the
     // durable cursor behind it. Both facts are legitimate and must survive.
-    const stored = { ...session(), cursorUtcMs: T0, pendingOrderFrontierUtcMs: T0 + 600_000 };
+    const stored = { ...session(), cursorUtcMs: T0, conditionalOrderFrontierUtcMs: T0 + 600_000 };
     const h = await mountController([stored], new RepositoryStub([stored]), async () => reader);
     await select(h);
 
     expect(h.state().activeSession?.cursorUtcMs).toBe(T0);
-    expect(h.state().activeSession?.pendingOrderFrontierUtcMs).toBe(T0 + 600_000);
+    expect(h.state().activeSession?.conditionalOrderFrontierUtcMs).toBe(T0 + 600_000);
     expect(h.repository.frontierCalls).toHaveLength(0);
     // Re-crossing already-certified history writes nothing.
     let outcome!: ForwardResolution;
@@ -3273,7 +3273,7 @@ describe('B2e-d placePendingOrder', () => {
 
   it('accepts C == F and refuses C < F without touching the repository', async () => {
     // F is raised to T0 + 5m; the cursor stays at T0, strictly behind it.
-    const behind = advancePendingOrderFrontier(flatSession(T0), T0 + 300_000);
+    const behind = advanceConditionalOrderFrontier(flatSession(T0), T0 + 300_000);
     const h = await mountFlat([behind]);
     await act(async () => { await h.state().placePendingOrder('buy_limit', PRICE, 1); });
     expect(h.repository.placeCalls).toHaveLength(0);       // gated before any write
@@ -3282,7 +3282,7 @@ describe('B2e-d placePendingOrder', () => {
     await h.unmount();
 
     // Exactly AT the frontier is legal: no eligible close exists at or before C.
-    const atFrontier = { ...advancePendingOrderFrontier(flatSession(T0), T0), cursorUtcMs: T0 };
+    const atFrontier = { ...advanceConditionalOrderFrontier(flatSession(T0), T0), cursorUtcMs: T0 };
     const equal = await mountFlat([atFrontier]);
     await act(async () => { await equal.state().placePendingOrder('buy_limit', PRICE, 1); });
     expect(workingPendingOrders(equal.state().activeSession!)).toHaveLength(1);
@@ -3294,7 +3294,7 @@ describe('B2e-d placePendingOrder', () => {
     // Another tab certifies past our captured cursor after we passed the gate.
     h.repository.placeHook = () => {
       const current = h.repository.sessions.find((item) => item.sessionId === SID)!;
-      h.repository.replace(advancePendingOrderFrontier(current, T0 + 600_000));
+      h.repository.replace(advanceConditionalOrderFrontier(current, T0 + 600_000));
     };
     await act(async () => { await h.state().placePendingOrder('buy_limit', PRICE, 1); });
     expect(h.repository.placeCalls).toHaveLength(1);
@@ -3411,7 +3411,7 @@ describe('B2e-d cancelPendingOrder', () => {
 
   it('cancels DIRECTLY when K <= F, with no scan and no frontier write', async () => {
     // Order created at T0; F is already certified through T0 + 2m; K = T0 + 1m.
-    const stored = { ...advancePendingOrderFrontier(orderSession(T0, T0), T0 + 120_000), cursorUtcMs: T0 + 60_000 };
+    const stored = { ...advanceConditionalOrderFrontier(orderSession(T0, T0), T0 + 120_000), cursorUtcMs: T0 + 60_000 };
     const h = await mountWithOrder([stored]);
     h.reader.reads.length = 0; h.repository.frontierCalls.length = 0;
     await act(async () => { await h.state().cancelPendingOrder(); });
@@ -3454,7 +3454,7 @@ describe('B2e-d cancelPendingOrder', () => {
     expect(h.repository.cancelCalls[0].progress.cursorUtcMs).toBe(T0 + 180_000);
     const fresh = h.state().activeSession!;
     expect(workingPendingOrders(fresh)).toHaveLength(0);
-    expect(fresh.pendingOrderFrontierUtcMs).toBeGreaterThanOrEqual(T0 + 180_000);
+    expect(fresh.conditionalOrderFrontierUtcMs).toBeGreaterThanOrEqual(T0 + 180_000);
     expect(h.state().safetyBlocked).toBe(false);
     await h.unmount();
   });
@@ -4193,7 +4193,7 @@ describe('B2e-e replacePendingOrderPrice', () => {
     expect(fresh.revision).toBe(before + 1);
     expect(fresh.orderEvents.map((event) => [event.kind, event.eventUtcMs]))
       .toEqual([['created', T0], ['cancelled', T0], ['created', T0]]);
-    expect(fresh.schemaVersion).toBe(3);
+    expect(fresh.schemaVersion).toBe(4);
     await h.unmount();
   });
 
@@ -4236,7 +4236,7 @@ describe('B2e-e replacePendingOrderPrice', () => {
     expect(h.repository.replaceCalls).toHaveLength(1);
     expect(h.repository.replaceCalls[0].progress.cursorUtcMs).toBe(T0 + 180_000);
     const fresh = h.state().activeSession!;
-    expect(fresh.pendingOrderFrontierUtcMs).toBeGreaterThanOrEqual(T0 + 180_000);
+    expect(fresh.conditionalOrderFrontierUtcMs).toBeGreaterThanOrEqual(T0 + 180_000);
     expect(workingPendingOrders(fresh)[0].price).toBe(NEW_PRICE);
     expect(h.state().safetyBlocked).toBe(false);
     await h.unmount();
@@ -4302,14 +4302,14 @@ describe('B2e-e replacePendingOrderPrice', () => {
   it('E < F: soft behind_frontier — no write, no rebase, no safety block', async () => {
     const h = await mountWithOrder([orderSession(T0, T0)]);
     // Certified far past our frozen edit cursor by another writer.
-    h.repository.replace(advancePendingOrderFrontier(orderSession(T0, T0), T0 + 600_000));
+    h.repository.replace(advanceConditionalOrderFrontier(orderSession(T0, T0), T0 + 600_000));
     await act(async () => { await h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
     expect(h.repository.replaceCalls).toHaveLength(0);
     expect(h.repository.frontierCalls).toHaveLength(0);          // never certified backwards
     expect(h.state().error).toBe('The Replay cursor is behind resolved pending-order history.');
     expect(h.state().safetyBlocked).toBe(false);
     // Fresh durable truth was adopted, and the order still carries its old price.
-    expect(h.state().activeSession!.pendingOrderFrontierUtcMs).toBe(T0 + 600_000);
+    expect(h.state().activeSession!.conditionalOrderFrontierUtcMs).toBe(T0 + 600_000);
     expect(workingPendingOrders(h.state().activeSession!)[0].price).toBe(ORDER_PRICE);
     expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
     expect(h.runtime.getSnapshot().playState).toBe('paused');

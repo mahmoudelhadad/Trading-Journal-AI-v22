@@ -597,7 +597,7 @@ export function useReplaySessions(
     const certifyThrough = async (
       session: BacktestSession, target: number, attempt: number,
     ): Promise<ForwardResolution> => {
-      const result = await repositoryRef.current.advancePendingOrderFrontier(
+      const result = await repositoryRef.current.advanceConditionalOrderFrontier(
         session.sessionId, session.revision, target,
       );
       if (!isCurrent()) return FORWARD_ABORT;
@@ -644,7 +644,7 @@ export function useReplaySessions(
     ): Promise<ForwardResolution> => {
       const evidence = await findLatestCanonicalClose(reader, {
         series: session.series,
-        fromCursorUtcMs: session.pendingOrderFrontierUtcMs,
+        fromCursorUtcMs: session.conditionalOrderFrontierUtcMs,
         toCursorUtcMs: targetCursorUtcMs,
       });
       if (!isCurrent()) return FORWARD_ABORT;
@@ -693,7 +693,7 @@ export function useReplaySessions(
       // Valid storage cannot hold two working orders at once.
       if (working.length > 1) { hardFail('corrupt'); return FORWARD_ABORT; }
 
-      const frontier = session.pendingOrderFrontierUtcMs;
+      const frontier = session.conditionalOrderFrontierUtcMs;
       // Already certified through the target: nothing crossed here is unresolved,
       // whether or not an order is working. No scan and no write.
       if (targetCursorUtcMs <= frontier) return FORWARD_PROCEED;
@@ -752,7 +752,7 @@ export function useReplaySessions(
         if (settled !== null) return { kind: 'settled', cursorUtcMs: settled };
         if (workingPendingOrders(commit.session).length > 0) return FORWARD_ABORT;
         if (commit.session.status !== 'active') return FORWARD_PROCEED;
-        if (targetCursorUtcMs <= commit.session.pendingOrderFrontierUtcMs) return FORWARD_PROCEED;
+        if (targetCursorUtcMs <= commit.session.conditionalOrderFrontierUtcMs) return FORWARD_PROCEED;
         return certifyOrderFree(commit.session, reader, attempt);
       }
       forgetScannedThrough(scannedThrough.current, sessionId, order.orderId);
@@ -825,7 +825,7 @@ export function useReplaySessions(
     // behind R — truthfully, since nothing certified that span — and the next
     // forward movement certifies `(F, B]` as usual.
     if (working.length === 0) return stored;
-    const frontier = stored.pendingOrderFrontierUtcMs;
+    const frontier = stored.conditionalOrderFrontierUtcMs;
     // The order's whole eligible lifetime is already certified; nothing in it
     // can be unresolved, so neither a scan nor a write is warranted.
     if (stored.cursorUtcMs <= frontier) return stored;
@@ -837,7 +837,7 @@ export function useReplaySessions(
     if (!isCurrent()) return null;
 
     const certify = async (session: BacktestSession): Promise<BacktestSession | null> => {
-      const advanced = await repositoryRef.current.advancePendingOrderFrontier(
+      const advanced = await repositoryRef.current.advanceConditionalOrderFrontier(
         session.sessionId, session.revision, session.cursorUtcMs,
       );
       if (!isCurrent()) return null;
@@ -1207,7 +1207,7 @@ export function useReplaySessions(
         return 'The Replay contract changed; no pending order was placed.';
       }
       if (session.status !== 'active') return 'The Replay session is no longer active; no pending order was placed.';
-      if (cursorUtcMs < session.pendingOrderFrontierUtcMs) return resultMessage('behind_frontier');
+      if (cursorUtcMs < session.conditionalOrderFrontierUtcMs) return resultMessage('behind_frontier');
       if (projectBacktestSession(session, Number.MAX_SAFE_INTEGER).openAggregate !== null) {
         return 'A position is already open; no pending order was placed.';
       }
@@ -1356,7 +1356,7 @@ export function useReplaySessions(
       if (working[0].orderId !== orderId) {
         converge(session, 'A different pending order is now working; nothing was cancelled.'); return;
       }
-      if (cancelCursorUtcMs <= session.pendingOrderFrontierUtcMs) {
+      if (cancelCursorUtcMs <= session.conditionalOrderFrontierUtcMs) {
         await cancelDirect(session, attempt); return;
       }
       await certifyThenCancel(session, working[0], attempt);
@@ -1385,7 +1385,7 @@ export function useReplaySessions(
         // The DURABLE frontier is the floor, never this controller's in-memory
         // watermark: that watermark can sit above F and would silently skip
         // `(F, scannedThrough]`.
-        previousCursorUtcMs: session.pendingOrderFrontierUtcMs,
+        previousCursorUtcMs: session.conditionalOrderFrontierUtcMs,
         targetCursorUtcMs: cancelCursorUtcMs,
       });
       if (!isCurrent()) { abandon(); return; }
@@ -1411,7 +1411,7 @@ export function useReplaySessions(
         return;
       }
       recordScannedThrough(scannedThrough.current, sessionId, order.orderId, cancelCursorUtcMs);
-      const advanced = await repository.advancePendingOrderFrontier(
+      const advanced = await repository.advanceConditionalOrderFrontier(
         session.sessionId, session.revision, cancelCursorUtcMs,
       );
       if (!isCurrent()) { abandon(); return; }
@@ -1671,10 +1671,10 @@ export function useReplaySessions(
       // Behind certified history, and the frontier only ever moves forward, so
       // no certification can rescue this. Adopt, say so, stay paused; never
       // rebase E, never certify backwards, and never block a healthy session.
-      if (editCursorUtcMs < session.pendingOrderFrontierUtcMs) {
+      if (editCursorUtcMs < session.conditionalOrderFrontierUtcMs) {
         converge(session, resultMessage('behind_frontier')); return;
       }
-      if (editCursorUtcMs === session.pendingOrderFrontierUtcMs) {
+      if (editCursorUtcMs === session.conditionalOrderFrontierUtcMs) {
         await replaceDirect(session, attempt); return;
       }
       await certifyThenReplace(session, working[0], attempt);
@@ -1703,7 +1703,7 @@ export function useReplaySessions(
         // The DURABLE frontier is the floor, never this controller's in-memory
         // watermark: that watermark can sit above F and would silently skip
         // `(F, scannedThrough]`.
-        previousCursorUtcMs: session.pendingOrderFrontierUtcMs,
+        previousCursorUtcMs: session.conditionalOrderFrontierUtcMs,
         targetCursorUtcMs: editCursorUtcMs,
       });
       if (!isCurrent()) { abandon(); return; }
@@ -1728,7 +1728,7 @@ export function useReplaySessions(
         return;
       }
       recordScannedThrough(scannedThrough.current, sessionId, order.orderId, editCursorUtcMs);
-      const advanced = await repository.advancePendingOrderFrontier(
+      const advanced = await repository.advanceConditionalOrderFrontier(
         session.sessionId, session.revision, editCursorUtcMs,
       );
       if (!isCurrent()) { abandon(); return; }

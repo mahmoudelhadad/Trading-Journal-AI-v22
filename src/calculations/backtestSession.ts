@@ -2,6 +2,7 @@ import { getFuturesInstrument } from '@constants/futuresInstruments.js';
 import {
   pendingOrderSide, resolvePendingOrderTrigger, validatePendingOrderEvents, workingPendingOrdersAt,
 } from '@calculations/pendingOrder.js';
+import { projectProtectiveOrdersAt, workingProtectiveOrders } from '@calculations/protectiveOrder.js';
 import { MINUTE_MS, type HistoricalBar } from '@apptypes/marketData.js';
 import {
   PENDING_ORDER_TYPES,
@@ -11,13 +12,17 @@ import {
 import { REPLAY_SPEEDS, type ReplaySpeed, type ReplayTimeframe } from '@apptypes/replay.js';
 import {
   BACKTEST_ACTION_VERSION, BACKTEST_FILL_BASIS, BACKTEST_SESSION_SCHEMA_VERSION,
-  BACKTEST_SESSION_SCHEMA_VERSION_V1, BACKTEST_SESSION_SCHEMA_VERSION_V2, PENDING_ORDER_FILL_BASIS,
+  BACKTEST_SESSION_SCHEMA_VERSION_V1, BACKTEST_SESSION_SCHEMA_VERSION_V2,
+  BACKTEST_SESSION_SCHEMA_VERSION_V3, PENDING_ORDER_FILL_BASIS, PROTECTIVE_ORDER_FILL_BASIS,
   type BacktestAction, type BacktestClosedTrade, type BacktestEntryAction, type BacktestExitAction,
   type BacktestOpenPosition, type BacktestSession, type BacktestSessionProjection,
   type BacktestSessionSeries, type ExecutionFill, type MarketExecutionFill,
-  type PendingExecutionFill, type SessionProgress, type StoredBacktestSessionV1,
-  type StoredBacktestSessionV2,
+  type PendingExecutionFill, type ProtectiveExecutionFill, type SessionProgress,
+  type StoredBacktestSessionV1, type StoredBacktestSessionV2, type StoredBacktestSessionV3,
 } from '@apptypes/backtestSession.js';
+import {
+  PROTECTIVE_ORDER_TYPES, type ProtectiveOrderCreatedEvent, type ProtectiveOrderEvent, type ProtectiveOrderType,
+} from '@apptypes/protectiveOrder.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const TIMEFRAMES: ReplayTimeframe[] = ['1m', '5m', '15m', '1h'];
@@ -25,21 +30,29 @@ const TIMEFRAMES: ReplayTimeframe[] = ['1m', '5m', '15m', '1h'];
 const V1_SESSION_KEYS = ['schemaVersion', 'sessionId', 'series', 'status', 'createdAt', 'updatedAt', 'startedAtReplayUtcMs', 'cursorUtcMs', 'displayTimeframe', 'speed', 'revision', 'actions'] as const;
 /** The FROZEN B2e-b1 v2 session key set. Decode-only; never extended. */
 const V2_SESSION_KEYS = [...V1_SESSION_KEYS, 'orderEvents'] as const;
-const SESSION_KEYS = [...V2_SESSION_KEYS, 'pendingOrderFrontierUtcMs'] as const;
+const V3_SESSION_KEYS = [...V2_SESSION_KEYS, 'pendingOrderFrontierUtcMs'] as const;
+const SESSION_KEYS = [...V2_SESSION_KEYS, 'protectionEvents', 'conditionalOrderFrontierUtcMs'] as const;
 const SERIES_KEYS = ['root', 'expiryYear', 'expiryMonth', 'timeframe'] as const;
 const PROGRESS_KEYS = ['cursorUtcMs', 'displayTimeframe', 'speed'] as const;
 const MARKET_FILL_KEYS = ['decisionUtcMs', 'sourceBarStartUtcMs', 'sourceBarCloseUtcMs', 'price', 'basis'] as const;
 const PENDING_FILL_KEYS = [...MARKET_FILL_KEYS, 'orderId'] as const;
+const PROTECTIVE_FILL_KEYS = [...MARKET_FILL_KEYS, 'protectiveOrderId'] as const;
 const ACTION_BASE_KEYS = ['actionVersion', 'actionId', 'tradeId', 'sessionId', 'sequence', 'quantity', 'fill', 'clientCreatedAt', 'kind'] as const;
 const ENTRY_ACTION_KEYS = [...ACTION_BASE_KEYS, 'side', 'initialStopPrice'] as const;
 const EXIT_ACTION_KEYS = ACTION_BASE_KEYS;
 const CREATED_EVENT_KEYS = ['kind', 'orderId', 'eventUtcMs', 'type', 'price', 'quantity'] as const;
 const CANCELLED_EVENT_KEYS = ['kind', 'orderId', 'eventUtcMs'] as const;
 const FILLED_EVENT_KEYS = ['kind', 'orderId', 'eventUtcMs', 'actionId'] as const;
+const PROTECTIVE_CREATED_KEYS = [
+  'kind', 'protectiveOrderId', 'tradeId', 'eventUtcMs', 'type', 'price', 'capturedReferencePrice',
+] as const;
+const PROTECTIVE_CANCELLED_KEYS = ['kind', 'protectiveOrderId', 'eventUtcMs'] as const;
+const PROTECTIVE_FILLED_KEYS = ['kind', 'protectiveOrderId', 'eventUtcMs', 'actionId'] as const;
 
 export type BacktestDomainFailure =
   | 'invalid_session' | 'invalid_action' | 'invalid_order' | 'invalid_transition' | 'series_mismatch'
   | 'rewound' | 'completed' | 'position_open' | 'pending_trigger_mismatch'
+  | 'invalid_protection'
   /** B2e-c4 — placement behind, and cancellation beyond, the certified frontier. */
   | 'behind_frontier' | 'frontier_unresolved';
 
@@ -59,6 +72,21 @@ export interface PendingOrderPlacement {
   type: PendingOrderType;
   price: number;
   quantity: number;
+}
+
+/** Stable caller-owned identity and immutable terms for one protective leg. */
+export interface ProtectiveOrderCreation {
+  protectiveOrderId: string;
+  tradeId: string;
+  type: ProtectiveOrderType;
+  price: number;
+  capturedReferencePrice: number;
+}
+
+/** Exact target identity for a protective cancellation. */
+export interface ProtectiveOrderCancellation {
+  protectiveOrderId: string;
+  tradeId: string;
 }
 
 /**
@@ -189,11 +217,23 @@ function validatePendingExecutionFill(value: unknown): value is PendingExecution
     && f.basis === PENDING_ORDER_FILL_BASIS && isUuid(f.orderId);
 }
 
+function validateProtectiveExecutionFill(value: unknown): value is ProtectiveExecutionFill {
+  if (!value || typeof value !== 'object') return false;
+  const f = value as ProtectiveExecutionFill;
+  return hasExactKeys(value, PROTECTIVE_FILL_KEYS) && isUtcMs(f.decisionUtcMs)
+    && isUtcMs(f.sourceBarStartUtcMs)
+    && f.sourceBarCloseUtcMs === f.sourceBarStartUtcMs + MINUTE_MS
+    && f.decisionUtcMs === f.sourceBarCloseUtcMs
+    && Number.isFinite(f.price) && f.price > 0
+    && f.basis === PROTECTIVE_ORDER_FILL_BASIS && isUuid(f.protectiveOrderId);
+}
+
 export function validateExecutionFill(value: unknown): value is ExecutionFill {
   if (!value || typeof value !== 'object') return false;
   const basis = (value as ExecutionFill).basis;
   if (basis === BACKTEST_FILL_BASIS) return validateMarketExecutionFill(value);
-  return basis === PENDING_ORDER_FILL_BASIS && validatePendingExecutionFill(value);
+  if (basis === PENDING_ORDER_FILL_BASIS) return validatePendingExecutionFill(value);
+  return basis === PROTECTIVE_ORDER_FILL_BASIS && validateProtectiveExecutionFill(value);
 }
 
 /**
@@ -202,7 +242,7 @@ export function validateExecutionFill(value: unknown): value is ExecutionFill {
  * rather than silently upgraded.
  */
 export function validateBacktestAction(
-  value: unknown, root?: 'NQ' | 'ES', allowPendingFill = true,
+  value: unknown, root?: 'NQ' | 'ES', allowPendingFill = true, allowProtectiveFill = true,
 ): value is BacktestAction {
   if (!value || typeof value !== 'object') return false;
   const a = value as BacktestAction;
@@ -211,11 +251,14 @@ export function validateBacktestAction(
     || !Number.isSafeInteger(a.quantity) || a.quantity < 1 || !validateExecutionFill(a.fill)
     || !isIsoUtc(a.clientCreatedAt) || (a.kind !== 'entry' && a.kind !== 'exit')) return false;
   const pendingFill = a.fill.basis === PENDING_ORDER_FILL_BASIS;
+  const protectiveFill = a.fill.basis === PROTECTIVE_ORDER_FILL_BASIS;
   if (pendingFill && !allowPendingFill) return false;
+  if (protectiveFill && !allowProtectiveFill) return false;
   if (a.kind === 'exit') {
     // A pending order produces an Entry and never an Exit.
     return !pendingFill && hasExactKeys(value, EXIT_ACTION_KEYS);
   }
+  if (protectiveFill) return false;
   if (!hasExactKeys(value, ENTRY_ACTION_KEYS)) return false;
   if (a.side !== 'long' && a.side !== 'short') return false;
   // A pending Entry carries no stop: its fill price is unknown when the order is
@@ -241,7 +284,8 @@ export function validateInitialStop(
 /** The originating order is part of a pending fill's identity: without it, one
  * actionId replayed against a DIFFERENT order would be misread as idempotent. */
 function fillOrderId(fill: ExecutionFill): string | null {
-  return fill.basis === PENDING_ORDER_FILL_BASIS ? fill.orderId : null;
+  if (fill.basis === PENDING_ORDER_FILL_BASIS) return fill.orderId;
+  return fill.basis === PROTECTIVE_ORDER_FILL_BASIS ? fill.protectiveOrderId : null;
 }
 
 export function canonicalActionEqual(a: BacktestAction, b: BacktestAction): boolean {
@@ -540,7 +584,9 @@ export function calculateClosedTrade(root: 'NQ' | 'ES', entry: BacktestEntryActi
  * Written as an explicit fold rather than a spread `Math.max`, which would
  * leak `-Infinity` for an empty collection.
  */
-function canonicalHighWaterMarkUtcMs(session: Pick<BacktestSession, 'actions' | 'orderEvents'>): number | null {
+function canonicalHighWaterMarkUtcMs(
+  session: Pick<BacktestSession, 'actions' | 'orderEvents'> & Partial<Pick<BacktestSession, 'protectionEvents'>>,
+): number | null {
   let mark: number | null = null;
   for (const action of session.actions) {
     if (mark === null || action.fill.decisionUtcMs > mark) mark = action.fill.decisionUtcMs;
@@ -548,6 +594,9 @@ function canonicalHighWaterMarkUtcMs(session: Pick<BacktestSession, 'actions' | 
   // A decode-only v1 record carries no order events at all; an absent
   // collection contributes nothing, exactly as the released mark did.
   for (const event of session.orderEvents ?? []) {
+    if (mark === null || event.eventUtcMs > mark) mark = event.eventUtcMs;
+  }
+  for (const event of session.protectionEvents ?? []) {
     if (mark === null || event.eventUtcMs > mark) mark = event.eventUtcMs;
   }
   return mark;
@@ -629,6 +678,11 @@ interface Span {
   toUtcMs: number;
 }
 
+interface PositionSpan extends Span {
+  tradeId: string;
+  side: 'long' | 'short';
+}
+
 function spansOverlap(a: Span, b: Span): boolean {
   return a.fromUtcMs < b.toUtcMs && b.fromUtcMs < a.toUtcMs;
 }
@@ -643,17 +697,19 @@ function spansOverlap(a: Span, b: Span): boolean {
  * history.
  */
 function scanSessionActions(
-  s: Pick<BacktestSession, 'actions' | 'sessionId' | 'series' | 'status'>, allowPendingFill: boolean,
-): Span[] | null {
+  s: Pick<BacktestSession, 'actions' | 'sessionId' | 'series' | 'status'>,
+  allowPendingFill: boolean,
+  allowProtectiveFill: boolean,
+): PositionSpan[] | null {
   let open: EpisodeTransitionState | null = null;
   let openedAtUtcMs = 0;
   let priorDecisionUtcMs = -1;
-  const positionSpans: Span[] = [];
+  const positionSpans: PositionSpan[] = [];
   const actionIds = new Set<string>();
   const tradeIds = new Set<string>();
   for (let index = 0; index < s.actions.length; index += 1) {
     const action = s.actions[index];
-    if (!validateBacktestAction(action, s.series.root, allowPendingFill)
+    if (!validateBacktestAction(action, s.series.root, allowPendingFill, allowProtectiveFill)
       || action.sessionId !== s.sessionId || action.sequence !== index + 1) return null;
     if (actionIds.has(action.actionId)) return null;
     actionIds.add(action.actionId);
@@ -675,22 +731,108 @@ function scanSessionActions(
     } else {
       // Open → Exit of at most the remaining quantity; equality returns Flat.
       if (open === null || open.tradeId !== action.tradeId || action.quantity > open.remaining) return null;
+      if (action.fill.basis === PROTECTIVE_ORDER_FILL_BASIS && action.quantity !== open.remaining) return null;
       const remaining: number = open.remaining - action.quantity;
       const exited: EpisodeTransitionState = { ...open, remaining };
       open = remaining === 0 ? null : exited;
-      if (open === null) positionSpans.push({ fromUtcMs: openedAtUtcMs, toUtcMs: action.fill.decisionUtcMs });
+      if (open === null) positionSpans.push({
+        fromUtcMs: openedAtUtcMs, toUtcMs: action.fill.decisionUtcMs,
+        tradeId: exited.tradeId, side: exited.side,
+      });
     }
   }
-  if (open !== null) positionSpans.push({ fromUtcMs: openedAtUtcMs, toUtcMs: Infinity });
+  if (open !== null) positionSpans.push({
+    fromUtcMs: openedAtUtcMs, toUtcMs: Infinity, tradeId: open.tradeId, side: open.side,
+  });
   if (s.status === 'completed' && open !== null) return null;
   return positionSpans;
 }
 
-function validateSessionCommonFields(s: BacktestSession | StoredBacktestSessionV1 | StoredBacktestSessionV2): boolean {
+function validateSessionCommonFields(
+  s: BacktestSession | StoredBacktestSessionV1 | StoredBacktestSessionV2 | StoredBacktestSessionV3,
+): boolean {
   return isUuid(s.sessionId) && isValidSessionSeries(s.series)
     && (s.status === 'active' || s.status === 'completed') && isIsoUtc(s.createdAt) && isIsoUtc(s.updatedAt)
     && isUtcMs(s.startedAtReplayUtcMs) && isProgressFields(s)
     && Number.isSafeInteger(s.revision) && s.revision >= 1 && Array.isArray(s.actions);
+}
+
+function validateProtectiveOrderEvent(value: unknown): value is ProtectiveOrderEvent {
+  if (!value || typeof value !== 'object') return false;
+  const event = value as ProtectiveOrderEvent;
+  if (!isUuid(event.protectiveOrderId) || !isUtcMs(event.eventUtcMs)) return false;
+  if (event.kind === 'CREATED') {
+    return hasExactKeys(value, PROTECTIVE_CREATED_KEYS)
+      && isUuid(event.tradeId)
+      && (PROTECTIVE_ORDER_TYPES as readonly string[]).includes(event.type)
+      && Number.isFinite(event.price) && event.price > 0
+      && Number.isFinite(event.capturedReferencePrice) && event.capturedReferencePrice > 0;
+  }
+  if (event.kind === 'CANCELLED') return hasExactKeys(value, PROTECTIVE_CANCELLED_KEYS);
+  if (event.kind === 'FILLED') return hasExactKeys(value, PROTECTIVE_FILLED_KEYS) && isUuid(event.actionId);
+  return false;
+}
+
+function validateSessionProtectionEvents(s: BacktestSession, positionSpans: PositionSpan[]): boolean {
+  if (!Array.isArray(s.protectionEvents) || !s.protectionEvents.every(validateProtectiveOrderEvent)) return false;
+  const projection = projectProtectiveOrdersAt(s.protectionEvents, FULL_HISTORY_CURSOR_UTC_MS);
+  if (!projection.ok || (s.status === 'completed' && projection.working.length > 0)) return false;
+  const { tickSize } = getFuturesInstrument(s.series.root);
+  const created = new Map<string, ProtectiveOrderCreatedEvent>();
+  const terminal = new Map<string, Exclude<ProtectiveOrderEvent, { kind: 'CREATED' }>>();
+  for (const event of s.protectionEvents) {
+    if (event.kind === 'CREATED') {
+      if (!isTickAligned(event.price, tickSize)) return false;
+      const position = positionSpans.find((span) => span.tradeId === event.tradeId
+        && span.fromUtcMs <= event.eventUtcMs && event.eventUtcMs < span.toUtcMs);
+      if (position === undefined) return false;
+      const truthful = position.side === 'long'
+        ? event.type === 'stop_loss' ? event.price < event.capturedReferencePrice : event.price > event.capturedReferencePrice
+        : event.type === 'stop_loss' ? event.price > event.capturedReferencePrice : event.price < event.capturedReferencePrice;
+      if (!truthful) return false;
+      created.set(event.protectiveOrderId, event);
+    } else {
+      terminal.set(event.protectiveOrderId, event);
+    }
+  }
+
+  const lifetimes = [...created.values()].map((origin) => {
+    const end = terminal.get(origin.protectiveOrderId)?.eventUtcMs ?? Infinity;
+    const trade = positionSpans.find((span) => span.tradeId === origin.tradeId
+      && span.fromUtcMs <= origin.eventUtcMs && origin.eventUtcMs < span.toUtcMs);
+    return { origin, fromUtcMs: origin.eventUtcMs, toUtcMs: end, trade };
+  });
+  if (lifetimes.some((lifetime) => lifetime.trade === undefined
+    || lifetime.toUtcMs > lifetime.trade.toUtcMs)) return false;
+  for (let leftIndex = 0; leftIndex < lifetimes.length; leftIndex += 1) {
+    for (let rightIndex = leftIndex + 1; rightIndex < lifetimes.length; rightIndex += 1) {
+      const left = lifetimes[leftIndex];
+      const right = lifetimes[rightIndex];
+      if (left.origin.tradeId !== right.origin.tradeId || !spansOverlap(left, right)) continue;
+      if (left.origin.type === right.origin.type) return false;
+      const stop = left.origin.type === 'stop_loss' ? left.origin : right.origin;
+      const take = left.origin.type === 'take_profit' ? left.origin : right.origin;
+      if (stop.price >= take.price) return false;
+    }
+  }
+
+  const actionsById = new Map(s.actions.map((action) => [action.actionId, action]));
+  const filledByProtectiveOrder = new Map<string, string>();
+  for (const event of s.protectionEvents) {
+    if (event.kind !== 'FILLED') continue;
+    const origin = created.get(event.protectiveOrderId);
+    const action = actionsById.get(event.actionId);
+    if (origin === undefined || action === undefined || action.kind !== 'exit'
+      || action.tradeId !== origin.tradeId || action.fill.basis !== PROTECTIVE_ORDER_FILL_BASIS
+      || action.fill.protectiveOrderId !== event.protectiveOrderId
+      || event.eventUtcMs !== action.fill.decisionUtcMs) return false;
+    filledByProtectiveOrder.set(event.protectiveOrderId, event.actionId);
+  }
+  for (const action of s.actions) {
+    if (action.kind !== 'exit' || action.fill.basis !== PROTECTIVE_ORDER_FILL_BASIS) continue;
+    if (filledByProtectiveOrder.get(action.fill.protectiveOrderId) !== action.actionId) return false;
+  }
+  return true;
 }
 
 /**
@@ -729,7 +871,7 @@ function isPendingFillPriceProvable(order: PendingOrderEvent & { kind: 'created'
   }
 }
 
-function validateSessionOrderEvents(s: BacktestSession, positionSpans: Span[]): boolean {
+function validateSessionOrderEvents(s: BacktestSession, positionSpans: PositionSpan[]): boolean {
   const events = s.orderEvents;
   if (!Array.isArray(events)) return false;
   const { tickSize } = getFuturesInstrument(s.series.root);
@@ -794,7 +936,7 @@ export function validateLegacyBacktestSessionV1(value: unknown): value is Stored
   const s = value as StoredBacktestSessionV1;
   if (!hasExactKeys(value, V1_SESSION_KEYS) || s.schemaVersion !== BACKTEST_SESSION_SCHEMA_VERSION_V1
     || !validateSessionCommonFields(s)) return false;
-  return scanSessionActions(s, false) !== null;
+  return scanSessionActions(s, false, false) !== null;
 }
 
 /**
@@ -807,8 +949,20 @@ export function validateLegacyBacktestSessionV2(value: unknown): value is Stored
   const s = value as StoredBacktestSessionV2;
   if (!hasExactKeys(value, V2_SESSION_KEYS) || s.schemaVersion !== BACKTEST_SESSION_SCHEMA_VERSION_V2
     || !validateSessionCommonFields(s) || !Array.isArray(s.orderEvents)) return false;
-  const positionSpans = scanSessionActions(s, true);
+  const positionSpans = scanSessionActions(s, true, false);
   return positionSpans !== null && validateSessionOrderEvents(s as unknown as BacktestSession, positionSpans);
+}
+
+/** Frozen B2e-c4 v3 bytes: pending language plus its original frontier name. */
+export function validateLegacyBacktestSessionV3(value: unknown): value is StoredBacktestSessionV3 {
+  if (!value || typeof value !== 'object') return false;
+  const s = value as StoredBacktestSessionV3;
+  if (!hasExactKeys(value, V3_SESSION_KEYS) || s.schemaVersion !== BACKTEST_SESSION_SCHEMA_VERSION_V3
+    || !validateSessionCommonFields(s) || !Array.isArray(s.orderEvents)
+    || !isUtcMs(s.pendingOrderFrontierUtcMs)) return false;
+  const positionSpans = scanSessionActions(s as unknown as BacktestSession, true, false);
+  return positionSpans !== null
+    && validateSessionOrderEvents(s as unknown as BacktestSession, positionSpans);
 }
 
 /**
@@ -845,14 +999,26 @@ function bootstrapPendingOrderFrontier(
  */
 export function upgradeLegacyBacktestSession(session: StoredBacktestSessionV1): BacktestSession {
   const upgraded = { ...session, schemaVersion: BACKTEST_SESSION_SCHEMA_VERSION, orderEvents: [] };
-  return { ...upgraded, pendingOrderFrontierUtcMs: bootstrapPendingOrderFrontier(upgraded) };
+  return {
+    ...upgraded, protectionEvents: [],
+    conditionalOrderFrontierUtcMs: bootstrapPendingOrderFrontier(upgraded),
+  };
 }
 
 /** The same representation-only upgrade for a validated v2 record. */
 export function upgradeLegacyBacktestSessionV2(session: StoredBacktestSessionV2): BacktestSession {
   return {
-    ...session, schemaVersion: BACKTEST_SESSION_SCHEMA_VERSION,
-    pendingOrderFrontierUtcMs: bootstrapPendingOrderFrontier(session),
+    ...session, schemaVersion: BACKTEST_SESSION_SCHEMA_VERSION, protectionEvents: [],
+    conditionalOrderFrontierUtcMs: bootstrapPendingOrderFrontier(session),
+  };
+}
+
+/** v3's durable frontier is renamed exactly; no bootstrap or reinterpretation. */
+export function upgradeLegacyBacktestSessionV3(session: StoredBacktestSessionV3): BacktestSession {
+  const { pendingOrderFrontierUtcMs, ...rest } = session;
+  return {
+    ...rest, schemaVersion: BACKTEST_SESSION_SCHEMA_VERSION, protectionEvents: [],
+    conditionalOrderFrontierUtcMs: pendingOrderFrontierUtcMs,
   };
 }
 
@@ -865,9 +1031,11 @@ export function validateBacktestSession(value: unknown): value is BacktestSessio
     // against the cursor and against any order's CREATED instant: `cursor < F`
     // is expected after a rewind or a failed publication, and a working order
     // proven no-trigger through F legitimately has `createdAtUtcMs < F`.
-    || !isUtcMs(s.pendingOrderFrontierUtcMs)) return false;
-  const positionSpans = scanSessionActions(s, true);
-  return positionSpans !== null && validateSessionOrderEvents(s, positionSpans);
+    || !Array.isArray(s.protectionEvents)
+    || !isUtcMs(s.conditionalOrderFrontierUtcMs)) return false;
+  const positionSpans = scanSessionActions(s, true, true);
+  return positionSpans !== null && validateSessionOrderEvents(s, positionSpans)
+    && validateSessionProtectionEvents(s, positionSpans);
 }
 
 export function createBacktestSession(input: {
@@ -876,10 +1044,10 @@ export function createBacktestSession(input: {
   const session: BacktestSession = {
     schemaVersion: BACKTEST_SESSION_SCHEMA_VERSION, sessionId: input.sessionId, series: { ...input.series }, status: 'active',
     createdAt: input.createdAt, updatedAt: input.createdAt, startedAtReplayUtcMs: input.progress.cursorUtcMs,
-    ...input.progress, revision: 1, actions: [], orderEvents: [],
+    ...input.progress, revision: 1, actions: [], orderEvents: [], protectionEvents: [],
     // A fresh session has crossed nothing, so its creation cursor IS its
     // frontier. No separate write and no revision of its own.
-    pendingOrderFrontierUtcMs: input.progress.cursorUtcMs,
+    conditionalOrderFrontierUtcMs: input.progress.cursorUtcMs,
   };
   if (!validateBacktestSession(session)) throw new Error('invalid_session');
   return session;
@@ -910,6 +1078,105 @@ export function appendBacktestAction(session: BacktestSession, action: BacktestA
   } else if (current === null || action.tradeId !== current.tradeId
     || action.quantity > current.remainingQuantity) throw new Error('invalid_transition');
   const next = { ...session, ...progress, updatedAt, revision: session.revision + 1, actions: [...session.actions, action] };
+  if (!validateBacktestSession(next)) throw new Error('invalid_session');
+  return next;
+}
+
+/**
+ * Appends one immutable protective CREATED event against the durable open
+ * episode. The caller supplies no side or quantity; side is derived from the
+ * canonical position and protection always covers the whole remaining trade.
+ */
+export function appendProtectiveOrderCreated(
+  session: BacktestSession, creation: ProtectiveOrderCreation,
+  progress: SessionProgress, updatedAt: string,
+): BacktestSession {
+  if (session.status === 'completed') throw new Error('completed');
+  if (!validateBacktestSession(session)) throw new Error('invalid_session');
+  if (!isExactProgress(progress) || !isIsoUtc(updatedAt)) throw new Error('invalid_protection');
+  const { tickSize } = getFuturesInstrument(session.series.root);
+  if (!isUuid(creation.protectiveOrderId) || !isUuid(creation.tradeId)
+    || !(PROTECTIVE_ORDER_TYPES as readonly string[]).includes(creation.type)
+    || !Number.isFinite(creation.price) || creation.price <= 0
+    || !isTickAligned(creation.price, tickSize)
+    || !Number.isFinite(creation.capturedReferencePrice)
+    || creation.capturedReferencePrice <= 0) throw new Error('invalid_protection');
+  if (session.protectionEvents.some((event) => event.protectiveOrderId === creation.protectiveOrderId)) {
+    throw new Error('invalid_protection');
+  }
+  if (projectBacktestSession(session, progress.cursorUtcMs).rewound) throw new Error('rewound');
+  const open = projectBacktestSession(session, FULL_HISTORY_CURSOR_UTC_MS).openAggregate;
+  if (open === null || open.tradeId !== creation.tradeId) throw new Error('invalid_protection');
+  const truthful = open.side === 'long'
+    ? creation.type === 'stop_loss'
+      ? creation.price < creation.capturedReferencePrice
+      : creation.price > creation.capturedReferencePrice
+    : creation.type === 'stop_loss'
+      ? creation.price > creation.capturedReferencePrice
+      : creation.price < creation.capturedReferencePrice;
+  if (!truthful) throw new Error('invalid_protection');
+
+  const working = workingProtectiveOrders(session.protectionEvents);
+  if (working.some((order) => order.type === creation.type)) throw new Error('invalid_protection');
+  const sibling = working.find((order) => order.tradeId === creation.tradeId);
+  if (sibling !== undefined) {
+    const stopPrice = creation.type === 'stop_loss' ? creation.price : sibling.price;
+    const takePrice = creation.type === 'take_profit' ? creation.price : sibling.price;
+    if (stopPrice >= takePrice) throw new Error('invalid_protection');
+  }
+  if (progress.cursorUtcMs < session.conditionalOrderFrontierUtcMs) throw new Error('behind_frontier');
+  if (progress.cursorUtcMs > session.conditionalOrderFrontierUtcMs && working.length > 0) {
+    throw new Error('frontier_unresolved');
+  }
+
+  const created: ProtectiveOrderCreatedEvent = {
+    kind: 'CREATED', protectiveOrderId: creation.protectiveOrderId, tradeId: creation.tradeId,
+    eventUtcMs: progress.cursorUtcMs, type: creation.type, price: creation.price,
+    capturedReferencePrice: creation.capturedReferencePrice,
+  };
+  const next: BacktestSession = {
+    ...session, ...progress, updatedAt, revision: session.revision + 1,
+    protectionEvents: [...session.protectionEvents, created],
+    conditionalOrderFrontierUtcMs: working.length === 0
+      ? Math.max(session.conditionalOrderFrontierUtcMs, progress.cursorUtcMs)
+      : session.conditionalOrderFrontierUtcMs,
+  };
+  if (!validateBacktestSession(next)) throw new Error('invalid_session');
+  return next;
+}
+
+/** Appends one exact protective CANCELLED event without moving the frontier. */
+export function appendProtectiveOrderCancelled(
+  session: BacktestSession, cancellation: ProtectiveOrderCancellation,
+  progress: SessionProgress, updatedAt: string,
+): BacktestSession {
+  if (session.status === 'completed') throw new Error('completed');
+  if (!validateBacktestSession(session)) throw new Error('invalid_session');
+  if (!isExactProgress(progress) || !isIsoUtc(updatedAt)
+    || !isUuid(cancellation.protectiveOrderId) || !isUuid(cancellation.tradeId)) {
+    throw new Error('invalid_protection');
+  }
+  const created = session.protectionEvents.find(
+    (event): event is ProtectiveOrderCreatedEvent => event.kind === 'CREATED'
+      && event.protectiveOrderId === cancellation.protectiveOrderId,
+  );
+  if (created === undefined || created.tradeId !== cancellation.tradeId
+    || progress.cursorUtcMs < created.eventUtcMs) throw new Error('invalid_protection');
+  if (projectBacktestSession(session, progress.cursorUtcMs).rewound) throw new Error('rewound');
+  if (!workingProtectiveOrders(session.protectionEvents)
+    .some((order) => order.protectiveOrderId === cancellation.protectiveOrderId)) {
+    throw new Error('invalid_protection');
+  }
+  const open = projectBacktestSession(session, FULL_HISTORY_CURSOR_UTC_MS).openAggregate;
+  if (open === null || open.tradeId !== cancellation.tradeId) throw new Error('invalid_protection');
+  if (progress.cursorUtcMs > session.conditionalOrderFrontierUtcMs) throw new Error('frontier_unresolved');
+  const next: BacktestSession = {
+    ...session, ...progress, updatedAt, revision: session.revision + 1,
+    protectionEvents: [...session.protectionEvents, {
+      kind: 'CANCELLED', protectiveOrderId: cancellation.protectiveOrderId,
+      eventUtcMs: progress.cursorUtcMs,
+    }],
+  };
   if (!validateBacktestSession(next)) throw new Error('invalid_session');
   return next;
 }
@@ -946,7 +1213,7 @@ export function appendPendingOrderCreated(
   // interval. Equality is legal — an order created exactly AT the frontier has
   // no eligible close at or before its own creation instant, which B2e-a's
   // temporal guard excludes.
-  if (progress.cursorUtcMs < session.pendingOrderFrontierUtcMs) throw new Error('behind_frontier');
+  if (progress.cursorUtcMs < session.conditionalOrderFrontierUtcMs) throw new Error('behind_frontier');
   if (projectBacktestSession(session, FULL_HISTORY_CURSOR_UTC_MS).openAggregate !== null) throw new Error('position_open');
   if (workingPendingOrders(session).length > 0) throw new Error('invalid_order');
   const created: PendingOrderCreatedEvent = {
@@ -982,7 +1249,7 @@ export function appendPendingOrderCancelled(
   // CANCELLED event is final, so a trigger hidden that way could never surface
   // again. The caller must certify through K first; this is not a malformed
   // order, so 'invalid_order' would be untruthful.
-  if (progress.cursorUtcMs > session.pendingOrderFrontierUtcMs) throw new Error('frontier_unresolved');
+  if (progress.cursorUtcMs > session.conditionalOrderFrontierUtcMs) throw new Error('frontier_unresolved');
   const next: BacktestSession = {
     ...session, ...progress, updatedAt, revision: session.revision + 1,
     orderEvents: [...session.orderEvents, { kind: 'cancelled', orderId, eventUtcMs: progress.cursorUtcMs }],
@@ -1055,8 +1322,8 @@ export function appendPendingOrderReplaced(
   // simply are not working, and no mutable status exists to resurrect one.
   if (!workingPendingOrders(session).some((working) => working.orderId === replacement.orderId)) throw new Error('invalid_order');
   if (progress.cursorUtcMs < created.eventUtcMs) throw new Error('invalid_order');
-  if (progress.cursorUtcMs < session.pendingOrderFrontierUtcMs) throw new Error('behind_frontier');
-  if (progress.cursorUtcMs > session.pendingOrderFrontierUtcMs) throw new Error('frontier_unresolved');
+  if (progress.cursorUtcMs < session.conditionalOrderFrontierUtcMs) throw new Error('behind_frontier');
+  if (progress.cursorUtcMs > session.conditionalOrderFrontierUtcMs) throw new Error('frontier_unresolved');
   const cancelled: PendingOrderCancelledEvent = {
     kind: 'cancelled', orderId: replacement.orderId, eventUtcMs: progress.cursorUtcMs,
   };
@@ -1234,7 +1501,7 @@ export function appendPendingOrderFill(
     // The fill IS the certification of its own trigger instant, folded into the
     // SAME atomic session as the FILLED event and its Entry. No second frontier
     // write exists, so no state carrying only one half is ever emitted.
-    pendingOrderFrontierUtcMs: Math.max(session.pendingOrderFrontierUtcMs, decision.decisionUtcMs),
+    conditionalOrderFrontierUtcMs: Math.max(session.conditionalOrderFrontierUtcMs, decision.decisionUtcMs),
   };
   if (!validateBacktestSession(next)) throw new Error('invalid_session');
   return next;
@@ -1253,17 +1520,18 @@ export function appendPendingOrderFill(
  * `revision` DOES advance, because it is the session's compare-and-set token and
  * a concurrent writer must be able to detect that these bytes changed.
  */
-export function advancePendingOrderFrontier(session: BacktestSession, targetUtcMs: number): BacktestSession {
+export function advanceConditionalOrderFrontier(session: BacktestSession, targetUtcMs: number): BacktestSession {
   if (session.status === 'completed') throw new Error('completed');
   if (!validateBacktestSession(session)) throw new Error('invalid_session');
   if (!isUtcMs(targetUtcMs)) throw new Error('invalid_session');
   const next: BacktestSession = {
     ...session, revision: session.revision + 1,
-    pendingOrderFrontierUtcMs: Math.max(session.pendingOrderFrontierUtcMs, targetUtcMs),
+    conditionalOrderFrontierUtcMs: Math.max(session.conditionalOrderFrontierUtcMs, targetUtcMs),
   };
   if (!validateBacktestSession(next)) throw new Error('invalid_session');
   return next;
 }
+
 
 export function highWaterMark(session: BacktestSession): number | null {
   return projectBacktestSession(session).highWaterMarkUtcMs;

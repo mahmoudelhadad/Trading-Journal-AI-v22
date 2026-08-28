@@ -1,14 +1,19 @@
 import type { UserStorageScope } from './storageNamespace.js';
 import {
-  advancePendingOrderFrontier, appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated,
+  advanceConditionalOrderFrontier, appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated,
   appendPendingOrderFill, appendPendingOrderReplaced, buildPendingFillEntryAction, canonicalActionEqual,
-  isUuid, projectBacktestSession,
-  resolvePendingFillDecision, upgradeLegacyBacktestSession, upgradeLegacyBacktestSessionV2, validateBacktestAction,
-  validateBacktestSession, validateLegacyBacktestSessionV1, validateLegacyBacktestSessionV2, workingPendingOrders,
+  appendProtectiveOrderCancelled, appendProtectiveOrderCreated, isUuid, projectBacktestSession,
+  resolvePendingFillDecision, upgradeLegacyBacktestSession, upgradeLegacyBacktestSessionV2,
+  upgradeLegacyBacktestSessionV3, validateBacktestAction, validateBacktestSession,
+  validateLegacyBacktestSessionV1, validateLegacyBacktestSessionV2,
+  validateLegacyBacktestSessionV3, workingPendingOrders,
   type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
+  type ProtectiveOrderCancellation, type ProtectiveOrderCreation,
 } from '@calculations/backtestSession.js';
+import { workingProtectiveOrders } from '@calculations/protectiveOrder.js';
 import { PENDING_ORDER_FILL_BASIS, type BacktestAction, type BacktestSession, type SessionProgress } from '@apptypes/backtestSession.js';
 import type { PendingOrderCreatedEvent } from '@apptypes/pendingOrder.js';
+import type { ProtectiveOrderCreatedEvent } from '@apptypes/protectiveOrder.js';
 
 export const BACKTEST_SESSIONS_STORAGE_KEY = 'fxj_v4_backtest_sessions' as const;
 /**
@@ -18,7 +23,8 @@ export const BACKTEST_SESSIONS_STORAGE_KEY = 'fxj_v4_backtest_sessions' as const
  * discover a newer schema and fail closed instead of clobbering it.
  */
 export const BACKTEST_SESSIONS_LOCK_NAME = 'trading-journal-ai-backtest-sessions:mutation:v1';
-const BACKTEST_SESSIONS_ENVELOPE_VERSION = 3 as const;
+const BACKTEST_SESSIONS_ENVELOPE_VERSION = 4 as const;
+const BACKTEST_SESSIONS_ENVELOPE_VERSION_V3 = 3 as const;
 const BACKTEST_SESSIONS_ENVELOPE_VERSION_V2 = 2 as const;
 const BACKTEST_SESSIONS_ENVELOPE_VERSION_V1 = 1 as const;
 const ENVELOPE_KEYS = ['schemaVersion', 'ownerUserId', 'sessions'] as const;
@@ -27,14 +33,14 @@ const ENVELOPE_KEYS = ['schemaVersion', 'ownerUserId', 'sessions'] as const;
  * How `parseEnvelope` is being used.
  *
  * A boolean named for whichever version happened to be current could not
- * express "v1, v2 and v3 are all readable, but only v3 verifies a write", so the
+ * express "v1 through v4 are readable, but only v4 verifies a write", so the
  * intent is named instead. `'read_compatible'` decodes every known version and
  * upgrades legacy records IN MEMORY; `'verify_current'` switches that off so a
  * write is checked against the bytes actually stored.
  */
 type EnvelopeParseMode = 'read_compatible' | 'verify_current';
 
-/** Canonical in-memory envelope. Only v3 is ever written. */
+/** Canonical in-memory envelope. Only v4 is ever written. */
 interface BacktestSessionsEnvelope {
   schemaVersion: typeof BACKTEST_SESSIONS_ENVELOPE_VERSION;
   ownerUserId: string;
@@ -117,6 +123,12 @@ export type BacktestPendingFillFailureCode = BacktestPendingOrderFailureCode | '
 export type BacktestPendingFillResult = { ok: true; value: BacktestSession; idempotent?: boolean }
   | { ok: false; code: BacktestPendingFillFailureCode; message: string };
 
+export type BacktestProtectiveOrderFailureCode = BacktestRepositoryFailureCode
+  | 'invalid_protection' | 'behind_frontier' | 'frontier_unresolved';
+
+export type BacktestProtectiveOrderResult = { ok: true; value: BacktestSession; idempotent?: boolean }
+  | { ok: false; code: BacktestProtectiveOrderFailureCode; message: string };
+
 export interface BacktestSessionRepository {
   listSessions(): Promise<BacktestRepositoryResult<BacktestSession[]>>;
   createSession(session: BacktestSession): Promise<BacktestRepositoryResult<BacktestSession>>;
@@ -157,7 +169,7 @@ export interface BacktestPendingOrderCommands {
    * the same target. When the frontier already covers it, the stored session is
    * returned with NO write and NO revision bump.
    */
-  advancePendingOrderFrontier(sessionId: string, expectedRevision: number, targetUtcMs: number): Promise<BacktestRepositoryResult<BacktestSession>>;
+  advanceConditionalOrderFrontier(sessionId: string, expectedRevision: number, targetUtcMs: number): Promise<BacktestRepositoryResult<BacktestSession>>;
   /**
    * Everything this command needs is on `command` plus the session identity and
    * the caller's `updatedAt` metadata. No reader, availability manifest,
@@ -165,6 +177,17 @@ export interface BacktestPendingOrderCommands {
    * accepted: the trigger bar's close IS the cursor.
    */
   appendPendingFill(sessionId: string, expectedRevision: number, command: PendingOrderFill, updatedAt: string): Promise<BacktestPendingFillResult>;
+}
+
+export interface BacktestProtectiveOrderCommands {
+  createProtectiveOrder(
+    sessionId: string, expectedRevision: number, creation: ProtectiveOrderCreation,
+    progress: SessionProgress, updatedAt: string,
+  ): Promise<BacktestProtectiveOrderResult>;
+  cancelProtectiveOrder(
+    sessionId: string, expectedRevision: number, cancellation: ProtectiveOrderCancellation,
+    progress: SessionProgress, updatedAt: string,
+  ): Promise<BacktestProtectiveOrderResult>;
 }
 
 export interface BacktestRepositoryDependencies {
@@ -180,6 +203,12 @@ function failPlace(code: BacktestPendingPlaceFailureCode, message: string = code
 }
 
 function failCancel(code: BacktestPendingCancelFailureCode, message: string = code): BacktestPendingCancelResult {
+  return { ok: false, code, message };
+}
+
+function failProtection(
+  code: BacktestProtectiveOrderFailureCode, message: string = code,
+): BacktestProtectiveOrderResult {
   return { ok: false, code, message };
 }
 
@@ -221,7 +250,9 @@ function parseEnvelope(
   const version = value.schemaVersion;
   if (typeof version !== 'number' || !Number.isFinite(version)) return fail('corrupt', 'Stored Replay sessions are malformed.');
   const readable = mode === 'read_compatible'
-    && (version === BACKTEST_SESSIONS_ENVELOPE_VERSION_V1 || version === BACKTEST_SESSIONS_ENVELOPE_VERSION_V2);
+    && (version === BACKTEST_SESSIONS_ENVELOPE_VERSION_V1
+      || version === BACKTEST_SESSIONS_ENVELOPE_VERSION_V2
+      || version === BACKTEST_SESSIONS_ENVELOPE_VERSION_V3);
   if (version !== BACKTEST_SESSIONS_ENVELOPE_VERSION && !readable) {
     return fail('unsupported_schema', 'Stored Replay sessions use an unsupported schema.');
   }
@@ -243,6 +274,9 @@ function parseEnvelope(
     } else if (version === BACKTEST_SESSIONS_ENVELOPE_VERSION_V2) {
       if (!validateLegacyBacktestSessionV2(session) || id !== session.sessionId) return fail('corrupt', 'Stored Replay sessions failed validation.');
       sessions[id] = upgradeLegacyBacktestSessionV2(session);
+    } else if (version === BACKTEST_SESSIONS_ENVELOPE_VERSION_V3) {
+      if (!validateLegacyBacktestSessionV3(session) || id !== session.sessionId) return fail('corrupt', 'Stored Replay sessions failed validation.');
+      sessions[id] = upgradeLegacyBacktestSessionV3(session);
     } else {
       if (!validateBacktestSession(session) || id !== session.sessionId) return fail('corrupt', 'Stored Replay sessions failed validation.');
       sessions[id] = session;
@@ -258,7 +292,7 @@ function cloneSession(session: BacktestSession): BacktestSession {
 export function createBacktestSessionRepository(
   scope: UserStorageScope,
   dependencies: BacktestRepositoryDependencies = {},
-): BacktestSessionRepository & BacktestPendingOrderCommands {
+): BacktestSessionRepository & BacktestPendingOrderCommands & BacktestProtectiveOrderCommands {
   const runExclusive = dependencies.runExclusive ?? (async <T>(_name: string, task: () => Promise<T>): Promise<T> => {
     if (!navigator.locks?.request) throw new Error('lock_unavailable');
     return navigator.locks.request(BACKTEST_SESSIONS_LOCK_NAME, { mode: 'exclusive' }, task);
@@ -303,6 +337,11 @@ export function createBacktestSessionRepository(
     catch { return failReplace('lock_unavailable', 'Exclusive Replay-session storage is unavailable.'); }
   }
 
+  async function lockedProtection(task: () => Promise<BacktestProtectiveOrderResult>): Promise<BacktestProtectiveOrderResult> {
+    try { return await runExclusive(BACKTEST_SESSIONS_LOCK_NAME, task); }
+    catch { return failProtection('lock_unavailable', 'Exclusive Replay-session storage is unavailable.'); }
+  }
+
   function verifiedWrite(envelope: BacktestSessionsEnvelope): BacktestRepositoryResult<BacktestSessionsEnvelope> {
     const serialized = JSON.stringify(envelope);
     try { scope.setRaw(BACKTEST_SESSIONS_STORAGE_KEY, serialized); }
@@ -311,7 +350,7 @@ export function createBacktestSessionRepository(
     try { observed = scope.getRaw(BACKTEST_SESSIONS_STORAGE_KEY); }
     catch { return fail('outcome_unknown', 'The write may have succeeded but could not be verified.'); }
     if (observed !== serialized) return fail('verification_failed', 'The Replay-session write did not verify.');
-    // Strictly the CURRENT version: the compatible reader upgrades v1 and v2
+    // Strictly the CURRENT version: the compatible reader upgrades v1/v2/v3
     // records in memory, so it would happily "verify" bytes that are not what
     // this write intended. The byte comparison above already rejects any such
     // divergence, so this is defence in depth rather than the primary guard.
@@ -339,7 +378,7 @@ export function createBacktestSessionRepository(
     });
   }
 
-  const repository: BacktestSessionRepository & BacktestPendingOrderCommands = {
+  const repository: BacktestSessionRepository & BacktestPendingOrderCommands & BacktestProtectiveOrderCommands = {
     async listSessions(): Promise<BacktestRepositoryResult<BacktestSession[]>> {
       const read = readExisting();
       if (!read.ok) return read;
@@ -393,6 +432,105 @@ export function createBacktestSessionRepository(
       });
     },
 
+    createProtectiveOrder(
+      sessionId: string, expectedRevision: number, creation: ProtectiveOrderCreation,
+      progress: SessionProgress, updatedAt: string,
+    ): Promise<BacktestProtectiveOrderResult> {
+      return lockedProtection(async () => {
+        const read = readExisting();
+        if (!read.ok) return read;
+        const envelope = read.value;
+        if (envelope === null || envelope.sessions[sessionId] === undefined) return failProtection('not_found');
+        const persisted = envelope.sessions[sessionId];
+        if (!isUuid(creation.protectiveOrderId)) return failProtection('invalid_protection');
+        const existing = persisted.protectionEvents.find(
+          (event) => event.protectiveOrderId === creation.protectiveOrderId,
+        );
+        if (existing !== undefined) {
+          const created = persisted.protectionEvents.find(
+            (event): event is ProtectiveOrderCreatedEvent => event.kind === 'CREATED'
+              && event.protectiveOrderId === creation.protectiveOrderId,
+          );
+          const landed = created !== undefined
+            && created.tradeId === creation.tradeId
+            && created.type === creation.type
+            && created.price === creation.price
+            && created.capturedReferencePrice === creation.capturedReferencePrice
+            && created.eventUtcMs === progress.cursorUtcMs;
+          return landed
+            ? { ok: true, value: cloneSession(persisted), idempotent: true }
+            : failProtection('id_collision');
+        }
+        if (progress.cursorUtcMs < persisted.conditionalOrderFrontierUtcMs) {
+          return failProtection('behind_frontier', 'The Replay cursor is behind resolved conditional-order history.');
+        }
+        if (progress.cursorUtcMs > persisted.conditionalOrderFrontierUtcMs
+          && workingProtectiveOrders(persisted.protectionEvents).length > 0) {
+          return failProtection('frontier_unresolved', 'Protective history is not resolved through the creation instant.');
+        }
+        if (persisted.revision !== expectedRevision) return failProtection('stale_revision');
+        let next: BacktestSession;
+        try { next = appendProtectiveOrderCreated(persisted, creation, progress, updatedAt); }
+        catch (error) {
+          const message = error instanceof Error ? error.message : '';
+          return failProtection(message === 'behind_frontier' || message === 'frontier_unresolved'
+            ? message : 'invalid_protection');
+        }
+        const nextEnvelope = { ...envelope, sessions: { ...envelope.sessions, [sessionId]: next } };
+        const write = verifiedWrite(nextEnvelope);
+        return write.ok ? { ok: true, value: cloneSession(write.value.sessions[sessionId]) } : write;
+      });
+    },
+
+    cancelProtectiveOrder(
+      sessionId: string, expectedRevision: number, cancellation: ProtectiveOrderCancellation,
+      progress: SessionProgress, updatedAt: string,
+    ): Promise<BacktestProtectiveOrderResult> {
+      return lockedProtection(async () => {
+        const read = readExisting();
+        if (!read.ok) return read;
+        const envelope = read.value;
+        if (envelope === null || envelope.sessions[sessionId] === undefined) return failProtection('not_found');
+        const persisted = envelope.sessions[sessionId];
+        if (!isUuid(cancellation.protectiveOrderId) || !isUuid(cancellation.tradeId)) {
+          return failProtection('invalid_protection');
+        }
+        const created = persisted.protectionEvents.find(
+          (event): event is ProtectiveOrderCreatedEvent => event.kind === 'CREATED'
+            && event.protectiveOrderId === cancellation.protectiveOrderId,
+        );
+        if (created === undefined || created.tradeId !== cancellation.tradeId) {
+          return failProtection('invalid_protection');
+        }
+        const terminal = persisted.protectionEvents.find(
+          (event) => event.kind !== 'CREATED'
+            && event.protectiveOrderId === cancellation.protectiveOrderId,
+        );
+        if (terminal !== undefined) {
+          return terminal.kind === 'CANCELLED' && terminal.eventUtcMs === progress.cursorUtcMs
+            ? { ok: true, value: cloneSession(persisted), idempotent: true }
+            : failProtection('invalid_protection');
+        }
+        if (!workingProtectiveOrders(persisted.protectionEvents)
+          .some((order) => order.protectiveOrderId === cancellation.protectiveOrderId)) {
+          return failProtection('invalid_protection');
+        }
+        if (progress.cursorUtcMs > persisted.conditionalOrderFrontierUtcMs) {
+          return failProtection('frontier_unresolved', 'Protective history is not resolved through the cancellation instant.');
+        }
+        if (persisted.revision !== expectedRevision) return failProtection('stale_revision');
+        let next: BacktestSession;
+        try { next = appendProtectiveOrderCancelled(persisted, cancellation, progress, updatedAt); }
+        catch (error) {
+          return failProtection(error instanceof Error && error.message === 'frontier_unresolved'
+            ? 'frontier_unresolved' : 'invalid_protection');
+        }
+        const nextEnvelope = { ...envelope, sessions: { ...envelope.sessions, [sessionId]: next } };
+        const write = verifiedWrite(nextEnvelope);
+        return write.ok ? { ok: true, value: cloneSession(write.value.sessions[sessionId]) } : write;
+      });
+    },
+
     placePendingOrder(sessionId: string, expectedRevision: number, order: PendingOrderPlacement, progress: SessionProgress, updatedAt: string): Promise<BacktestPendingPlaceResult> {
       return lockedPlace(async () => {
         const read = readExisting();
@@ -413,7 +551,7 @@ export function createBacktestSessionRepository(
           return sameTerms ? { ok: true, value: cloneSession(persisted), idempotent: true } : failPlace('id_collision');
         }
         // Only a genuinely NEW placement is fenced. Equality is legal.
-        if (progress.cursorUtcMs < persisted.pendingOrderFrontierUtcMs) {
+        if (progress.cursorUtcMs < persisted.conditionalOrderFrontierUtcMs) {
           return failPlace('behind_frontier', 'The Replay cursor is behind resolved pending-order history.');
         }
         if (persisted.revision !== expectedRevision) return failPlace('stale_revision');
@@ -433,7 +571,7 @@ export function createBacktestSessionRepository(
      * The frontier advance. It is NOT `updateSession`: that helper stamps a new
      * `updatedAt` and this command must preserve the stored one exactly.
      */
-    advancePendingOrderFrontier(sessionId: string, expectedRevision: number, targetUtcMs: number): Promise<BacktestRepositoryResult<BacktestSession>> {
+    advanceConditionalOrderFrontier(sessionId: string, expectedRevision: number, targetUtcMs: number): Promise<BacktestRepositoryResult<BacktestSession>> {
       return locked(async () => {
         if (!Number.isSafeInteger(targetUtcMs) || targetUtcMs < 0) return fail('invalid_session', 'The frontier target is not a canonical instant.');
         const read = readExisting();
@@ -449,13 +587,13 @@ export function createBacktestSessionRepository(
         // This success proves the FRONTIER only. It is never evidence that the
         // session still carries the semantics the caller classified, so the
         // controller re-classifies the returned session unconditionally.
-        if (persisted.pendingOrderFrontierUtcMs >= targetUtcMs) {
+        if (persisted.conditionalOrderFrontierUtcMs >= targetUtcMs) {
           return { ok: true, value: cloneSession(persisted), idempotent: true };
         }
         if (persisted.status === 'completed') return fail('invalid_session', 'Completed sessions are immutable.');
         if (persisted.revision !== expectedRevision) return fail('stale_revision');
         let next: BacktestSession;
-        try { next = advancePendingOrderFrontier(persisted, targetUtcMs); }
+        try { next = advanceConditionalOrderFrontier(persisted, targetUtcMs); }
         catch { return fail('invalid_session'); }
         const nextEnvelope = { ...envelope, sessions: { ...envelope.sessions, [sessionId]: next } };
         const write = verifiedWrite(nextEnvelope);
@@ -486,7 +624,7 @@ export function createBacktestSessionRepository(
         // Terminalizing BEYOND certified history could bury an unresolved
         // trigger inside `(F, K]` forever, because CANCELLED is final. The
         // caller must certify through K first.
-        if (progress.cursorUtcMs > persisted.pendingOrderFrontierUtcMs) {
+        if (progress.cursorUtcMs > persisted.conditionalOrderFrontierUtcMs) {
           return failCancel('frontier_unresolved', 'Pending history is not resolved through the cancellation instant.');
         }
         if (persisted.revision !== expectedRevision) return failCancel('stale_revision');
@@ -573,10 +711,10 @@ export function createBacktestSessionRepository(
         }
         // A replacement is a cancellation AND a placement, so BOTH released
         // frontier guards apply and only equality survives them.
-        if (progress.cursorUtcMs < persisted.pendingOrderFrontierUtcMs) {
+        if (progress.cursorUtcMs < persisted.conditionalOrderFrontierUtcMs) {
           return failReplace('behind_frontier', 'The Replay cursor is behind resolved pending-order history.');
         }
-        if (progress.cursorUtcMs > persisted.pendingOrderFrontierUtcMs) {
+        if (progress.cursorUtcMs > persisted.conditionalOrderFrontierUtcMs) {
           return failReplace('frontier_unresolved', 'Pending history is not resolved through the replacement instant.');
         }
         if (persisted.revision !== expectedRevision) return failReplace('stale_revision');

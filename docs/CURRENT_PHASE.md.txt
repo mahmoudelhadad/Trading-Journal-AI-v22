@@ -4,11 +4,7 @@
 
 ## Phase
 
-v1.10 — B2d Replay Trading Workspace & Chart Visualization
-
-Release type:
-
-NEW USER-FACING CAPABILITY
+B2e-f1 — Replay protective-order foundation
 
 Risk tier:
 
@@ -17,168 +13,67 @@ HIGH
 Status:
 
 IMPLEMENTATION COMPLETE
-AUTOMATED VERIFICATION COMPLETE
-BROWSER RUNTIME ACCEPTANCE COMPLETE
-SOURCE CLEANUP COMPLETE
-DOCUMENTATION + VERSION PRE-GATE-B WORK COMPLETE
-GATE B NOT CROSSED
+LOCAL ACCEPTANCE COMPLETE
+DOCUMENTATION CHECKPOINT COMPLETE
 
 Package semantic version: **1.10.0**.
 
-- Base release: **v1.9.0** — B2c Manual Position Scaling.
-- Base commit: `cd950ac641c506c47f57012cfa5b78f96d7e96db`.
-- Target release: **v1.10.0**.
-- Local Git closure has not been performed.
-- No push, deployment or release tag has been performed for v1.10.0.
-
-## Release Marker
-
-The canonical release marker for this version is the annotated tag **`v1.10.0`**,
-created at Gate D on the canonical release commit. The Git tag reference is
-authoritative for which commit carries that marker. This document prepares the
-local release candidate; it does not assert a deployment, live acceptance result
-or release marker that Git does not carry.
+The B2e-f1 implementation is closed and accepted locally. This status describes
+implementation and local acceptance only; it does not claim Git closure, push,
+deployment, release, or a release tag.
 
 ## Objective
 
-Make the Replay chart the primary working surface for a simulated session: show
-what the session already recorded — where each execution happened, where the
-average entry sits and where the stop is anchored — and allow the actions that
-drive that session to be taken from the chart, on the released execution,
-persistence and market-data contracts and with no migration.
+Establish the durable persistence and validation foundation required for future
+protective stop-loss and take-profit execution without presenting that future
+execution behavior as an available Replay feature.
 
-## Delivered Scope
+## Delivered Foundation
 
-### Chart visualization
+- `BacktestSession` schema v4, with v1, v2, and v3 retained as compatible
+  decode-only legacy languages.
+- No rewrite on read. The first real mutation of legacy state writes the whole
+  envelope as v4; an older writer that encounters v4 fails closed.
+- A separate append-only `protectionEvents` family for `stop_loss` and
+  `take_profit`, tied to `tradeId` and `protectiveOrderId`.
+- Protective CREATED and CANCELLED persistence commands. CREATED stores no
+  quantity, bracket identifier, or mutable status.
+- Protective fill provenance `protective_order_trigger`, constrained to an
+  Exit-All action. Protective FILLED events and their Exit actions must refer to
+  each other bidirectionally.
+- The pending-entry order family remains separate and retains its existing
+  semantics.
+- Canonical v4 replaces `pendingOrderFrontierUtcMs` with the sole conditional-
+  order certification authority, `conditionalOrderFrontierUtcMs`.
+- Initial Stop remains non-executable risk metadata.
 
-- Execution markers for the session's own executions.
-- Weighted average-entry (AVG) price line that moves with the open position.
-- Immutable stop (STOP) price line for the open episode's anchored stop.
-- Final-exit line cleanup once an episode returns to Flat.
-- Overlays isolated per session and cleared on leaving a session or selecting a
-  series with no local observations.
+The durable architecture and its rationale are recorded in AD-024.
 
-### Trading from the chart
+## Conditional-Order Frontier
 
-- Quick Trade market actions for the current position state, driven entirely by
-  the released execution path.
-- Order Quantity shared between the chart controls and the detailed Trading
-  Panel, so the two surfaces cannot disagree.
-- Initial Stop shared while FLAT; once an episode is open its stop is immutable
-  and inherited from the open aggregate.
-- Exit All for the remaining quantity.
+`conditionalOrderFrontierUtcMs` certifies canonical conditional-order history
+applicable to pending Entry while Flat, protective Exit while Open, and proven
+intervals in which no executable conditional order existed. It is monotonic,
+may exceed the Replay cursor, is not reduced by rewind, and is not a second
+Replay cursor. Compatible v3 decode maps `pendingOrderFrontierUtcMs` into it.
 
-### Replay chart context menu
+## Foundation-Only Boundary
 
-- Safe right-click menu with Copy Price, Use as Initial Stop and Go To This Bar.
+B2e-f1 does **not** implement an SL/TP trigger scanner, automatic protective
+execution, runtime same-bar SL/TP policy, OCO execution, manual Exit
+certification, controller/UI Scale-In gating, protective chart lines,
+protective controls, or protective edit/drag behavior. Replay users cannot yet
+place executable SL/TP orders through the product UI.
 
-### Navigation
+## Verification
 
-- Step Forward, and Step Backward to the immediately previous EXISTING canonical
-  1-minute bar, independent of the displayed timeframe.
-- Select Bar navigation to a clicked rendered bar.
-- Navigation-only Undo / Redo over cursor and display timeframe, with an
-  explicit Play start captured as a history entry and playback frames never
-  captured.
+The accepted f1 implementation completed its required automated verification
+and build before this documentation checkpoint. This docs-only descendant does
+not alter executable code and therefore does not repeat full runtime acceptance.
 
-### Workspace
+## Next Planned Work
 
-- Focus Mode preserving session, position, cursor, timeframe and form state, and
-  hiding rather than unmounting the detailed panel.
-- Toolbar that can be docked or floated and dragged by an explicit handle, with
-  a forced-dock fallback below 768 CSS px and a shared safe top inset that keeps
-  a floating toolbar clear of the application header and the Quick Trade strip.
-- Compact icon transport controls for Play, Pause, Step Forward, Step Backward,
-  Undo and Redo, each carrying its exact hover title and accessible name.
+**B2e-f2 — canonical protective scanner.**
 
-## Runtime Acceptance
-
-Browser Runtime Acceptance is COMPLETE, across narrow, intermediate and desktop
-viewports, against a real authenticated account and a real imported 1-minute
-series.
-
-Two release-quality defects were found during acceptance and corrected before
-this release:
-
-- Focus stacking: the released sticky application header was painted over the
-  top of the focused chart and made the Quick Trade strip non-interactive. Focus
-  now owns a stacking level above the header while remaining below the user
-  menu, modal and confirmation layers. Re-acceptance confirmed by direct
-  hit-testing that the Quick Trade controls resolve to themselves.
-- Floating-toolbar position: a newly floated toolbar opened inside the header
-  band, leaving its drag handle unreachable outside Focus and covering the Quick
-  Trade strip inside Focus. Initial position and drag clamp now derive their
-  minimum Y from one shared safe-top authority. Re-acceptance confirmed the
-  handle is fully reachable and Quick Trade remains uncovered in Focus.
-
-Validated in a normal external browser: native hover tooltips on all six
-transport controls with exact labels; the Replay context menu inside Focus; and
-two-stage Escape, where the first Escape closes the context menu only and the
-second exits Focus.
-
-A single non-reproducible observation of an active session appearing to drop
-after a Select Bar navigation did not reproduce across three directed retries,
-with the session retained and listed every time. It is carried as an observation
-and is not classified as a defect.
-
-## Automated Verification
-
-- TypeScript: 0 errors.
-- ESLint: 0 errors and exactly 7 pre-existing warnings.
-- Tests: **1247 passing across 52 files**, 0 failed and 0 skipped.
-- Production build: passed; **1044 modules transformed**.
-- `git diff --check`: passed.
-
-## Preserved Contracts
-
-No schema change and no persistence migration is introduced. `schemaVersion`
-stays 1 and `actionVersion` stays 1. Sessions written by released v1.9 remain
-readable without migration.
-
-Execution authority remains `sessions.enter`, `sessions.exit` and
-`sessions.complete`; no execution fill, action identifier or trade identifier is
-constructed in the UI. Undo and Redo are navigation-only and can never remove or
-alter a simulated trade.
-
-The canonical time architecture is preserved: UTC internally and for the replay
-clock, with America/New_York session and display semantics under IANA rules. The
-canonical market-data architecture is preserved: 1-minute OHLCV remains
-canonical, higher timeframes remain derived, and there is no synthetic gap
-filling and no look-ahead.
-
-Journal trades, accounts and storage remain isolated from Replay sessions. The
-historical market-data domain remains a separate read-only reconstructable
-cache, and the read-only broker-integration policy is unchanged. Unchanged:
-Journal IndexedDB schema and LocalStorage contracts; Backup, Restore and
-Recovery Bin behavior; account/trade models; Supabase and sync; historical
-market-data schema and mutation contracts; the B2b session lifecycle and B2c
-scaling and aggregate contracts; and the released application header, its
-stacking level and the shared UI button component.
-
-B2d does not include pending orders — Buy Limit, Sell Limit, Buy Stop or Sell
-Stop — and introduces no pending entity, pending persistence, trigger engine,
-cancellation, modification, pending chart line or limit/stop fill semantics.
-Those remain a separate future initiative. B2d also does not include Journal
-promotion or trade provenance promotion into the Journal; cloud or multi-device
-Backtest session sync; broker execution or order routing; brackets or OCO;
-automatic stop execution; automatic take-profit lifecycle; trailing or otherwise
-modifiable stops; reversal; hedging; multiple independent simultaneous
-positions; fractional contracts; commission or slippage modeling; configurable
-fills; durable unrealized P/L or market marks; or persistence redesign.
-
-## Versioning and Migration
-
-- Package semantic version: **1.9.0 → 1.10.0** in `package.json` and the two
-  root-project version fields in `package-lock.json`.
-- No dependency was added, removed or changed. No dependency declaration,
-  resolved version or integrity value differs from v1.9.0; the icon controls use
-  local inline SVG rather than an icon package.
-- No session schema, action, Journal, historical-market-data, backup,
-  synchronization, Supabase or cloud migration exists in B2d.
-
-## Next Pending Decision
-
-**Gate B authorization — Local Git Closure.**
-
-Gate B remains closed until Mahmoud explicitly authorizes that action. Do not
-stage, commit, push, tag or deploy automatically.
+That checkpoint has not begun. Its behavior and implementation remain subject
+to its own approved scope.

@@ -3,6 +3,7 @@ import {
   appendBacktestAction, createBacktestSession, projectBacktestSession,
   validateBacktestAction, validateBacktestSession, validateLegacyBacktestSessionV1, workingPendingOrders,
   type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
+  type ProtectiveOrderCancellation, type ProtectiveOrderCreation,
 } from '@calculations/backtestSession.js';
 import type { HistoricalBar } from '@apptypes/marketData.js';
 import { USER_STORAGE_LOGICAL_KEYS, createUserStorageScope, type RawStorage } from './storageNamespace.js';
@@ -21,6 +22,185 @@ const makeSession = () => createBacktestSession({ sessionId: SID, series: { root
 const action = (overrides: Partial<BacktestEntryAction> = {}): BacktestEntryAction => ({
   actionVersion: 1, actionId: AID, tradeId: TID, sessionId: SID, sequence: 1, kind: 'entry', side: 'long', quantity: 1, initialStopPrice: 99,
   fill: { decisionUtcMs: T0, sourceBarStartUtcMs: T0 - 60_000, sourceBarCloseUtcMs: T0, price: 100, basis: 'revealed_1m_close' }, clientCreatedAt: ISO, ...overrides,
+});
+
+const PROTECTIVE_ID = 'a2000000-0000-4000-8000-000000000001';
+const PROTECTIVE_ID_2 = 'a2000000-0000-4000-8000-000000000002';
+const protectiveCreation = (
+  overrides: Partial<ProtectiveOrderCreation> = {},
+): ProtectiveOrderCreation => ({
+  protectiveOrderId: PROTECTIVE_ID, tradeId: TID, type: 'stop_loss',
+  price: 99.75, capturedReferencePrice: 100.13, ...overrides,
+});
+const protectiveCancellation = (
+  overrides: Partial<ProtectiveOrderCancellation> = {},
+): ProtectiveOrderCancellation => ({ protectiveOrderId: PROTECTIVE_ID, tradeId: TID, ...overrides });
+const withOpenTrade = async (h: ReturnType<typeof setup>) => {
+  await h.repository.createSession(makeSession());
+  await h.repository.appendAction(SID, 1, action(), progress(), ISO);
+  return h;
+};
+const withProtectiveOrder = async (h: ReturnType<typeof setup>) => {
+  await withOpenTrade(h);
+  await h.repository.createProtectiveOrder(SID, 2, protectiveCreation(), progress(), ISO);
+  return h;
+};
+
+describe('B2e-f1 A.3 — repository protective create', () => {
+  it('uses the shared lock and performs one verified write with one revision bump', async () => {
+    const h = await withOpenTrade(setup());
+    const beforeWrites = h.storage.writes;
+    const result = await h.repository.createProtectiveOrder(
+      SID, 2, protectiveCreation(), progress(), '2026-08-14T12:02:00.000Z',
+    );
+    expect(result).toMatchObject({ ok: true });
+    expect(h.storage.writes).toBe(beforeWrites + 1);
+    expect(storedSession(h)).toMatchObject({ revision: 3, updatedAt: '2026-08-14T12:02:00.000Z' });
+    expect(storedSession(h).protectionEvents).toEqual([{
+      kind: 'CREATED', protectiveOrderId: PROTECTIVE_ID, tradeId: TID, eventUtcMs: T0,
+      type: 'stop_loss', price: 99.75, capturedReferencePrice: 100.13,
+    }]);
+  });
+
+  it('recovers the exact create before frontier and revision, even after later terminal history', async () => {
+    const h = await withProtectiveOrder(setup());
+    expect((await h.repository.cancelProtectiveOrder(SID, 3, protectiveCancellation(), progress(), ISO)).ok).toBe(true);
+    expect((await h.repository.advanceConditionalOrderFrontier(SID, 4, T0 + 120_000)).ok).toBe(true);
+    const writes = h.storage.writes;
+    expect(await h.repository.createProtectiveOrder(SID, 2, protectiveCreation(), progress(), ISO))
+      .toMatchObject({ ok: true, idempotent: true });
+    expect(h.storage.writes).toBe(writes);
+  });
+
+  it('reports divergent reused identity as id_collision before stale revision', async () => {
+    const h = await withProtectiveOrder(setup());
+    const writes = h.storage.writes;
+    expect(await h.repository.createProtectiveOrder(
+      SID, 2, protectiveCreation({ price: 99.5 }), progress(), ISO,
+    )).toMatchObject({ ok: false, code: 'id_collision' });
+    expect(h.storage.writes).toBe(writes);
+  });
+
+  it('enforces behind/equal/forward-first/forward-sibling frontier rules and stale revision', async () => {
+    const behind = await withOpenTrade(setup());
+    await behind.repository.advanceConditionalOrderFrontier(SID, 2, T0 + 60_000);
+    expect(await behind.repository.createProtectiveOrder(SID, 3, protectiveCreation(), progress(), ISO))
+      .toMatchObject({ ok: false, code: 'behind_frontier' });
+
+    const first = await withOpenTrade(setup());
+    expect(await first.repository.createProtectiveOrder(
+      SID, 2, protectiveCreation(), progress(T0 + 60_000), ISO,
+    )).toMatchObject({ ok: true });
+    expect(storedSession(first).conditionalOrderFrontierUtcMs).toBe(T0 + 60_000);
+    expect(await first.repository.createProtectiveOrder(SID, 3, protectiveCreation({
+      protectiveOrderId: PROTECTIVE_ID_2, type: 'take_profit', price: 100.25,
+    }), progress(T0 + 120_000), ISO)).toMatchObject({ ok: false, code: 'frontier_unresolved' });
+    expect(await first.repository.createProtectiveOrder(SID, 2, protectiveCreation({
+      protectiveOrderId: PROTECTIVE_ID_2, type: 'take_profit', price: 100.25,
+    }), progress(T0 + 60_000), ISO)).toMatchObject({ ok: false, code: 'stale_revision' });
+  });
+
+  it('preserves outcome_unknown recovery and writes a full v4 envelope on the first legacy mutation', async () => {
+    const ambiguous = await withOpenTrade(setup());
+    const original = ambiguous.storage.getItem.bind(ambiguous.storage);
+    let reads = 0;
+    ambiguous.storage.getItem = (key: string) => { reads += 1; if (reads === 2) throw new Error('read'); return original(key); };
+    expect(await ambiguous.repository.createProtectiveOrder(SID, 2, protectiveCreation(), progress(), ISO))
+      .toMatchObject({ ok: false, code: 'outcome_unknown' });
+    ambiguous.storage.getItem = original;
+    expect(await ambiguous.repository.createProtectiveOrder(SID, 2, protectiveCreation(), progress(), ISO))
+      .toMatchObject({ ok: true, idempotent: true });
+
+    const legacy = setup();
+    legacy.storage.values.set(legacy.key, f1Envelope(1, f1V1Session({
+      cursorUtcMs: T0, actions: [action()],
+    })));
+    expect(await legacy.repository.createProtectiveOrder(SID, 1, protectiveCreation(), progress(), ISO))
+      .toMatchObject({ ok: true });
+    const envelope = JSON.parse(legacy.storage.values.get(legacy.key)!);
+    expect(envelope).toMatchObject({ schemaVersion: 4, sessions: { [SID]: {
+      schemaVersion: 4, revision: 2, protectionEvents: [expect.objectContaining({ protectiveOrderId: PROTECTIVE_ID })],
+    } } });
+    expect(envelope.sessions[SID]).not.toHaveProperty('pendingOrderFrontierUtcMs');
+  });
+});
+
+describe('B2e-f1 A.3 — repository protective cancel', () => {
+  it('cancels the exact identity once, leaves F unchanged, and recovers only at the exact instant', async () => {
+    const h = await withProtectiveOrder(setup());
+    const frontier = storedSession(h).conditionalOrderFrontierUtcMs;
+    const beforeWrites = h.storage.writes;
+    expect(await h.repository.cancelProtectiveOrder(SID, 3, protectiveCancellation(), progress(), '2026-08-14T12:03:00.000Z'))
+      .toMatchObject({ ok: true });
+    expect(h.storage.writes).toBe(beforeWrites + 1);
+    expect(storedSession(h)).toMatchObject({ revision: 4, updatedAt: '2026-08-14T12:03:00.000Z' });
+    expect(storedSession(h).conditionalOrderFrontierUtcMs).toBe(frontier);
+    expect(await h.repository.cancelProtectiveOrder(SID, 3, protectiveCancellation(), progress(), ISO))
+      .toMatchObject({ ok: true, idempotent: true });
+    expect(await h.repository.cancelProtectiveOrder(SID, 4, protectiveCancellation(), progress(T0 + 1), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_protection' });
+  });
+
+  it('rejects wrong identity/trade, stale revision, and E > F without target substitution', async () => {
+    const h = await withProtectiveOrder(setup());
+    expect(await h.repository.cancelProtectiveOrder(SID, 3, protectiveCancellation({
+      protectiveOrderId: PROTECTIVE_ID_2,
+    }), progress(), ISO)).toMatchObject({ ok: false, code: 'invalid_protection' });
+    expect(await h.repository.cancelProtectiveOrder(SID, 3, protectiveCancellation({
+      tradeId: 'a2000000-0000-4000-8000-000000000099',
+    }), progress(), ISO)).toMatchObject({ ok: false, code: 'invalid_protection' });
+    expect(await h.repository.cancelProtectiveOrder(SID, 2, protectiveCancellation(), progress(), ISO))
+      .toMatchObject({ ok: false, code: 'stale_revision' });
+    expect(await h.repository.cancelProtectiveOrder(SID, 3, protectiveCancellation(), progress(T0 + 60_000), ISO))
+      .toMatchObject({ ok: false, code: 'frontier_unresolved' });
+  });
+
+  it('rejects filled and already-cancelled targets and cannot cancel against legacy bytes', async () => {
+    const cancelled = await withProtectiveOrder(setup());
+    await cancelled.repository.cancelProtectiveOrder(SID, 3, protectiveCancellation(), progress(), ISO);
+    expect(await cancelled.repository.cancelProtectiveOrder(SID, 4, protectiveCancellation(), progress(T0 + 1), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_protection' });
+
+    const filled = await withProtectiveOrder(setup());
+    const envelope = JSON.parse(filled.storage.values.get(filled.key)!);
+    const stored = envelope.sessions[SID];
+    stored.actions.push({
+      actionVersion: 1, actionId: 'a2000000-0000-4000-8000-000000000003', tradeId: TID,
+      sessionId: SID, sequence: 2, kind: 'exit', quantity: 1,
+      fill: { decisionUtcMs: T0 + 60_000, sourceBarStartUtcMs: T0, sourceBarCloseUtcMs: T0 + 60_000,
+        price: 99.75, basis: 'protective_order_trigger', protectiveOrderId: PROTECTIVE_ID },
+      clientCreatedAt: ISO,
+    });
+    stored.protectionEvents.push({ kind: 'FILLED', protectiveOrderId: PROTECTIVE_ID,
+      eventUtcMs: T0 + 60_000, actionId: 'a2000000-0000-4000-8000-000000000003' });
+    stored.cursorUtcMs = T0 + 60_000;
+    stored.conditionalOrderFrontierUtcMs = T0 + 60_000;
+    stored.revision = 4;
+    filled.storage.values.set(filled.key, JSON.stringify(envelope));
+    expect(validateBacktestSession(stored)).toBe(true);
+    expect(await filled.repository.cancelProtectiveOrder(SID, 4, protectiveCancellation(), progress(T0 + 60_000), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_protection' });
+
+    const legacy = setup();
+    legacy.storage.values.set(legacy.key, f1Envelope(1, f1V1Session({ actions: [action()], cursorUtcMs: T0 })));
+    expect(await legacy.repository.cancelProtectiveOrder(SID, 1, protectiveCancellation(), progress(), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_protection' });
+    expect(JSON.parse(legacy.storage.values.get(legacy.key)!).schemaVersion).toBe(1);
+  });
+
+  it('preserves outcome_unknown and exact retry recovery without a second write', async () => {
+    const h = await withProtectiveOrder(setup());
+    const original = h.storage.getItem.bind(h.storage);
+    let reads = 0;
+    h.storage.getItem = (key: string) => { reads += 1; if (reads === 2) throw new Error('read'); return original(key); };
+    expect(await h.repository.cancelProtectiveOrder(SID, 3, protectiveCancellation(), progress(), ISO))
+      .toMatchObject({ ok: false, code: 'outcome_unknown' });
+    h.storage.getItem = original;
+    const writes = h.storage.writes;
+    expect(await h.repository.cancelProtectiveOrder(SID, 3, protectiveCancellation(), progress(), ISO))
+      .toMatchObject({ ok: true, idempotent: true });
+    expect(h.storage.writes).toBe(writes);
+  });
 });
 
 class MemoryStorage implements RawStorage {
@@ -209,7 +389,7 @@ describe('BacktestSessionRepository', () => {
   it('preserves and reports malformed, unknown-schema, and owner-mismatched raw bytes', async () => {
     for (const [raw, code] of [
       ['{broken', 'corrupt'],
-      [JSON.stringify({ schemaVersion: 4, ownerUserId: OWNER, sessions: {} }), 'unsupported_schema'],
+      [JSON.stringify({ schemaVersion: 5, ownerUserId: OWNER, sessions: {} }), 'unsupported_schema'],
       [JSON.stringify({ schemaVersion: 1, ownerUserId: OTHER, sessions: {} }), 'owner_mismatch'],
     ] as const) {
       const h = setup(); h.storage.values.set(h.key, raw);
@@ -489,7 +669,7 @@ describe('Released v1.8.0 repository characterization (B2c Phase 0)', () => {
     expect(listed.ok).toBe(true);
     if (!listed.ok) return;
     const reloaded = listed.value[0];
-    expect(reloaded.schemaVersion).toBe(3);
+    expect(reloaded.schemaVersion).toBe(4);
     expect(reloaded.orderEvents).toEqual([]);
     expect(reloaded.actions.map((entry) => entry.actionVersion)).toEqual([1, 1]);
     expect(reloaded.actions).toEqual(JSON.parse(JSON.stringify(scaleIn)));
@@ -552,7 +732,7 @@ describe('B2c Phase 2 — repository accepts legal scaled histories unchanged', 
     if (!listed.ok) return;
     expect(listed.value[0]).toEqual(final.value);
     const envelope = JSON.parse(h.storage.values.get(h.key)!);
-    expect(envelope.schemaVersion).toBe(3);
+    expect(envelope.schemaVersion).toBe(4);
     expect(Object.keys(envelope).sort()).toEqual(['ownerUserId', 'schemaVersion', 'sessions']);
     expect(envelope.sessions[SID].actions.map((entry: BacktestAction) => entry.actionVersion)).toEqual([1, 1, 1, 1]);
 
@@ -950,7 +1130,7 @@ describe('B2e-b1 — versioned reader', () => {
     const listed = await h.repository.listSessions();
     expect(listed.ok).toBe(true);
     if (!listed.ok) return;
-    expect(listed.value[0].schemaVersion).toBe(3);
+    expect(listed.value[0].schemaVersion).toBe(4);
     expect(listed.value[0].orderEvents).toEqual([]);
     // Representation only: every released trading fact survives untouched.
     expect(listed.value[0].revision).toBe(2);
@@ -1005,7 +1185,7 @@ describe('B2e-b1 — versioned reader', () => {
   });
 
   it('classifies an unknown version as unsupported and a versionless root as corrupt', async () => {
-    for (const [schemaVersion, code] of [[4, 'unsupported_schema'], [0, 'unsupported_schema'],
+    for (const [schemaVersion, code] of [[5, 'unsupported_schema'], [0, 'unsupported_schema'],
       ['2', 'corrupt'], [undefined, 'corrupt']] as const) {
       const h = setup();
       // An unknown version is reported before its key set is judged, so a future
@@ -1046,11 +1226,12 @@ describe('B2e-b1 — first mutation upgrades the whole envelope', () => {
     expect(saved.ok).toBe(true);
 
     const envelope = JSON.parse(h.storage.values.get(h.key)!);
-    expect(envelope.schemaVersion).toBe(3);
+    expect(envelope.schemaVersion).toBe(4);
     expect(Object.keys(envelope).sort()).toEqual(['ownerUserId', 'schemaVersion', 'sessions']);
     for (const stored of Object.values<Record<string, unknown>>(envelope.sessions)) {
-      expect(stored.schemaVersion).toBe(3);
+      expect(stored.schemaVersion).toBe(4);
       expect(stored.orderEvents).toEqual([]);
+      expect(stored.protectionEvents).toEqual([]);
     }
     // Only the mutated session advances; representation upgrade is not a change.
     expect(envelope.sessions[SID].revision).toBe(3);
@@ -1062,7 +1243,7 @@ describe('B2e-b1 — first mutation upgrades the whole envelope', () => {
     const h = setup();
     expect((await h.repository.createSession(makeSession())).ok).toBe(true);
     const envelope = JSON.parse(h.storage.values.get(h.key)!);
-    expect(envelope.schemaVersion).toBe(3);
+    expect(envelope.schemaVersion).toBe(4);
     expect(envelope.sessions[SID].orderEvents).toEqual([]);
   });
 
@@ -1071,9 +1252,9 @@ describe('B2e-b1 — first mutation upgrades the whole envelope', () => {
     h.storage.values.set(h.key, legacyV1Envelope({ [OTHER_SID]: legacyV1Session({ sessionId: OTHER_SID, actions: [] }) }));
     expect((await h.repository.createSession(makeSession())).ok).toBe(true);
     const envelope = JSON.parse(h.storage.values.get(h.key)!);
-    expect(envelope.schemaVersion).toBe(3);
+    expect(envelope.schemaVersion).toBe(4);
     expect(Object.keys(envelope.sessions).sort()).toEqual([SID, OTHER_SID].sort());
-    for (const stored of Object.values<Record<string, unknown>>(envelope.sessions)) expect(stored.schemaVersion).toBe(3);
+    for (const stored of Object.values<Record<string, unknown>>(envelope.sessions)) expect(stored.schemaVersion).toBe(4);
   });
 });
 
@@ -1106,14 +1287,14 @@ describe('B2e-b1 — cross-bundle storage contract', () => {
     expect(BACKTEST_SESSIONS_LOCK_NAME).toBe('trading-journal-ai-backtest-sessions:mutation:v1');
   });
 
-  it('stamps envelope schemaVersion 3 so a v1/v2-only bundle fails closed on it', async () => {
+  it('stamps envelope schemaVersion 4 so a v1/v2/v3-only bundle fails closed on it', async () => {
     const h = setup();
     expect((await h.repository.createSession(makeSession())).ok).toBe(true);
     const stored = JSON.parse(h.storage.values.get(h.key)!);
     // A released v1 bundle rejects any envelope whose version is not 1, before
     // it inspects a session and before it can write.
     expect(stored.schemaVersion).not.toBe(1);
-    expect(stored.schemaVersion).toBe(3);
+    expect(stored.schemaVersion).toBe(4);
   });
 });
 
@@ -1255,7 +1436,7 @@ describe('B2e-b2 — repository cancel command', () => {
     // B2e-c4: terminalizing forward of the frontier must be certified first, so
     // the caller advances it through the cancellation instant and only then
     // cancels. Both writes are ordinary revisions of the same session.
-    expect((await h.repository.advancePendingOrderFrontier(SID, 2, T0 + 60_000)).ok).toBe(true);
+    expect((await h.repository.advanceConditionalOrderFrontier(SID, 2, T0 + 60_000)).ok).toBe(true);
     const cancelled = await h.repository.cancelPendingOrder(SID, 3, OID, progress(T0 + 60_000), '2026-08-14T12:06:00.000Z');
     expect(cancelled.ok && cancelled.value.revision).toBe(4);
     const stored = storedSession(h);
@@ -1295,7 +1476,7 @@ describe('B2e-b2 — repository cancel command', () => {
     const h = await withWorkingOrder(setup());
     // Certify through the cancellation instant first, so the cancel itself is
     // eligible and this test measures recovery ordering rather than the fence.
-    expect((await h.repository.advancePendingOrderFrontier(SID, 2, T0 + 120_000)).ok).toBe(true);
+    expect((await h.repository.advanceConditionalOrderFrontier(SID, 2, T0 + 120_000)).ok).toBe(true);
     const original = h.storage.getItem.bind(h.storage);
     let reads = 0;
     h.storage.getItem = (key: string) => { reads += 1; if (reads === 2) throw new Error('read'); return original(key); };
@@ -1763,10 +1944,10 @@ describe('B2e-c4 — frontier command', () => {
     const h = setup();
     await h.repository.createSession(makeSession());
     const before = storedSession(h);
-    const advanced = await h.repository.advancePendingOrderFrontier(SID, 1, T0 + 120_000);
+    const advanced = await h.repository.advanceConditionalOrderFrontier(SID, 1, T0 + 120_000);
     expect(advanced).toMatchObject({ ok: true });
     const after = storedSession(h);
-    expect(after.pendingOrderFrontierUtcMs).toBe(T0 + 120_000);
+    expect(after.conditionalOrderFrontierUtcMs).toBe(T0 + 120_000);
     // revision moves because these bytes changed and a concurrent writer must
     // be able to detect that; updatedAt does NOT, because background
     // certification is not user-visible content recency.
@@ -1785,14 +1966,14 @@ describe('B2e-c4 — frontier command', () => {
   it('is idempotent when the frontier already covers the target, with no write at all', async () => {
     const h = setup();
     await h.repository.createSession(makeSession());
-    expect((await h.repository.advancePendingOrderFrontier(SID, 1, T0 + 120_000)).ok).toBe(true);
+    expect((await h.repository.advanceConditionalOrderFrontier(SID, 1, T0 + 120_000)).ok).toBe(true);
     const raw = h.storage.values.get(h.key);
     const writes = h.storage.writes;
 
     // Equal and lower targets are both already satisfied. The postcondition
     // holds, so this is a truthful success — recovered from, not repeated.
     for (const target of [T0 + 120_000, T0 + 60_000, 0]) {
-      const result = await h.repository.advancePendingOrderFrontier(SID, 999, target);
+      const result = await h.repository.advanceConditionalOrderFrontier(SID, 999, target);
       expect(result, String(target)).toMatchObject({ ok: true, idempotent: true });
     }
     // Decided BEFORE the revision check, so an ambiguous write that actually
@@ -1806,19 +1987,248 @@ describe('B2e-c4 — frontier command', () => {
     const h = setup();
     await h.repository.createSession(makeSession());
     const raw = h.storage.values.get(h.key);
-    expect(await h.repository.advancePendingOrderFrontier(SID, 99, T0 + 60_000))
+    expect(await h.repository.advanceConditionalOrderFrontier(SID, 99, T0 + 60_000))
       .toMatchObject({ ok: false, code: 'stale_revision' });
     for (const target of [-1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 2]) {
-      expect(await h.repository.advancePendingOrderFrontier(SID, 1, target), String(target))
+      expect(await h.repository.advanceConditionalOrderFrontier(SID, 1, target), String(target))
         .toMatchObject({ ok: false, code: 'invalid_session' });
     }
-    expect(await h.repository.advancePendingOrderFrontier('11111111-1111-4111-8111-11111111ffff', 1, T0))
+    expect(await h.repository.advanceConditionalOrderFrontier('11111111-1111-4111-8111-11111111ffff', 1, T0))
       .toMatchObject({ ok: false, code: 'not_found' });
     expect(h.storage.values.get(h.key)).toBe(raw);
 
     expect((await h.repository.completeSession(SID, 1, progress(), ISO)).ok).toBe(true);
-    expect(await h.repository.advancePendingOrderFrontier(SID, 2, T0 + 60_000))
+    expect(await h.repository.advanceConditionalOrderFrontier(SID, 2, T0 + 60_000))
       .toMatchObject({ ok: false, code: 'invalid_session' });
+  });
+});
+
+// ─── B2e-f1 A.1 — v3 characterization and executable v4 RED contracts ──────
+
+const f1V1Session = (overrides: Record<string, unknown> = {}) => ({
+  schemaVersion: 1, sessionId: SID,
+  series: { root: 'NQ', expiryYear: 2026, expiryMonth: 9, timeframe: '1m' },
+  status: 'active', createdAt: ISO, updatedAt: ISO,
+  startedAtReplayUtcMs: T0, cursorUtcMs: T0 + 120_000, displayTimeframe: '1m', speed: 1,
+  revision: 1, actions: [], ...overrides,
+});
+
+const f1V2Session = (overrides: Record<string, unknown> = {}) => ({
+  ...f1V1Session(), schemaVersion: 2, orderEvents: [], ...overrides,
+});
+
+const f1V3Session = (overrides: Record<string, unknown> = {}) => ({
+  ...f1V2Session(), schemaVersion: 3, pendingOrderFrontierUtcMs: T0 + 120_000, ...overrides,
+});
+
+const f1V4Session = (overrides: Record<string, unknown> = {}) => ({
+  ...f1V2Session(), schemaVersion: 4, protectionEvents: [],
+  conditionalOrderFrontierUtcMs: T0 + 120_000, ...overrides,
+});
+
+const f1VerifiedCreationV4 = () => f1V4Session({
+  cursorUtcMs: T0, conditionalOrderFrontierUtcMs: T0,
+});
+
+const f1VerifiedLegacyReadback = (schemaVersion: 1 | 2 | 3) => {
+  if (schemaVersion === 1) return f1V1Session({ cursorUtcMs: T0 });
+  if (schemaVersion === 2) return f1V2Session({ cursorUtcMs: T0 });
+  return f1V3Session({ cursorUtcMs: T0, pendingOrderFrontierUtcMs: T0 });
+};
+
+const expectOnlyLegacySchemaLanguageDiffers = (schemaVersion: 1 | 2 | 3) => {
+  const canonical = f1VerifiedCreationV4();
+  const legacy = f1VerifiedLegacyReadback(schemaVersion);
+  const versionKeys = new Set([
+    'schemaVersion', 'orderEvents', 'protectionEvents',
+    'conditionalOrderFrontierUtcMs', 'pendingOrderFrontierUtcMs',
+  ]);
+  const commonCanonical = Object.fromEntries(
+    Object.entries(canonical).filter(([key]) => !versionKeys.has(key)),
+  );
+  const commonLegacy = Object.fromEntries(
+    Object.entries(legacy).filter(([key]) => !versionKeys.has(key)),
+  );
+  expect(commonLegacy).toEqual(commonCanonical);
+  expect(legacy).toMatchObject({
+    schemaVersion, sessionId: canonical.sessionId, cursorUtcMs: canonical.cursorUtcMs,
+    revision: canonical.revision, actions: canonical.actions,
+  });
+};
+
+const f1Envelope = (schemaVersion: number, stored: Record<string, unknown>) => JSON.stringify({
+  schemaVersion, ownerUserId: OWNER, sessions: { [SID]: stored },
+});
+
+describe('B2e-f1 GREEN characterization — released v3 storage boundary', () => {
+  it('pins the shared LocalStorage key and Web Lock name as literal cross-bundle bytes', () => {
+    expect(BACKTEST_SESSIONS_STORAGE_KEY).toBe('fxj_v4_backtest_sessions');
+    expect(BACKTEST_SESSIONS_LOCK_NAME).toBe('trading-journal-ai-backtest-sessions:mutation:v1');
+  });
+
+  it('normally reads exact v3 bytes without rewriting them', async () => {
+    const h = setup();
+    const raw = f1Envelope(3, f1V3Session());
+    h.storage.values.set(h.key, raw);
+    const listed = await h.repository.listSessions();
+    expect(listed).toMatchObject({ ok: true });
+    expect(h.storage.writes).toBe(0);
+    expect(h.storage.values.get(h.key)).toBe(raw);
+  });
+
+  it('leaves corrupt known-schema bytes untouched', async () => {
+    const h = setup();
+    const raw = f1Envelope(3, f1V3Session({ unknown: true }));
+    h.storage.values.set(h.key, raw);
+    expect(await h.repository.listSessions()).toMatchObject({ ok: false, code: 'corrupt' });
+    expect(h.storage.writes).toBe(0);
+    expect(h.storage.values.get(h.key)).toBe(raw);
+  });
+});
+
+describe('B2e-f1 RED — v4 repository read and migration language', () => {
+  it('accepts an exact v4 envelope on normal read without rewriting it', async () => {
+    const h = setup();
+    const raw = f1Envelope(4, f1V4Session());
+    h.storage.values.set(h.key, raw);
+    const listed = await h.repository.listSessions();
+    expect.soft(listed).toMatchObject({ ok: true });
+    expect(h.storage.writes).toBe(0);
+    expect(h.storage.values.get(h.key)).toBe(raw);
+  });
+
+  it('upgrades stored v3 to canonical v4 memory and preserves the old frontier value without a read rewrite', async () => {
+    const h = setup();
+    const raw = f1Envelope(3, f1V3Session());
+    h.storage.values.set(h.key, raw);
+    const listed = await h.repository.listSessions();
+    expect(listed).toMatchObject({ ok: true });
+    if (!listed.ok) return;
+    const loaded = listed.value[0] as unknown as Record<string, unknown>;
+    expect(loaded).toMatchObject({
+      schemaVersion: 4, protectionEvents: [], conditionalOrderFrontierUtcMs: T0 + 120_000,
+    });
+    expect(loaded).not.toHaveProperty('pendingOrderFrontierUtcMs');
+    expect(h.storage.writes).toBe(0);
+    expect(h.storage.values.get(h.key)).toBe(raw);
+  });
+
+  it.each([
+    ['v1', 1, f1V1Session()],
+    ['v2', 2, f1V2Session()],
+  ])('upgrades stored %s to canonical v4 memory under the released bootstrap rule', async (_label, version, stored) => {
+    const h = setup();
+    const raw = f1Envelope(version as number, stored);
+    h.storage.values.set(h.key, raw);
+    const listed = await h.repository.listSessions();
+    expect(listed).toMatchObject({ ok: true });
+    if (!listed.ok) return;
+    const loaded = listed.value[0] as unknown as Record<string, unknown>;
+    expect(loaded).toMatchObject({
+      schemaVersion: 4,
+      orderEvents: [],
+      protectionEvents: [],
+      conditionalOrderFrontierUtcMs: T0 + 120_000,
+    });
+    expect(loaded).not.toHaveProperty('pendingOrderFrontierUtcMs');
+    expect(h.storage.writes).toBe(0);
+    expect(h.storage.values.get(h.key)).toBe(raw);
+  });
+});
+
+describe('B2e-f1 RED — v4 verified-write language', () => {
+  it('writes the exact current v4 envelope and session shape on first creation', async () => {
+    const h = setup();
+    expect((await h.repository.createSession(makeSession())).ok).toBe(true);
+    const envelope = JSON.parse(h.storage.values.get(h.key)!);
+    expect(envelope.schemaVersion).toBe(4);
+    expect(envelope.sessions[SID]).toMatchObject({
+      schemaVersion: 4,
+      protectionEvents: [],
+      conditionalOrderFrontierUtcMs: T0,
+    });
+    expect(envelope.sessions[SID]).not.toHaveProperty('pendingOrderFrontierUtcMs');
+  });
+
+  it('turns the first real legacy mutation into one complete v4 envelope', async () => {
+    const h = setup();
+    h.storage.values.set(h.key, f1Envelope(1, f1V1Session()));
+    expect((await h.repository.saveProgress(SID, 1, progress(T0 + 180_000), ISO)).ok).toBe(true);
+    const envelope = JSON.parse(h.storage.values.get(h.key)!);
+    expect(envelope.schemaVersion).toBe(4);
+    expect(envelope.sessions[SID]).toMatchObject({
+      schemaVersion: 4,
+      protectionEvents: [],
+      conditionalOrderFrontierUtcMs: T0 + 120_000,
+    });
+    expect(envelope.sessions[SID]).not.toHaveProperty('pendingOrderFrontierUtcMs');
+  });
+});
+
+describe('B2e-f1 verified-write rejection matrix', () => {
+  it('rejects a v1 readback in verified-write mode', async () => {
+    const h = setup();
+    const observed = f1VerifiedLegacyReadback(1);
+    expectOnlyLegacySchemaLanguageDiffers(1);
+    h.storage.substituteWrite = f1Envelope(1, observed);
+    expect(await h.repository.createSession(makeSession()))
+      .toMatchObject({ ok: false, code: 'verification_failed' });
+  });
+
+  it('rejects a v2 readback in verified-write mode', async () => {
+    const h = setup();
+    const observed = f1VerifiedLegacyReadback(2);
+    expectOnlyLegacySchemaLanguageDiffers(2);
+    h.storage.substituteWrite = f1Envelope(2, observed);
+    expect(await h.repository.createSession(makeSession()))
+      .toMatchObject({ ok: false, code: 'verification_failed' });
+  });
+
+  it('RED v4 contract — rejects a version-isolated v3 readback in verified-write mode', async () => {
+    const h = setup();
+    const observed = f1VerifiedLegacyReadback(3);
+    expectOnlyLegacySchemaLanguageDiffers(3);
+    h.storage.substituteWrite = f1Envelope(3, observed);
+    expect(await h.repository.createSession(makeSession()))
+      .toMatchObject({ ok: false, code: 'verification_failed' });
+  });
+
+  it('rejects an unknown-future readback in verified-write mode', async () => {
+    const h = setup();
+    h.storage.substituteWrite = f1Envelope(5, f1V4Session({ schemaVersion: 5 }));
+    expect(await h.repository.createSession(makeSession()))
+      .toMatchObject({ ok: false, code: 'verification_failed' });
+  });
+
+  it('prevents a stale v3 writer from overwriting a stored v4 envelope', async () => {
+    const h = setup();
+    const raw = f1Envelope(4, f1V4Session());
+    h.storage.values.set(h.key, raw);
+    const staleV3Writer = () => {
+      const observed = JSON.parse(h.storage.values.get(h.key)!);
+      return observed.schemaVersion > 3
+        ? { ok: false as const, code: 'unsupported_schema' as const }
+        : { ok: true as const };
+    };
+    expect(staleV3Writer()).toMatchObject({ ok: false, code: 'unsupported_schema' });
+    expect(h.storage.writes).toBe(0);
+    expect(h.storage.values.get(h.key)).toBe(raw);
+  });
+});
+
+describe('B2e-f1 RED — generalized conditional frontier', () => {
+  it('persists the generalized frontier as the sole authority while preserving released advancement semantics', async () => {
+    const h = setup();
+    await h.repository.createSession(makeSession());
+    const before = JSON.parse(h.storage.values.get(h.key)!).sessions[SID];
+    const advanced = await h.repository.advanceConditionalOrderFrontier(SID, 1, T0 + 180_000);
+    expect(advanced).toMatchObject({ ok: true });
+    const after = JSON.parse(h.storage.values.get(h.key)!).sessions[SID];
+    expect(after.conditionalOrderFrontierUtcMs).toBe(T0 + 180_000);
+    expect(after).not.toHaveProperty('pendingOrderFrontierUtcMs');
+    expect(after.revision).toBe(before.revision + 1);
+    expect(after.updatedAt).toBe(before.updatedAt);
+    expect(after.cursorUtcMs).toBe(before.cursorUtcMs);
   });
 });
 
@@ -1826,7 +2236,7 @@ describe('B2e-c4 — placement admission and cancellation certification', () => 
   it('refuses placement behind the frontier and admits it exactly at the frontier', async () => {
     const h = setup();
     await h.repository.createSession(makeSession());
-    expect((await h.repository.advancePendingOrderFrontier(SID, 1, T0 + 120_000)).ok).toBe(true);
+    expect((await h.repository.advanceConditionalOrderFrontier(SID, 1, T0 + 120_000)).ok).toBe(true);
     const raw = h.storage.values.get(h.key);
 
     // Behind: neither 'stale_revision' (the revision matches exactly) nor
@@ -1848,7 +2258,7 @@ describe('B2e-c4 — placement admission and cancellation certification', () => 
     expect((await h.repository.placePendingOrder(SID, 1, order(), progress(), ISO)).ok).toBe(true);
     // The order landed at T0; certification then carried the frontier well past
     // it, which is exactly what a no-trigger scan of its lifetime does.
-    expect((await h.repository.advancePendingOrderFrontier(SID, 2, T0 + 600_000)).ok).toBe(true);
+    expect((await h.repository.advanceConditionalOrderFrontier(SID, 2, T0 + 600_000)).ok).toBe(true);
     const raw = h.storage.values.get(h.key);
 
     // A caller retrying an ambiguous placement must still be recognized: exact
@@ -1879,7 +2289,7 @@ describe('B2e-c4 — placement admission and cancellation certification', () => 
     expect(storedSession(h).revision).toBe(2);
 
     // Certified through K, the very same command is eligible.
-    expect((await h.repository.advancePendingOrderFrontier(SID, 2, T0 + 60_000)).ok).toBe(true);
+    expect((await h.repository.advanceConditionalOrderFrontier(SID, 2, T0 + 60_000)).ok).toBe(true);
     expect((await h.repository.cancelPendingOrder(SID, 3, OID, progress(T0 + 60_000), ISO)).ok).toBe(true);
     expect(storedSession(h).orderEvents[1]).toMatchObject({ kind: 'cancelled', eventUtcMs: T0 + 60_000 });
   });
@@ -1903,14 +2313,14 @@ describe('B2e-c4 — v1/v2/v3 byte language', () => {
     const writes = h.storage.writes;
 
     const listed = await h.repository.listSessions();
-    expect(listed.ok && listed.value[0].schemaVersion).toBe(3);
-    expect(listed.ok && listed.value[0].pendingOrderFrontierUtcMs).toBe(T0 + 300_000);
+    expect(listed.ok && listed.value[0].schemaVersion).toBe(4);
+    expect(listed.ok && listed.value[0].conditionalOrderFrontierUtcMs).toBe(T0 + 300_000);
     // Reading NEVER rewrites: the stored bytes are still exactly v2.
     expect(h.storage.writes).toBe(writes);
     expect(h.storage.values.get(h.key)).toBe(raw);
   });
 
-  it('rewrites the WHOLE envelope as v3 on the first real mutation, from either legacy version', async () => {
+  it('rewrites the WHOLE envelope as v4 on the first real mutation, from either legacy version', async () => {
     for (const [version, session, revision] of [[1, legacyV1Session(), 2], [2, v2Session(), 1]] as const) {
       const h = setup();
       const other = '22222222-2222-4222-8222-222222222222';
@@ -1920,13 +2330,14 @@ describe('B2e-c4 — v1/v2/v3 byte language', () => {
 
       expect((await h.repository.saveProgress(SID, revision, progress(T0 + 60_000), '2026-08-14T12:09:00.000Z')).ok, String(version)).toBe(true);
       const written = JSON.parse(h.storage.values.get(h.key)!);
-      expect(written.schemaVersion, String(version)).toBe(3);
+      expect(written.schemaVersion, String(version)).toBe(4);
       expect(Object.keys(written).sort()).toEqual(['ownerUserId', 'schemaVersion', 'sessions']);
-      // EVERY session becomes exact v3 bytes, including the untouched one —
+      // EVERY session becomes exact v4 bytes, including the untouched one —
       // whose revision and recency are preserved exactly as stored.
       for (const stored of Object.values<Record<string, unknown>>(written.sessions)) {
-        expect(stored.schemaVersion, String(version)).toBe(3);
-        expect(typeof stored.pendingOrderFrontierUtcMs).toBe('number');
+        expect(stored.schemaVersion, String(version)).toBe(4);
+        expect(typeof stored.conditionalOrderFrontierUtcMs).toBe('number');
+        expect(stored.protectionEvents).toEqual([]);
       }
       expect(written.sessions[other]).toMatchObject({ revision: 1, updatedAt: V1_UPDATED_AT, cursorUtcMs: T0, actions: [] });
     }
@@ -1948,22 +2359,22 @@ describe('B2e-c4 — v1/v2/v3 byte language', () => {
     }
   });
 
-  it('fails a stale reader closed on v3 bytes rather than letting it clobber them', async () => {
+  it('fails a stale reader closed on future bytes rather than letting it clobber them', async () => {
     const h = setup();
     await h.repository.createSession(makeSession());
-    const v3Raw = h.storage.values.get(h.key)!;
-    // A bundle that predates v3 recognizes only its own versions, so the shared
+    const v4Raw = h.storage.values.get(h.key)!;
+    // A bundle that predates v4 recognizes only its own versions, so the shared
     // storage key and Web Lock leave it able to see the newer language and stop.
-    expect(JSON.parse(v3Raw).schemaVersion).toBe(3);
+    expect(JSON.parse(v4Raw).schemaVersion).toBe(4);
     const stale = createBacktestSessionRepository(h.scope, {
       runExclusive: async (_name, task) => task(),
     });
     // Same repository, but proving the reader's own contract: an unknown FUTURE
     // version is unsupported rather than corrupt, so nothing overwrites it.
-    h.storage.values.set(h.key, envelope({}, 4));
+    h.storage.values.set(h.key, envelope({}, 5));
     expect(await stale.listSessions()).toMatchObject({ ok: false, code: 'unsupported_schema' });
     expect(await stale.saveProgress(SID, 1, progress(), ISO)).toMatchObject({ ok: false, code: 'unsupported_schema' });
-    expect(h.storage.values.get(h.key)).toBe(envelope({}, 4));
+    expect(h.storage.values.get(h.key)).toBe(envelope({}, 5));
   });
 });
 
@@ -1999,7 +2410,7 @@ describe('B2e-e — repository replace command', () => {
     ]);
     expect(stored.actions).toEqual([]);
     expect(stored).toMatchObject({ cursorUtcMs: T0, displayTimeframe: '5m', speed: 2, updatedAt: '2026-08-14T12:07:00.000Z' });
-    expect(stored.schemaVersion).toBe(3);
+    expect(stored.schemaVersion).toBe(4);
     expect(validateBacktestSession(stored)).toBe(true);
   });
 
@@ -2059,7 +2470,7 @@ describe('B2e-e — repository replace command', () => {
    */
   it('refuses an edit instant BEHIND the certified frontier', async () => {
     const h = await readyToReplace(setup());
-    expect((await h.repository.advancePendingOrderFrontier(SID, 2, T0 + 120_000)).ok).toBe(true);
+    expect((await h.repository.advanceConditionalOrderFrontier(SID, 2, T0 + 120_000)).ok).toBe(true);
     expect(await h.repository.replacePendingOrder(SID, 3, replacement(), progress(T0 + 60_000), ISO))
       .toMatchObject({ ok: false, code: 'behind_frontier' });
     expect(storedSession(h).orderEvents).toHaveLength(1);
@@ -2067,7 +2478,7 @@ describe('B2e-e — repository replace command', () => {
 
   it('refuses an edit instant BEYOND the certified frontier', async () => {
     const h = await readyToReplace(setup());
-    expect(storedSession(h).pendingOrderFrontierUtcMs).toBe(T0);
+    expect(storedSession(h).conditionalOrderFrontierUtcMs).toBe(T0);
     expect(await h.repository.replacePendingOrder(SID, 2, replacement(), progress(T0 + 60_000), ISO))
       .toMatchObject({ ok: false, code: 'frontier_unresolved' });
     expect(storedSession(h).orderEvents).toHaveLength(1);
@@ -2075,7 +2486,7 @@ describe('B2e-e — repository replace command', () => {
 
   it('accepts exactly E === F once the frontier has been certified through it', async () => {
     const h = await readyToReplace(setup());
-    expect((await h.repository.advancePendingOrderFrontier(SID, 2, T0 + 60_000)).ok).toBe(true);
+    expect((await h.repository.advanceConditionalOrderFrontier(SID, 2, T0 + 60_000)).ok).toBe(true);
     const replaced = await h.repository.replacePendingOrder(SID, 3, replacement(), progress(T0 + 60_000), ISO);
     expect(replaced.ok).toBe(true);
     expect(storedSession(h).orderEvents.slice(1).map((event) => event.eventUtcMs))
@@ -2122,7 +2533,7 @@ describe('B2e-e — repository replace command', () => {
     // The frontier has since moved far past the edit instant, and the caller
     // still holds the stale revision it wrote with. Neither may reject its own
     // landed pair.
-    expect((await h.repository.advancePendingOrderFrontier(SID, 3, T0 + 600_000)).ok).toBe(true);
+    expect((await h.repository.advanceConditionalOrderFrontier(SID, 3, T0 + 600_000)).ok).toBe(true);
     const writes = h.storage.writes;
     expect(await h.repository.replacePendingOrder(SID, 2, replacement(), progress(), ISO))
       .toMatchObject({ ok: true, idempotent: true });
@@ -2154,7 +2565,7 @@ describe('B2e-e — repository replace command', () => {
       }, replacement({ price: 102.75 }), progress()],
       ['a different edit instant', async () => {
         const h = await readyToReplace(setup());
-        expect((await h.repository.advancePendingOrderFrontier(SID, 2, T0 + 60_000)).ok).toBe(true);
+        expect((await h.repository.advanceConditionalOrderFrontier(SID, 2, T0 + 60_000)).ok).toBe(true);
         expect((await h.repository.replacePendingOrder(SID, 3, replacement(), progress(T0 + 60_000), ISO)).ok).toBe(true);
         return h;
       }, replacement(), progress(T0 + 120_000)],

@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
-  advancePendingOrderFrontier, appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated,
-  appendPendingOrderFill, appendPendingOrderReplaced, calculateClosedTrade, canonicalActionEqual,
+  advanceConditionalOrderFrontier, appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated,
+  appendPendingOrderFill, appendPendingOrderReplaced, appendProtectiveOrderCancelled,
+  appendProtectiveOrderCreated, calculateClosedTrade, canonicalActionEqual,
   createBacktestSession, projectBacktestSession,
   upgradeLegacyBacktestSession, upgradeLegacyBacktestSessionV2, validateBacktestAction, validateBacktestSession,
   validateExecutionFill, validateLegacyBacktestSessionV1, validateLegacyBacktestSessionV2, workingPendingOrders,
   type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
+  type ProtectiveOrderCancellation, type ProtectiveOrderCreation,
 } from './backtestSession.js';
 import type { BacktestAction, BacktestEntryAction, BacktestSession } from '@apptypes/backtestSession.js';
 import type { HistoricalBar } from '@apptypes/marketData.js';
@@ -22,6 +24,130 @@ const session = () => createBacktestSession({
   sessionId: SESSION_ID, series: { root: 'NQ', expiryYear: 2026, expiryMonth: 9, timeframe: '1m' },
   progress: progress(), createdAt: ISO,
 });
+
+const PROTECTION_ID = 'a1000000-0000-4000-8000-000000000001';
+const PROTECTION_ID_2 = 'a1000000-0000-4000-8000-000000000002';
+const protection = (overrides: Partial<ProtectiveOrderCreation> = {}): ProtectiveOrderCreation => ({
+  protectiveOrderId: PROTECTION_ID, tradeId: TRADE_ID, type: 'stop_loss',
+  price: 99.75, capturedReferencePrice: 100.13, ...overrides,
+});
+const protectionCancel = (
+  overrides: Partial<ProtectiveOrderCancellation> = {},
+): ProtectiveOrderCancellation => ({ protectiveOrderId: PROTECTION_ID, tradeId: TRADE_ID, ...overrides });
+const openSession = (side: 'long' | 'short' = 'long') => appendBacktestAction(
+  session(), entry({ side, initialStopPrice: side === 'long' ? 99 : 101 }), progress(), ISO,
+);
+
+describe('B2e-f1 A.3 protective create domain', () => {
+  it.each([
+    ['long SL', 'long', 'stop_loss', 99.75, 100.13],
+    ['long TP', 'long', 'take_profit', 100.25, 100.13],
+    ['short SL', 'short', 'stop_loss', 100.25, 100.13],
+    ['short TP', 'short', 'take_profit', 100, 100.13],
+  ] as const)('creates %s from durable position side', (_label, side, type, price, capturedReferencePrice) => {
+    const before = openSession(side);
+    const after = appendProtectiveOrderCreated(
+      before, protection({ type, price, capturedReferencePrice }), progress(), '2026-08-14T12:00:01.000Z',
+    );
+    expect(after.protectionEvents).toEqual([{
+      kind: 'CREATED', protectiveOrderId: PROTECTION_ID, tradeId: TRADE_ID,
+      eventUtcMs: T0, type, price, capturedReferencePrice,
+    }]);
+    expect(after).toMatchObject({ revision: before.revision + 1, updatedAt: '2026-08-14T12:00:01.000Z' });
+    expect(validateBacktestSession(after)).toBe(true);
+  });
+
+  it('accepts off-tick Q but rejects off-tick price, equality, and the wrong Q side', () => {
+    const open = openSession();
+    expect(appendProtectiveOrderCreated(open, protection({ capturedReferencePrice: 100.13 }), progress(), ISO)
+      .protectionEvents[0]).toMatchObject({ capturedReferencePrice: 100.13 });
+    for (const candidate of [
+      protection({ price: 99.1 }),
+      protection({ price: 100, capturedReferencePrice: 100 }),
+      protection({ price: 100.25, capturedReferencePrice: 100 }),
+    ]) expect(() => appendProtectiveOrderCreated(open, candidate, progress(), ISO)).toThrow('invalid_protection');
+  });
+
+  it('requires the exact durable open trade and a never-used protective identity', () => {
+    expect(() => appendProtectiveOrderCreated(session(), protection(), progress(), ISO)).toThrow('invalid_protection');
+    expect(() => appendProtectiveOrderCreated(openSession(), protection({
+      tradeId: 'a1000000-0000-4000-8000-000000000099',
+    }), progress(), ISO)).toThrow('invalid_protection');
+    const created = appendProtectiveOrderCreated(openSession(), protection(), progress(), ISO);
+    const cancelled = appendProtectiveOrderCancelled(created, protectionCancel(), progress(), ISO);
+    expect(() => appendProtectiveOrderCreated(cancelled, protection(), progress(), ISO)).toThrow('invalid_protection');
+  });
+
+  it('rejects duplicate working types, preserves valid siblings, and enforces SL < TP', () => {
+    const first = appendProtectiveOrderCreated(openSession(), protection(), progress(), ISO);
+    expect(() => appendProtectiveOrderCreated(first, protection({ protectiveOrderId: PROTECTION_ID_2 }), progress(), ISO))
+      .toThrow('invalid_protection');
+    const paired = appendProtectiveOrderCreated(first, protection({
+      protectiveOrderId: PROTECTION_ID_2, type: 'take_profit', price: 100.25,
+    }), progress(), ISO);
+    expect(paired.protectionEvents).toHaveLength(2);
+    expect(validateBacktestSession(paired)).toBe(true);
+    const narrowStop = appendProtectiveOrderCreated(openSession(), protection({ price: 99.75 }), progress(), ISO);
+    expect(() => appendProtectiveOrderCreated(narrowStop, protection({
+      protectiveOrderId: PROTECTION_ID_2, type: 'take_profit', price: 99.5, capturedReferencePrice: 99.25,
+    }), progress(), ISO)).toThrow('invalid_protection');
+  });
+
+  it('applies the frozen frontier cases and folds only a forward first leg', () => {
+    const open = openSession();
+    const advanced = advanceConditionalOrderFrontier(open, T0 + 60_000);
+    expect(() => appendProtectiveOrderCreated(advanced, protection(), progress(), ISO)).toThrow('behind_frontier');
+    expect(appendProtectiveOrderCreated(open, protection(), progress(), ISO).conditionalOrderFrontierUtcMs).toBe(T0);
+    const forward = appendProtectiveOrderCreated(open, protection(), progress(T0 + 60_000), ISO);
+    expect(forward.conditionalOrderFrontierUtcMs).toBe(T0 + 60_000);
+    expect(forward.revision).toBe(open.revision + 1);
+    expect(() => appendProtectiveOrderCreated(
+      appendProtectiveOrderCreated(open, protection(), progress(), ISO),
+      protection({ protectiveOrderId: PROTECTION_ID_2, type: 'take_profit', price: 100.25 }),
+      progress(T0 + 60_000), ISO,
+    )).toThrow('frontier_unresolved');
+  });
+});
+
+describe('B2e-f1 A.3 protective cancel domain', () => {
+  const working = () => appendProtectiveOrderCreated(openSession(), protection(), progress(), ISO);
+
+  it('cancels only the exact working target at E <= F with one bump and leaves F unchanged', () => {
+    const before = working();
+    const after = appendProtectiveOrderCancelled(before, protectionCancel(), progress(), '2026-08-14T12:01:00.000Z');
+    expect(after.protectionEvents[after.protectionEvents.length - 1]).toEqual({
+      kind: 'CANCELLED', protectiveOrderId: PROTECTION_ID, eventUtcMs: T0,
+    });
+    expect(after.revision).toBe(before.revision + 1);
+    expect(after.updatedAt).toBe('2026-08-14T12:01:00.000Z');
+    expect(after.conditionalOrderFrontierUtcMs).toBe(before.conditionalOrderFrontierUtcMs);
+    const ahead = advanceConditionalOrderFrontier(working(), T0 + 60_000);
+    expect(appendProtectiveOrderCancelled(ahead, protectionCancel(), progress(), ISO)
+      .conditionalOrderFrontierUtcMs).toBe(T0 + 60_000);
+  });
+
+  it('rejects unknown, wrong-trade, already-cancelled, and pre-creation targets without substitution', () => {
+    const before = working();
+    expect(() => appendProtectiveOrderCancelled(before, protectionCancel({ protectiveOrderId: PROTECTION_ID_2 }), progress(), ISO))
+      .toThrow('invalid_protection');
+    expect(() => appendProtectiveOrderCancelled(before, protectionCancel({
+      tradeId: 'a1000000-0000-4000-8000-000000000099',
+    }), progress(), ISO)).toThrow('invalid_protection');
+    const after = appendProtectiveOrderCancelled(before, protectionCancel(), progress(), ISO);
+    expect(() => appendProtectiveOrderCancelled(after, protectionCancel(), progress(), ISO)).toThrow('invalid_protection');
+    const later = appendProtectiveOrderCreated(openSession(), protection(), progress(T0 + 60_000), ISO);
+    expect(() => appendProtectiveOrderCancelled(later, protectionCancel(), progress(), ISO)).toThrow('invalid_protection');
+  });
+
+  it('refuses E > F and never changes the frontier', () => {
+    const before = working();
+    expect(() => appendProtectiveOrderCancelled(before, protectionCancel(), progress(T0 + 60_000), ISO))
+      .toThrow('frontier_unresolved');
+    const certified = advanceConditionalOrderFrontier(before, T0 + 60_000);
+    const after = appendProtectiveOrderCancelled(certified, protectionCancel(), progress(T0 + 60_000), ISO);
+    expect(after.conditionalOrderFrontierUtcMs).toBe(T0 + 60_000);
+  });
+});
 const entry = (overrides: Partial<BacktestEntryAction> = {}): BacktestEntryAction => ({
   actionVersion: 1, actionId: ENTRY_ID, tradeId: TRADE_ID, sessionId: SESSION_ID, sequence: 1,
   kind: 'entry', side: 'long', quantity: 2, initialStopPrice: 99,
@@ -37,9 +163,9 @@ const exit = (overrides: Partial<Extract<BacktestAction, { kind: 'exit' }>> = {}
 
 describe('Backtest session domain', () => {
   it('creates an explicit active session with immutable 1m series facts', () => {
-    expect(session()).toEqual(expect.objectContaining({ schemaVersion: 3, orderEvents: [], sessionId: SESSION_ID, status: 'active', revision: 1, actions: [], startedAtReplayUtcMs: T0 }));
+    expect(session()).toEqual(expect.objectContaining({ schemaVersion: 4, orderEvents: [], protectionEvents: [], sessionId: SESSION_ID, status: 'active', revision: 1, actions: [], startedAtReplayUtcMs: T0 }));
     // A fresh session has crossed nothing, so its creation cursor IS its frontier.
-    expect(session().pendingOrderFrontierUtcMs).toBe(T0);
+    expect(session().conditionalOrderFrontierUtcMs).toBe(T0);
     expect(session().series).toEqual({ root: 'NQ', expiryYear: 2026, expiryMonth: 9, timeframe: '1m' });
   });
 
@@ -362,7 +488,7 @@ const scaledSession = (
   initialStopPrice: number | null = null,
   decisionStepMs = 60_000,
 ): BacktestSession => ({
-  schemaVersion: 3, sessionId: SCALE_SESSION_ID,
+  schemaVersion: 4, sessionId: SCALE_SESSION_ID,
   series: { root, expiryYear: 2026, expiryMonth: 9, timeframe: '1m' },
   status: 'active', createdAt: SCALE_ISO, updatedAt: SCALE_ISO,
   startedAtReplayUtcMs: SCALE_T0, cursorUtcMs: SCALE_T0 + legs.length * 60_000,
@@ -384,8 +510,8 @@ const scaledSession = (
       ? { ...base, kind: 'entry' as const, side, initialStopPrice }
       : { ...base, kind: 'exit' as const };
   }),
-  orderEvents: [],
-  pendingOrderFrontierUtcMs: SCALE_T0,
+  orderEvents: [], protectionEvents: [],
+  conditionalOrderFrontierUtcMs: SCALE_T0,
 });
 const atLeg = (session: BacktestSession, index: number) => projectBacktestSession(session, SCALE_T0 + index * 60_000);
 
@@ -988,14 +1114,15 @@ const pendingEntry = (overrides: Record<string, unknown> = {}) => ({
   fill: pendingFill(), clientCreatedAt: ISO, ...overrides,
 });
 
-/** A canonical v3 session whose single pending order created, then filled. */
+/** A canonical v4 session whose single pending order created, then filled. */
 const pendingSession = (overrides: Record<string, unknown> = {}): unknown => ({
-  schemaVersion: 3, sessionId: SESSION_ID, pendingOrderFrontierUtcMs: T0,
+  schemaVersion: 4, sessionId: SESSION_ID, conditionalOrderFrontierUtcMs: T0,
   series: { root: 'NQ', expiryYear: 2026, expiryMonth: 9, timeframe: '1m' },
   status: 'active', createdAt: ISO, updatedAt: ISO,
   startedAtReplayUtcMs: T0, cursorUtcMs: BAR_CLOSE, displayTimeframe: '1m', speed: 1,
   revision: 3, actions: [pendingEntry()],
   orderEvents: [createdEvent(), { kind: 'filled', orderId: ORDER_A, eventUtcMs: BAR_CLOSE, actionId: PENDING_ACTION_ID }],
+  protectionEvents: [],
   ...overrides,
 });
 
@@ -1233,7 +1360,7 @@ describe('B2e-b1 legacy v1 upgrade', () => {
     expect(validateLegacyBacktestSessionV1(closed)).toBe(true);
     const upgraded = upgradeLegacyBacktestSession(closed as never);
     expect(validateBacktestSession(upgraded)).toBe(true);
-    expect(upgraded.schemaVersion).toBe(3);
+    expect(upgraded.schemaVersion).toBe(4);
     expect(upgraded.orderEvents).toEqual([]);
     expect(upgraded.revision).toBe(3);
     expect(upgraded.actions).toEqual(closed.actions);
@@ -1400,7 +1527,7 @@ describe('B2e-b2 pending order cancellation', () => {
   it('appends one CANCELLED event without editing or deleting CREATED', () => {
     // B2e-c4: cancelling FORWARD of the frontier requires that interval to have
     // been certified first, so the caller advances it before terminalizing.
-    const working = advancePendingOrderFrontier(workingSession(), T0 + 60_000);
+    const working = advanceConditionalOrderFrontier(workingSession(), T0 + 60_000);
     const done = appendPendingOrderCancelled(working, PLACE_ORDER_ID, progress(T0 + 60_000), ISO);
     expect(done.orderEvents[0]).toEqual(working.orderEvents[0]);
     expect(done.orderEvents[1]).toEqual({ kind: 'cancelled', orderId: PLACE_ORDER_ID, eventUtcMs: T0 + 60_000 });
@@ -1414,7 +1541,7 @@ describe('B2e-b2 pending order cancellation', () => {
     // The order was created at T0 and the frontier still stands there, so the
     // canonical closes inside `(T0, T0+60s]` have never been resolved. A bare
     // CANCELLED there could bury a trigger permanently, because it is terminal.
-    expect(working.pendingOrderFrontierUtcMs).toBe(T0);
+    expect(working.conditionalOrderFrontierUtcMs).toBe(T0);
     expect(() => appendPendingOrderCancelled(working, PLACE_ORDER_ID, progress(T0 + 60_000), ISO))
       .toThrow('frontier_unresolved');
     expect(workingPendingOrders(working)).toHaveLength(1);
@@ -1748,16 +1875,16 @@ describe('B2e-c4 canonical-opportunity frontier — domain', () => {
     appendPendingOrderCreated(fresh(createdAtUtcMs), TERMS, at(createdAtUtcMs), ISO);
 
   it('starts a fresh session with its creation cursor as the frontier', () => {
-    expect(fresh(T0).pendingOrderFrontierUtcMs).toBe(T0);
+    expect(fresh(T0).conditionalOrderFrontierUtcMs).toBe(T0);
     expect(fresh(T0).startedAtReplayUtcMs).toBe(T0);
   });
 
   it('never decreases, whatever the target, and leaves recency untouched', () => {
-    const advanced = advancePendingOrderFrontier(fresh(T0), T0 + 120_000);
-    expect(advanced.pendingOrderFrontierUtcMs).toBe(T0 + 120_000);
+    const advanced = advanceConditionalOrderFrontier(fresh(T0), T0 + 120_000);
+    expect(advanced.conditionalOrderFrontierUtcMs).toBe(T0 + 120_000);
     // A stale or backward target is absorbed by `max`, never a regression.
-    expect(advancePendingOrderFrontier(advanced, T0).pendingOrderFrontierUtcMs).toBe(T0 + 120_000);
-    expect(advancePendingOrderFrontier(advanced, 0).pendingOrderFrontierUtcMs).toBe(T0 + 120_000);
+    expect(advanceConditionalOrderFrontier(advanced, T0).conditionalOrderFrontierUtcMs).toBe(T0 + 120_000);
+    expect(advanceConditionalOrderFrontier(advanced, 0).conditionalOrderFrontierUtcMs).toBe(T0 + 120_000);
     // It bumps the CAS token but NOT user-visible content recency, so background
     // certification can never reorder the caller's session list.
     expect(advanced.revision).toBe(fresh(T0).revision + 1);
@@ -1768,19 +1895,19 @@ describe('B2e-c4 canonical-opportunity frontier — domain', () => {
   });
 
   it('is preserved by every other transform, including backward progress', () => {
-    const advanced = advancePendingOrderFrontier(fresh(T0), T0 + 300_000);
+    const advanced = advanceConditionalOrderFrontier(fresh(T0), T0 + 300_000);
     // A manual execution asserts an instant; it certifies nothing on its own.
     const acted = appendBacktestAction(advanced, entry(), at(T0), ISO);
-    expect(acted.pendingOrderFrontierUtcMs).toBe(T0 + 300_000);
+    expect(acted.conditionalOrderFrontierUtcMs).toBe(T0 + 300_000);
     // Placement and cancellation are lifecycle events, not certifications.
     const placed = appendPendingOrderCreated(advanced, TERMS, at(T0 + 300_000), ISO);
-    expect(placed.pendingOrderFrontierUtcMs).toBe(T0 + 300_000);
-    expect(appendPendingOrderCancelled(placed, PLACE_ORDER_ID, at(T0 + 300_000), ISO).pendingOrderFrontierUtcMs)
+    expect(placed.conditionalOrderFrontierUtcMs).toBe(T0 + 300_000);
+    expect(appendPendingOrderCancelled(placed, PLACE_ORDER_ID, at(T0 + 300_000), ISO).conditionalOrderFrontierUtcMs)
       .toBe(T0 + 300_000);
   });
 
   it('admits creation at the frontier and refuses it behind, without rebasing anything', () => {
-    const advanced = advancePendingOrderFrontier(fresh(T0), T0 + 120_000);
+    const advanced = advanceConditionalOrderFrontier(fresh(T0), T0 + 120_000);
     // C == F is legal: no canonical close at or before the creation instant is
     // eligible for it, so nothing already certified could have triggered it.
     expect(appendPendingOrderCreated(advanced, TERMS, at(T0 + 120_000), ISO).orderEvents[0])
@@ -1797,12 +1924,12 @@ describe('B2e-c4 canonical-opportunity frontier — domain', () => {
     expect(() => appendPendingOrderCancelled(working, PLACE_ORDER_ID, at(T0 + 60_000), ISO))
       .toThrow('frontier_unresolved');
     // Certified through the cancellation instant, the same command is eligible.
-    const certified = advancePendingOrderFrontier(working, T0 + 60_000);
+    const certified = advanceConditionalOrderFrontier(working, T0 + 60_000);
     expect(appendPendingOrderCancelled(certified, PLACE_ORDER_ID, at(T0 + 60_000), ISO).orderEvents[1])
       .toMatchObject({ kind: 'cancelled', eventUtcMs: T0 + 60_000 });
     // K < F stays legal: every eligible close in `(C, K]` is a subset of the
     // certified closes, so a trigger would already have made the order FILLED.
-    const far = advancePendingOrderFrontier(working, T0 + 600_000);
+    const far = advanceConditionalOrderFrontier(working, T0 + 600_000);
     expect(appendPendingOrderCancelled(far, PLACE_ORDER_ID, at(T0 + 60_000), ISO).orderEvents[1])
       .toMatchObject({ kind: 'cancelled', eventUtcMs: T0 + 60_000 });
     // K < C is still rejected for the RELEASED reason — the CREATED event puts
@@ -1813,7 +1940,7 @@ describe('B2e-c4 canonical-opportunity frontier — domain', () => {
 
   it('folds the frontier through a pending fill inside the same atomic session', () => {
     const order = workingAt(T0);
-    expect(order.pendingOrderFrontierUtcMs).toBe(T0);
+    expect(order.conditionalOrderFrontierUtcMs).toBe(T0);
     const filled = appendPendingOrderFill(order, {
       orderId: PLACE_ORDER_ID, bar: { t: T0, o: 150, h: 200, l: 99, c: 150, v: 1 },
       actionId: '66666666-6666-4666-8666-666666666666',
@@ -1823,7 +1950,7 @@ describe('B2e-c4 canonical-opportunity frontier — domain', () => {
     // ONE write carries the FILLED event, its Entry, AND the certification of
     // the instant that fill resolved. There is no second frontier write, so no
     // state holding only one half is ever emitted.
-    expect(filled.pendingOrderFrontierUtcMs).toBe(T0 + 60_000);
+    expect(filled.conditionalOrderFrontierUtcMs).toBe(T0 + 60_000);
     expect(filled.actions[0].fill.decisionUtcMs).toBe(T0 + 60_000);
     expect(filled.revision).toBe(order.revision + 1);
   });
@@ -1831,31 +1958,31 @@ describe('B2e-c4 canonical-opportunity frontier — domain', () => {
   it('accepts a cursor behind the frontier and a working order created behind it', () => {
     // `F > cursor` is ordinary: a rewind, or a frontier that committed before a
     // runtime publication that then failed.
-    const rewound: BacktestSession = { ...advancePendingOrderFrontier(fresh(T0), T0 + 300_000), cursorUtcMs: T0 };
+    const rewound: BacktestSession = { ...advanceConditionalOrderFrontier(fresh(T0), T0 + 300_000), cursorUtcMs: T0 };
     expect(validateBacktestSession(rewound)).toBe(true);
     // An order proven no-trigger through F legitimately predates it. Requiring
     // `createdAt >= F` as a stored invariant would reject truthful history.
-    const certified = advancePendingOrderFrontier(workingAt(T0), T0 + 300_000);
+    const certified = advanceConditionalOrderFrontier(workingAt(T0), T0 + 300_000);
     expect(certified.orderEvents[0]).toMatchObject({ eventUtcMs: T0 });
-    expect(certified.pendingOrderFrontierUtcMs).toBe(T0 + 300_000);
+    expect(certified.conditionalOrderFrontierUtcMs).toBe(T0 + 300_000);
     expect(validateBacktestSession(certified)).toBe(true);
     expect(workingPendingOrders(certified)).toHaveLength(1);
   });
 
   it('requires the frontier to be a canonical instant and an exact key', () => {
     for (const value of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 2, '0', null, undefined]) {
-      expect(validateBacktestSession({ ...fresh(T0), pendingOrderFrontierUtcMs: value }), String(value)).toBe(false);
+      expect(validateBacktestSession({ ...fresh(T0), conditionalOrderFrontierUtcMs: value }), String(value)).toBe(false);
     }
     const partial: Record<string, unknown> = { ...fresh(T0) };
-    delete partial.pendingOrderFrontierUtcMs;
+    delete partial.conditionalOrderFrontierUtcMs;
     expect(validateBacktestSession(partial)).toBe(false);
     expect(validateBacktestSession({ ...fresh(T0), extra: 1 })).toBe(false);
   });
 
   it('refuses to certify a completed session or an uncanonical target', () => {
-    expect(() => advancePendingOrderFrontier({ ...fresh(T0), status: 'completed' }, T0 + 60_000)).toThrow('completed');
-    expect(() => advancePendingOrderFrontier(fresh(T0), -1)).toThrow('invalid_session');
-    expect(() => advancePendingOrderFrontier(fresh(T0), 1.5)).toThrow('invalid_session');
+    expect(() => advanceConditionalOrderFrontier({ ...fresh(T0), status: 'completed' }, T0 + 60_000)).toThrow('completed');
+    expect(() => advanceConditionalOrderFrontier(fresh(T0), -1)).toThrow('invalid_session');
+    expect(() => advanceConditionalOrderFrontier(fresh(T0), 1.5)).toThrow('invalid_session');
   });
 });
 
@@ -1883,7 +2010,7 @@ describe('B2e-c4 v2 byte language and legacy bootstrap', () => {
   it('bootstraps an order-free session at the furthest instant its bytes can prove', () => {
     // No pending history at all: the stored cursor is the strongest proof there
     // is, and admitting a later CREATE there is exactly right.
-    expect(upgradeLegacyBacktestSessionV2(v2({ cursorUtcMs: T0 + 600_000 }) as never).pendingOrderFrontierUtcMs)
+    expect(upgradeLegacyBacktestSessionV2(v2({ cursorUtcMs: T0 + 600_000 }) as never).conditionalOrderFrontierUtcMs)
       .toBe(T0 + 600_000);
     // A rewound cursor cannot pull it below the canonical execution high-water.
     // A forward excursion the user later rewound past is unrecoverable from the
@@ -1893,7 +2020,7 @@ describe('B2e-c4 v2 byte language and legacy bootstrap', () => {
       cursorUtcMs: T0, revision: 2,
       actions: [{ ...entry(), fill: { ...entry().fill, decisionUtcMs: T0 + 300_000, sourceBarStartUtcMs: T0 + 240_000, sourceBarCloseUtcMs: T0 + 300_000 } }],
     });
-    expect(upgradeLegacyBacktestSessionV2(acted as never).pendingOrderFrontierUtcMs).toBe(T0 + 300_000);
+    expect(upgradeLegacyBacktestSessionV2(acted as never).conditionalOrderFrontierUtcMs).toBe(T0 + 300_000);
   });
 
   it('floors a legacy WORKING order at its creation instant so no unresolved span is claimed', () => {
@@ -1906,7 +2033,7 @@ describe('B2e-c4 v2 byte language and legacy bootstrap', () => {
     // the floor is exactly the creation instant. Claiming the stored cursor
     // would declare `(C, cursor]` resolved when nothing ever resolved it — and
     // the resume scan would then skip the very span it exists to cover.
-    expect(upgraded.pendingOrderFrontierUtcMs).toBe(T0 + 60_000);
+    expect(upgraded.conditionalOrderFrontierUtcMs).toBe(T0 + 60_000);
     expect(validateBacktestSession(upgraded)).toBe(true);
   });
 
@@ -1926,7 +2053,7 @@ describe('B2e-c4 v2 byte language and legacy bootstrap', () => {
     expect(upgraded.orderEvents).toEqual(stored.orderEvents);
     // Nothing is working, so the frontier is PROSPECTIVE admission authority
     // only. It makes no retrospective claim about that cancelled lifetime.
-    expect(upgraded.pendingOrderFrontierUtcMs).toBe(T0 + 600_000);
+    expect(upgraded.conditionalOrderFrontierUtcMs).toBe(T0 + 600_000);
     expect(validateBacktestSession(upgraded)).toBe(true);
   });
 
@@ -1940,9 +2067,10 @@ describe('B2e-c4 v2 byte language and legacy bootstrap', () => {
     };
     expect(validateLegacyBacktestSessionV1(v1)).toBe(true);
     const upgraded = upgradeLegacyBacktestSession(v1 as never);
-    expect(upgraded.schemaVersion).toBe(3);
+    expect(upgraded.schemaVersion).toBe(4);
     expect(upgraded.orderEvents).toEqual([]);
-    expect(upgraded.pendingOrderFrontierUtcMs).toBe(T0 + 120_000);
+    expect(upgraded.protectionEvents).toEqual([]);
+    expect(upgraded.conditionalOrderFrontierUtcMs).toBe(T0 + 120_000);
   });
 });
 
@@ -2002,10 +2130,10 @@ describe('B2e-e atomic pending-order price replacement', () => {
     expect(composed.revision).toBe(working.revision + 2);
   });
 
-  it('keeps the session at schema v3 and adds no field of its own', () => {
+  it('keeps the session at schema v4 and adds no field of its own', () => {
     const working = workingSession();
     const replaced = appendPendingOrderReplaced(working, replacement(), progress(), ISO);
-    expect(replaced.schemaVersion).toBe(3);
+    expect(replaced.schemaVersion).toBe(4);
     expect(Object.keys(replaced).sort()).toEqual(Object.keys(working).sort());
   });
 
@@ -2090,7 +2218,7 @@ describe('B2e-e atomic pending-order price replacement', () => {
    * data; this transform never rebases E and never certifies anything itself.
    */
   it('refuses an edit instant BEHIND the certified frontier', () => {
-    const working = advancePendingOrderFrontier(workingSession(), T0 + 120_000);
+    const working = advanceConditionalOrderFrontier(workingSession(), T0 + 120_000);
     // Placed at T0, frontier now at T0+120s, so an edit at T0+60s is behind it.
     expect(() => appendPendingOrderReplaced(working, replacement(), progress(T0 + 60_000), ISO))
       .toThrow('behind_frontier');
@@ -2098,17 +2226,17 @@ describe('B2e-e atomic pending-order price replacement', () => {
 
   it('refuses an edit instant BEYOND the certified frontier', () => {
     const working = workingSession();
-    expect(working.pendingOrderFrontierUtcMs).toBe(T0);
+    expect(working.conditionalOrderFrontierUtcMs).toBe(T0);
     expect(() => appendPendingOrderReplaced(working, replacement(), progress(T0 + 60_000), ISO))
       .toThrow('frontier_unresolved');
     expect(workingPendingOrders(working)).toHaveLength(1);
   });
 
   it('accepts exactly E === F, at the frontier wherever it stands', () => {
-    const certified = advancePendingOrderFrontier(workingSession(), T0 + 120_000);
+    const certified = advanceConditionalOrderFrontier(workingSession(), T0 + 120_000);
     const replaced = appendPendingOrderReplaced(certified, replacement(), progress(T0 + 120_000), ISO);
     expect(replaced.orderEvents.slice(1).map((event) => event.eventUtcMs)).toEqual([T0 + 120_000, T0 + 120_000]);
-    expect(replaced.pendingOrderFrontierUtcMs).toBe(T0 + 120_000);
+    expect(replaced.conditionalOrderFrontierUtcMs).toBe(T0 + 120_000);
     expect(validateBacktestSession(replaced)).toBe(true);
   });
 
@@ -2127,6 +2255,6 @@ describe('B2e-e atomic pending-order price replacement', () => {
     const working = workingSession();
     const replaced = appendPendingOrderReplaced(working, replacement(), progress(), ISO);
     expect(replaced.actions).toEqual(working.actions);
-    expect(replaced.pendingOrderFrontierUtcMs).toBe(working.pendingOrderFrontierUtcMs);
+    expect(replaced.conditionalOrderFrontierUtcMs).toBe(working.conditionalOrderFrontierUtcMs);
   });
 });

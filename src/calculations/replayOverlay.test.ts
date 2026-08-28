@@ -190,7 +190,7 @@ describe('replayOverlay input contract — episode projection', () => {
       deriveReplayOverlay(ELIGIBLE, projectBacktestSession(SCALED, cursor), '1m', RENDERED_1M);
     }
     expect(JSON.stringify(SCALED)).toBe(before);
-    expect(SCALED.schemaVersion).toBe(3);
+    expect(SCALED.schemaVersion).toBe(4);
     expect(SCALED.revision).toBe(5);
     expect(SCALED.actions.every((action) => action.actionVersion === 1)).toBe(true);
   });
@@ -545,7 +545,7 @@ describe('B2e-d derivePendingOrderLine', () => {
   it('drops the line on a terminal event, and keeps it for a cursor before that event', () => {
     const working = placed('buy_limit', 20000.25);
     const cancelled = appendPendingOrderCancelled(
-      { ...working, pendingOrderFrontierUtcMs: T0 + 10 * MINUTE_MS },
+      { ...working, conditionalOrderFrontierUtcMs: T0 + 10 * MINUTE_MS },
       OID, progressAt(T0 + 10 * MINUTE_MS), ISO);
     expect(derivePendingOrderLine(ELIGIBLE, cancelled, T0 + 10 * MINUTE_MS)).toBeNull();
     // A rewind to an instant the order was genuinely working still shows it.

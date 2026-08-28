@@ -34,7 +34,7 @@ import {
   type NavHistory, type TradingMutationState, type WorkspaceNavState,
 } from './replayWorkspace.js';
 import {
-  advancePendingOrderFrontier, appendBacktestAction, appendPendingOrderCancelled,
+  advanceConditionalOrderFrontier, appendBacktestAction, appendPendingOrderCancelled,
   appendPendingOrderCreated, createBacktestSession,
 } from './backtestSession.js';
 import type { BacktestSession } from '@apptypes/backtestSession.js';
@@ -574,7 +574,7 @@ describe('B2e-d pending-order eligibility helpers', () => {
    */
   const cancelledAt = (createdAt: number, terminalAt: number) =>
     appendPendingOrderCancelled(
-      advancePendingOrderFrontier(withOrder(createdAt), terminalAt),
+      advanceConditionalOrderFrontier(withOrder(createdAt), terminalAt),
       OID, progressAt(terminalAt), PISO);
 
   const snap = (overrides: Partial<ReplaySnapshot> = {}): ReplaySnapshot => ({
@@ -648,12 +648,12 @@ describe('B2e-d pending-order eligibility helpers', () => {
     it('allows placement on a settled, flat, order-free active session at F', () => {
       // `createBacktestSession` seeds F at the creation cursor, so this IS C == F.
       const session = base(PT0);
-      expect(session.pendingOrderFrontierUtcMs).toBe(PT0);
+      expect(session.conditionalOrderFrontierUtcMs).toBe(PT0);
       expect(canPlacePendingOrder(gate(session), snap({ nowUtcMs: PT0 }))).toBe(true);
     });
 
     it('refuses a cursor BEHIND the durable frontier and allows one at or beyond it', () => {
-      const session = advancePendingOrderFrontier(base(PT0), PT0 + 10 * MINUTE_MS);
+      const session = advanceConditionalOrderFrontier(base(PT0), PT0 + 10 * MINUTE_MS);
       expect(canPlacePendingOrder(gate(session), snap({ nowUtcMs: PT0 + 10 * MINUTE_MS - 1 }))).toBe(false);
       expect(canPlacePendingOrder(gate(session), snap({ nowUtcMs: PT0 + 10 * MINUTE_MS }))).toBe(true);
       expect(canPlacePendingOrder(gate(session), snap({ nowUtcMs: PT0 + 11 * MINUTE_MS }))).toBe(true);
@@ -738,7 +738,7 @@ describe('B2e-d pending-order eligibility helpers', () => {
      */
     it('stays editable ahead of the frontier, which the controller certifies', () => {
       const session = withOrder(PT0);
-      expect(session.pendingOrderFrontierUtcMs).toBe(PT0);
+      expect(session.conditionalOrderFrontierUtcMs).toBe(PT0);
       for (const ahead of [1, MINUTE_MS, 30 * MINUTE_MS]) {
         expect(canEditPendingOrderPrice(gate(session), snap({ nowUtcMs: PT0 + ahead }))).toBe(true);
       }
@@ -747,7 +747,7 @@ describe('B2e-d pending-order eligibility helpers', () => {
     it('refuses only BEHIND the frontier, which no certification can rescue', () => {
       // Created at PT0, frontier certified out to PT0+10m, cursor rewound short
       // of it — but not far enough to be a rewind under the released authority.
-      const session = advancePendingOrderFrontier(withOrder(PT0), PT0 + 10 * MINUTE_MS);
+      const session = advanceConditionalOrderFrontier(withOrder(PT0), PT0 + 10 * MINUTE_MS);
       expect(canEditPendingOrderPrice(gate(session), snap({ nowUtcMs: PT0 + 10 * MINUTE_MS - 1 }))).toBe(false);
       expect(canEditPendingOrderPrice(gate(session), snap({ nowUtcMs: PT0 + 10 * MINUTE_MS }))).toBe(true);
     });

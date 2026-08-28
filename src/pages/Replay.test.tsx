@@ -28,7 +28,7 @@ import type { ReplayPriceScaleMode } from '@calculations/replayScaleDisplay.js';
 import { getFuturesInstrument } from '@constants/futuresInstruments.js';
 import type { ReplaySnapshot } from '@apptypes/replay.js';
 import {
-  advancePendingOrderFrontier, appendPendingOrderCreated, createBacktestSession, projectBacktestSession,
+  advanceConditionalOrderFrontier, appendPendingOrderCreated, createBacktestSession, projectBacktestSession,
 } from '@calculations/backtestSession.js';
 import type { BacktestSession } from '@apptypes/backtestSession.js';
 import type { ReplaySessionsState } from '@hooks/useReplaySessions.js';
@@ -168,7 +168,7 @@ function actionsOf(): ReplayPageProps['actions'] {
  * structurally unlike every session the repository can produce.
  */
 const sessionStub = (sessionId: string) => ({
-  sessionId, status: 'active', actions: [], orderEvents: [], pendingOrderFrontierUtcMs: 0,
+  sessionId, status: 'active', actions: [], orderEvents: [], protectionEvents: [], conditionalOrderFrontierUtcMs: 0,
   series: { root: 'NQ', expiryYear: 2016, expiryMonth: 3, timeframe: '1m' },
 }) as unknown as ReplaySessionsState['activeSession'];
 
@@ -3099,7 +3099,7 @@ describe('ReplayPage — B2e-e pending-order price drag composition', () => {
 
   it('does not offer a drag while the cursor is BEHIND the durable frontier', async () => {
     const replacePendingOrderPrice = vi.fn(async () => {});
-    const certified = advancePendingOrderFrontier(working(), T0 + 10 * MINUTE);
+    const certified = advanceConditionalOrderFrontier(working(), T0 + 10 * MINUTE);
     await render({
       snapshot: snapshotOf({ nowUtcMs: T0 + 5 * MINUTE, series: PSERIES }),
       sessions: sessionsWith(certified, T0 + 5 * MINUTE, { replacePendingOrderPrice }),
@@ -3112,7 +3112,7 @@ describe('ReplayPage — B2e-e pending-order price drag composition', () => {
   it('KEEPS the drag available AHEAD of the frontier, which the controller certifies', async () => {
     const replacePendingOrderPrice = vi.fn(async () => {});
     const session = working();
-    expect(session.pendingOrderFrontierUtcMs).toBe(T0);
+    expect(session.conditionalOrderFrontierUtcMs).toBe(T0);
     await render({
       snapshot: snapshotOf({ nowUtcMs: T0 + 20 * MINUTE, series: PSERIES }),
       sessions: sessionsWith(session, T0 + 20 * MINUTE, { replacePendingOrderPrice }),

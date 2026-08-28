@@ -3073,3 +3073,178 @@ quota-exhaustion protocol observed by the reused IndexedDB primitive).
   bottleneck.
 - The Web Locks primitive becomes unavailable on a supported target, which would
   force a different serialization mechanism rather than a weaker one.
+
+---
+
+# AD-024
+
+## Title
+
+Replay Conditional Orders Use Schema v4, Separate Append-Only Event Families,
+and One Monotonic Certification Frontier
+
+---
+
+## Status
+
+Approved
+
+---
+
+## Date
+
+2026-08-28
+
+---
+
+## Context
+
+B2e already had a durable pending-entry order language and a pending-only
+certification frontier. Protective stop-loss and take-profit orders act in the
+opposite position state: pending Entry applies while Flat, whereas protective
+Exit applies while Open. Adding protection therefore required a durable event
+language and integrity rules without conflating the two lifecycles, duplicating
+certification authority, or implying that the protective scanner and product UI
+already existed.
+
+Compatibility also remains binding. Stored v1, v2, and v3 sessions must stay
+readable without a silent write, while a stale writer must never overwrite a
+newer schema it cannot understand. Initial Stop is an older risk-measurement
+field and must not silently become an executable order.
+
+---
+
+## Decision
+
+1. **Canonical `BacktestSession` storage is schema v4.** V1, v2, and v3 remain
+   exact decode-compatible legacy languages. Reads upgrade legacy records in
+   memory only; the first real mutation writes the whole envelope as v4. Only v4
+   verifies a write, so an older writer encountering v4 fails closed.
+
+2. **Protective history is a separate append-only event family.**
+   `protectionEvents` contains CREATED, CANCELLED, and FILLED events for
+   `stop_loss` and `take_profit`. Protection is tied to both `tradeId` and
+   `protectiveOrderId`; state is projected from history. CREATED persists no
+   quantity, `bracketId`, or mutable protective status.
+
+3. **Protective execution has one exact provenance and effect.** A protective
+   Exit fill uses `protective_order_trigger` and covers the whole remaining
+   position (Exit-All). Every protective FILLED event refers to exactly one Exit
+   action through `actionId`, and every protective Exit refers back through
+   `protectiveOrderId`; validation enforces this integrity in both directions.
+
+4. **Initial Stop remains non-executable risk metadata.** It does not create a
+   protective order and is not scanned for execution.
+
+5. **Pending entry orders remain a separate event family with their released
+   semantics preserved.** Protective history does not reinterpret pending
+   CREATED, CANCELLED, or FILLED records.
+
+6. **`conditionalOrderFrontierUtcMs` is the sole conditional-order
+   certification authority in canonical v4.** It covers canonical history
+   applicable to pending Entry while Flat, protective Exit while Open, and
+   intervals proven to contain no executable conditional order. It is
+   monotonic, may exceed the Replay cursor, is never reduced by rewind, and is
+   not a second replay cursor. Compatible v3 decode maps
+   `pendingOrderFrontierUtcMs` into this field.
+
+7. **B2e-f1 is foundation only.** It provides the schema, validation,
+   projection, and protective create/cancel persistence foundation. It does not
+   provide an SL/TP trigger scanner, automatic protective execution, runtime
+   same-bar SL/TP policy, OCO execution, manual Exit certification,
+   controller/UI Scale-In gating, protective chart lines, protective controls,
+   or protective edit/drag. Replay users cannot yet place executable SL/TP
+   orders through the product UI.
+
+---
+
+## Reason
+
+Separate event families keep pending-entry and protective-exit lifecycles exact
+while allowing validation to enforce the rules appropriate to each position
+state. Append-only history preserves auditability and avoids contradictory
+mutable status. Omitting protective quantity makes Exit-All the only durable
+meaning and prevents stored protection from drifting away from a scaled
+position's remaining quantity.
+
+One frontier is necessary because a Replay interval has one answer to whether
+all applicable conditional-order opportunities have been resolved. Separate
+pending and protective frontiers could disagree over the same canonical
+history, and treating either frontier as a cursor would make rewind erase
+durable certification.
+
+The compatible-decode/current-write split preserves legacy data without writes
+on read while preventing an old tab from clobbering v4 bytes. Keeping Initial
+Stop non-executable preserves the released risk contract and requires real
+protective execution to originate only from the explicit protective language.
+
+---
+
+## Tradeoff
+
+Schema v4 adds another decode path and more cross-record validation. A single
+frontier also means later scanners must share one certification discipline even
+though pending and protective events remain separate. Those costs are accepted
+because they buy one storage authority, fail-closed concurrency, and an
+unambiguous audit trail.
+
+Foundation-only delivery leaves protective records deliberately unavailable to
+users until scanner and UI checkpoints are accepted. That staged boundary is
+preferable to exposing controls whose orders cannot yet execute correctly.
+
+---
+
+## Alternatives Considered
+
+**Extend the pending-order event family with protective variants.** Rejected:
+pending orders open a position while protective orders close one, with distinct
+identity, quantity, and referential-integrity rules.
+
+**Persist mutable protective records or status.** Rejected: mutable state can
+contradict its execution history and loses the append-only audit contract.
+
+**Persist protective quantity or a bracket identifier.** Rejected: protection
+is defined as Exit-All over the current remaining position, and f1 introduces
+no bracket/OCO lifecycle.
+
+**Keep separate pending and protective frontiers.** Rejected: two authorities
+could certify incompatible answers for the same canonical interval.
+
+**Rewrite legacy sessions during read.** Rejected: reads must remain
+non-mutating and cannot silently cross a schema boundary.
+
+**Treat Initial Stop as an executable stop-loss.** Rejected: it is released
+risk metadata without an order identity, lifecycle, or execution provenance.
+
+---
+
+## Consequences
+
+- Only schema v4 is written; v1-v3 remain readable and upgrade only on a real
+  mutation.
+- Protective create/cancel state can be persisted and projected, but no
+  protective trigger or automatic Exit occurs in f1.
+- A future protective FILLED event cannot be valid without its exact Exit-All
+  action, and a protective Exit cannot be valid without its FILLED event.
+- Pending-order behavior remains intact under the generalized frontier.
+- Rewind may place the Replay cursor behind certified conditional-order history
+  but cannot reduce or invalidate the durable frontier by itself.
+- Package version remains 1.10.0; this decision does not define a release.
+
+---
+
+## Spec References
+
+B2e-f1 accepted implementation and verification record; the B2e pending-order
+checkpoints that introduced the separate pending family and v3 pending frontier;
+AD-023 for canonical historical-market-data identity and reader boundaries.
+
+---
+
+## Revisit Only If
+
+- Protective orders cease to mean Exit-All.
+- A genuine bracket/OCO lifecycle is approved.
+- Conditional-order certification becomes bound to a different canonical
+  market-data authority or immutable dataset generation.
+- Initial Stop is explicitly redesigned as an executable order.

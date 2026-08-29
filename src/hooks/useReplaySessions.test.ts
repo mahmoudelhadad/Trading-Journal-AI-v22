@@ -2,8 +2,9 @@ import React, { act, useSyncExternalStore } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  advanceConditionalOrderFrontier, appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated,
+  advanceConditionalOrderFrontier, appendBacktestAction, appendCertifiedManualExit, appendPendingOrderCancelled, appendPendingOrderCreated,
   appendPendingOrderFill, appendPendingOrderReplaced, appendProtectiveOrderCreated, appendProtectiveTrigger,
+  appendProtectiveOrderCancelled,
   canonicalActionEqual, createBacktestSession,
   projectBacktestSession, sameSessionSeries,
   validateBacktestSession,
@@ -22,11 +23,14 @@ import { UserStorageProvider } from '@contexts/UserStorageContext.js';
 import { createUserStorageScope, type RawStorage, type UserStorageScope } from '@services/storageNamespace.js';
 import {
   BACKTEST_SESSIONS_STORAGE_KEY, createBacktestSessionRepository,
+  type BacktestActionResult,
   type BacktestPendingCancelResult, type BacktestPendingFillResult, type BacktestPendingOrderCommands,
   type BacktestPendingPlaceResult, type BacktestPendingReplaceResult,
   type BacktestProtectiveOrderCommands, type BacktestProtectiveOrderResult, type BacktestProtectiveTriggerResult,
-  type BacktestSessionRepository, type BacktestRepositoryResult,
+  type BacktestCertifiedManualExitCommands, type BacktestCertifiedManualExitResult,
+  type BacktestSessionRepository, type BacktestRepositoryResult, type CertifiedManualExitRequest,
 } from '@services/backtestSessionRepository.js';
+import * as protectiveOrderResolver from '@services/protectiveOrderResolver.js';
 import type { ForwardResolution, ForwardResolver, ReplayRuntime } from '@services/replayRuntime.js';
 import { createReplayRuntime } from '@services/replayRuntime.js';
 import type {
@@ -115,8 +119,9 @@ const TAKE_ID = '99999999-9999-4999-8999-999999999999';
 
 function protectedSession(
   side: 'long' | 'short' = 'long', types: readonly ('stop_loss' | 'take_profit')[] = ['stop_loss'],
+  quantity = 1,
 ): BacktestSession {
-  const entered = appendBacktestAction(session(), { ...action(), side },
+  const entered = appendBacktestAction(session(), { ...action(quantity), side },
     { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, ISO);
   return types.reduce((current, type) => appendProtectiveOrderCreated(current, {
     protectiveOrderId: type === 'stop_loss' ? STOP_ID : TAKE_ID,
@@ -206,7 +211,8 @@ function barReader(bars: HistoricalBar[], failReads = false): RecordingReader {
   };
 }
 
-class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderCommands, BacktestProtectiveOrderCommands {
+class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderCommands, BacktestProtectiveOrderCommands,
+  BacktestCertifiedManualExitCommands {
   sessions: BacktestSession[];
   listCalls = 0;
   createCalls: BacktestSession[] = [];
@@ -228,7 +234,7 @@ class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderC
   completeHook: ((sessionId: string) => void) | undefined = undefined;
   listQueue: Array<Promise<BacktestRepositoryResult<BacktestSession[]>>> = [];
   saveQueue: Array<Promise<BacktestRepositoryResult<BacktestSession>>> = [];
-  appendQueue: Array<Promise<BacktestRepositoryResult<BacktestSession>>> = [];
+  appendQueue: Array<Promise<BacktestActionResult>> = [];
   completeQueue: Array<Promise<BacktestRepositoryResult<BacktestSession>>> = [];
   fillCalls: Array<{ sessionId: string; expectedRevision: number; command: PendingOrderFill }> = [];
   fillQueue: Array<Promise<BacktestPendingFillResult>> = [];
@@ -254,6 +260,10 @@ class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderC
   protectiveTriggerRawCommands: ProtectiveTrigger[] = [];
   protectiveTriggerQueue: Array<Promise<BacktestProtectiveTriggerResult>> = [];
   protectiveTriggerHook: ((command: ProtectiveTrigger) => void) | undefined = undefined;
+  certifiedExitCalls: Array<{ sessionId: string; expectedRevision: number; command: CertifiedManualExitRequest }> = [];
+  certifiedExitRawCommands: CertifiedManualExitRequest[] = [];
+  certifiedExitQueue: Array<Promise<BacktestCertifiedManualExitResult>> = [];
+  certifiedExitHook: ((command: CertifiedManualExitRequest) => void) | undefined = undefined;
 
   constructor(sessions: BacktestSession[]) { this.sessions = clone(sessions); }
 
@@ -275,7 +285,9 @@ class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderC
     this.replace(next); return { ok: true as const, value: clone(next) };
   }
 
-  async appendAction(sessionId: string, expectedRevision: number, value: BacktestAction, progress: SessionProgress, updatedAt: string) {
+  async appendAction(
+    sessionId: string, expectedRevision: number, value: BacktestAction, progress: SessionProgress, updatedAt: string,
+  ): Promise<BacktestActionResult> {
     this.appendCalls.push({ sessionId, expectedRevision, action: clone(value), progress: clone(progress) });
     const hook = this.appendHook; if (hook !== undefined) hook(clone(value));
     const queued = this.appendQueue.shift(); if (queued) return queued;
@@ -291,7 +303,15 @@ class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderC
         : { ok: false as const, code: 'id_collision' as const, message: 'id_collision' };
     }
     if (current.revision !== expectedRevision) return { ok: false as const, code: 'stale_revision' as const, message: 'stale_revision' };
-    const next = appendBacktestAction(current, value, progress, updatedAt);
+    let next: BacktestSession;
+    try { next = appendBacktestAction(current, value, progress, updatedAt); }
+    catch (error) {
+      const message = error instanceof Error ? error.message : 'invalid_action';
+      const code: 'protective_certification_required' | 'protection_working' | 'invalid_action' =
+        message === 'protective_certification_required' || message === 'protection_working'
+        ? message : 'invalid_action';
+      return { ok: false as const, code, message: code };
+    }
     this.replace(next); return { ok: true as const, value: clone(next) };
   }
 
@@ -478,6 +498,31 @@ class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderC
     this.replace(next); return { ok: true, value: clone(next) };
   }
 
+  async certifiedManualExit(
+    sessionId: string, expectedRevision: number, command: CertifiedManualExitRequest, updatedAt: string,
+  ): Promise<BacktestCertifiedManualExitResult> {
+    this.certifiedExitRawCommands.push(command);
+    this.certifiedExitCalls.push({ sessionId, expectedRevision, command: { ...command } });
+    const hook = this.certifiedExitHook; if (hook !== undefined) hook(command);
+    const queued = this.certifiedExitQueue.shift(); if (queued) return queued;
+    const current = this.sessions.find((item) => item.sessionId === sessionId)!;
+    const landed = current.actions.find((candidate) => candidate.actionId === command.actionId);
+    if (landed !== undefined) return { ok: true, value: clone(current), idempotent: true };
+    if (current.revision !== expectedRevision) {
+      return { ok: false, code: 'stale_revision', message: 'stale_revision' };
+    }
+    if (command.decisionUtcMs > current.conditionalOrderFrontierUtcMs
+      && !protectiveOrderResolver.verifyManualExitNoTriggerCertification(
+        command.certification, current, current.conditionalOrderFrontierUtcMs, command.decisionUtcMs,
+      )) {
+      return { ok: false, code: 'invalid_protection', message: 'invalid_protection' };
+    }
+    let next: BacktestSession;
+    try { next = appendCertifiedManualExit(current, command, updatedAt); }
+    catch { return { ok: false, code: 'invalid_protection', message: 'invalid_protection' }; }
+    this.replace(next); return { ok: true, value: clone(next) };
+  }
+
   replace(value: BacktestSession) {
     this.sessions = [clone(value), ...this.sessions.filter((item) => item.sessionId !== value.sessionId)];
   }
@@ -610,7 +655,8 @@ async function mountController(
 }
 
 /** The full port the controller now depends on: the released commands plus the pending-order ones. */
-type SessionRepositoryPort = BacktestSessionRepository & BacktestPendingOrderCommands & BacktestProtectiveOrderCommands;
+type SessionRepositoryPort = BacktestSessionRepository & BacktestPendingOrderCommands & BacktestProtectiveOrderCommands
+  & BacktestCertifiedManualExitCommands;
 
 interface ProductionMountedHarness<T extends SessionRepositoryPort = RepositoryStub> {
   repository: T;
@@ -1829,6 +1875,706 @@ describe('B2c Phase 3 — controller Exit quantity', () => {
     await act(async () => { await h.state().exit(); });
     expect(h.repository.appendCalls[0].action).toMatchObject({ kind: 'exit', quantity: 5 });
     expect(p3Aggregate(h)).toBeNull();
+    await h.unmount();
+  });
+});
+
+describe('B2e-f3c — protected manual Exit arbitration', () => {
+  const NEW_STOP_ID = 'abababab-abab-4bab-8bab-abababababab';
+  const NEW_TAKE_ID = 'acacacac-acac-4cac-8cac-acacacacacac';
+
+  function appendConcurrentPartialExit(value: BacktestSession, actionId: string): BacktestSession {
+    const open = projectBacktestSession(value, Number.MAX_SAFE_INTEGER).openAggregate!;
+    return appendCertifiedManualExit(value, {
+      actionId,
+      expectedTradeId: open.tradeId,
+      expectedSide: open.side,
+      expectedRemainingQuantity: open.remainingQuantity,
+      exitQuantity: 1,
+      decisionUtcMs: T0,
+      fill: {
+        decisionUtcMs: T0, sourceBarStartUtcMs: T0 - 60_000,
+        sourceBarCloseUtcMs: T0, price: 100, basis: 'revealed_1m_close',
+      },
+      clientCreatedAt: ISO,
+      displayTimeframe: '1m',
+      speed: 1,
+      expectedProtectionEventCount: value.protectionEvents.length,
+      expectedWorkingProtectiveOrderIds: workingProtectiveOrders(value.protectionEvents)
+        .map((order) => order.protectiveOrderId),
+    }, ISO);
+  }
+
+  async function mountManualExit(initial: BacktestSession, bars: HistoricalBar[]) {
+    const reader = barReader(bars);
+    const repository = new RepositoryStub([initial]);
+    const h = await mountController([initial], repository, async () => reader);
+    await select(h);
+    return { ...h, reader };
+  }
+
+  it('uses the direct certified path at E <= F, preserving a greater rewind frontier', async () => {
+    const E = T0;
+    const F = T0 + 180_000;
+    const h = await mountManualExit(
+      { ...protectedSession('long', ['stop_loss'], 2), conditionalOrderFrontierUtcMs: F },
+      [{ t: T0 - 60_000, o: 100, h: 100, l: 100, c: 100, v: 1 }],
+    );
+
+    await act(async () => { await h.state().exit(1); });
+
+    expect(h.reader.reads).toHaveLength(0);
+    expect(h.repository.appendCalls).toHaveLength(0);
+    expect(h.repository.certifiedExitCalls).toHaveLength(1);
+    expect(h.repository.certifiedExitCalls[0].command).toMatchObject({
+      decisionUtcMs: E, exitQuantity: 1, certification: null,
+    });
+    expect(h.repository.sessions[0].cursorUtcMs).toBe(E);
+    expect(h.repository.sessions[0].conditionalOrderFrontierUtcMs).toBe(F);
+    expect(workingProtectiveOrders(h.repository.sessions[0].protectionEvents)).toHaveLength(1);
+    await h.unmount();
+  });
+
+  it('scans exactly (F,E] and forwards the genuine capability by reference for partial Exit', async () => {
+    const E = T0 + 180_000;
+    const noTrigger = { t: T0 + 120_000, o: 100, h: 100, l: 100, c: 100, v: 1 };
+    const h = await mountManualExit(
+      { ...protectedSession('long', ['stop_loss'], 2), cursorUtcMs: T0 + 30_000 }, [noTrigger],
+    );
+    await h.setSnapshot({ nowUtcMs: E });
+
+    await act(async () => { await h.state().exit(1); });
+
+    expect(h.reader.reads[0]).toMatchObject({ fromUtcMs: T0 - 60_000 + 1, toUtcMs: E - 60_000 + 1 });
+    expect(h.repository.appendCalls).toHaveLength(0);
+    expect(h.repository.certifiedExitCalls).toHaveLength(1);
+    const raw = h.repository.certifiedExitRawCommands[0];
+    expect(raw.certification).toBeDefined();
+    expect(h.repository.certifiedExitCalls[0].command.certification).toBe(raw.certification);
+    expect(h.repository.sessions[0].conditionalOrderFrontierUtcMs).toBe(E);
+    expect(workingProtectiveOrders(h.repository.sessions[0].protectionEvents)).toHaveLength(1);
+    await h.unmount();
+  });
+
+  for (const testCase of [
+    { side: 'long', type: 'stop_loss' },
+    { side: 'short', type: 'stop_loss' },
+    { side: 'long', type: 'take_profit' },
+    { side: 'short', type: 'take_profit' },
+  ] as const) {
+    it(`lets an earlier ${testCase.side} ${testCase.type} trigger supersede a partial manual Exit`, async () => {
+      const E = T0 + 180_000;
+      const bar = protectiveTriggerBar(testCase.side, testCase.type);
+      const initial = protectedSession(testCase.side, [testCase.type], 2);
+      const h = await mountManualExit(initial, [bar]);
+      await h.setSnapshot({ nowUtcMs: E });
+
+      await act(async () => { await h.state().exit(1); });
+
+      expect(h.repository.protectiveTriggerCalls).toHaveLength(1);
+      expect(h.repository.protectiveTriggerRawCommands[0].bar).toBe(bar);
+      expect(h.repository.certifiedExitCalls).toHaveLength(0);
+      expect(h.repository.appendCalls).toHaveLength(0);
+      const durable = h.repository.sessions[0];
+      expect(durable.cursorUtcMs).toBe(TRIGGER_UTC_MS);
+      expect(h.runtime.getSnapshot().nowUtcMs).toBe(TRIGGER_UTC_MS);
+      expect(durable.actions.filter((candidate) => candidate.kind === 'exit')).toHaveLength(1);
+      expect(durable.actions[durable.actions.length - 1]).toMatchObject({
+        kind: 'exit', fill: { basis: 'protective_order_trigger', decisionUtcMs: TRIGGER_UTC_MS },
+      });
+      expect(h.state().safetyBlocked).toBe(false);
+      await h.unmount();
+    });
+  }
+
+  it('escalates protective_certification_required from the generic fast path exactly once', async () => {
+    const initial = openSession();
+    const protectedFresh = protectedSession();
+    const repository = new RepositoryStub([initial]);
+    repository.appendQueue.push(Promise.resolve({ ok: false,
+      code: 'protective_certification_required', message: 'protective_certification_required' }));
+    repository.appendHook = () => {
+      repository.appendHook = undefined;
+      repository.replace(protectedFresh);
+    };
+    const reader = barReader([{ t: T0, o: 100, h: 100, l: 100, c: 100, v: 1 }]);
+    const h = await mountController([initial], repository, async () => reader);
+    await select(h);
+    await h.setSnapshot({ nowUtcMs: T0 + 60_000 });
+
+    await act(async () => { await h.state().exit(); });
+
+    expect(repository.appendCalls).toHaveLength(1);
+    expect(repository.certifiedExitCalls).toHaveLength(1);
+    expect(h.state().error).toBeNull();
+    expect(repository.sessions[0].actions.filter((candidate) => candidate.kind === 'exit')).toHaveLength(1);
+    expect(h.state().safetyBlocked).toBe(false);
+    await h.unmount();
+  });
+
+  it('delegates a certified full Exit and every protective cancellation to one durable write', async () => {
+    const E = T0 + 60_000;
+    const initial = protectedSession('long', ['stop_loss', 'take_profit'], 2);
+    const h = await mountManualExit(initial, [{ t: T0, o: 100, h: 100, l: 100, c: 100, v: 1 }]);
+    await h.setSnapshot({ nowUtcMs: E });
+
+    await act(async () => { await h.state().exit(); });
+
+    expect(h.repository.certifiedExitCalls).toHaveLength(1);
+    expect(h.repository.protectiveTriggerCalls).toHaveLength(0);
+    const durable = h.repository.sessions[0];
+    expect(durable.actions.filter((candidate) => candidate.kind === 'exit')).toHaveLength(1);
+    expect(workingProtectiveOrders(durable.protectionEvents)).toHaveLength(0);
+    expect(durable.protectionEvents.filter((event) => event.kind === 'CANCELLED')).toHaveLength(2);
+    expect(durable.cursorUtcMs).toBe(E);
+    expect(durable.conditionalOrderFrontierUtcMs).toBe(E);
+    await h.unmount();
+  });
+
+  it('uses direct certification at E == F for a full Exit without opening the reader', async () => {
+    const E = T0 + 60_000;
+    const base = protectedSession('long', ['stop_loss'], 2);
+    const initial = { ...base, cursorUtcMs: E, conditionalOrderFrontierUtcMs: E };
+    const openReader = vi.fn(async () => barReader([{ t: T0, o: 100, h: 100, l: 100, c: 100, v: 1 }]));
+    const h = await mountController([initial], new RepositoryStub([initial]), openReader);
+    await select(h);
+
+    await act(async () => { await h.state().exit(); });
+
+    expect(openReader).not.toHaveBeenCalled();
+    expect(h.repository.certifiedExitCalls).toHaveLength(1);
+    expect(h.repository.certifiedExitCalls[0].command.certification).toBeNull();
+    expect(h.repository.sessions[0].cursorUtcMs).toBe(E);
+    expect(h.repository.sessions[0].conditionalOrderFrontierUtcMs).toBe(E);
+    expect(workingProtectiveOrders(h.repository.sessions[0].protectionEvents)).toHaveLength(0);
+    await h.unmount();
+  });
+
+  for (const landed of [true, false]) {
+    it(`retries outcome_unknown with the identical certified command when ${landed ? 'landed' : 'not landed'}`, async () => {
+      const E = T0 + 60_000;
+      const initial = protectedSession('long', ['stop_loss'], 2);
+      const repository = new RepositoryStub([initial]);
+      let first = true;
+      if (landed) {
+        repository.certifiedExitHook = (command) => {
+          if (!first) return;
+          first = false;
+          repository.replace(appendCertifiedManualExit(repository.sessions[0], command, ISO));
+        };
+      }
+      repository.certifiedExitQueue = [Promise.resolve({ ok: false, code: 'outcome_unknown', message: 'outcome_unknown' })];
+      const h = await mountController([initial], repository,
+        async () => barReader([{ t: T0, o: 100, h: 100, l: 100, c: 100, v: 1 }]));
+      await select(h); await h.setSnapshot({ nowUtcMs: E });
+
+      await act(async () => { await h.state().exit(1); });
+
+      expect(repository.certifiedExitCalls).toHaveLength(2);
+      expect(repository.certifiedExitRawCommands[1]).toBe(repository.certifiedExitRawCommands[0]);
+      expect(repository.certifiedExitRawCommands[1].certification)
+        .toBe(repository.certifiedExitRawCommands[0].certification);
+      expect(repository.sessions[0].actions.filter((candidate) => candidate.kind === 'exit')).toHaveLength(1);
+      expect(repository.sessions[0].revision).toBe(initial.revision + 1);
+      await h.unmount();
+    });
+  }
+
+  it('reclassifies protected to unprotected once and then uses ordinary appendAction', async () => {
+    const E = T0 + 60_000;
+    const initial = protectedSession('long', ['stop_loss'], 2);
+    const repository = new RepositoryStub([initial]);
+    repository.certifiedExitHook = () => {
+      repository.certifiedExitHook = undefined;
+      repository.replace(appendProtectiveOrderCancelled(repository.sessions[0],
+        { protectiveOrderId: STOP_ID, tradeId: TID },
+        { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, ISO));
+    };
+    const h = await mountController([initial], repository,
+      async () => barReader([{ t: T0, o: 100, h: 100, l: 100, c: 100, v: 1 }]));
+    await select(h); await h.setSnapshot({ nowUtcMs: E });
+
+    await act(async () => { await h.state().exit(1); });
+
+    expect(repository.certifiedExitCalls).toHaveLength(1);
+    expect(repository.appendCalls).toHaveLength(1);
+    expect(repository.appendCalls[0].action.actionId)
+      .not.toBe(repository.certifiedExitCalls[0].command.actionId);
+    expect(repository.sessions[0].actions.filter((candidate) => candidate.kind === 'exit')).toHaveLength(1);
+    expect(h.state().safetyBlocked).toBe(false);
+    await h.unmount();
+  });
+
+  it('rescans from a fresh advanced frontier below E and discards the stale capability', async () => {
+    const E = T0 + 180_000;
+    const F2 = T0 + 60_000;
+    const initial = protectedSession('long', ['stop_loss'], 2);
+    const repository = new RepositoryStub([initial]);
+    repository.certifiedExitHook = () => {
+      repository.certifiedExitHook = undefined;
+      const current = repository.sessions[0];
+      repository.replace({ ...current, conditionalOrderFrontierUtcMs: F2,
+        revision: current.revision + 1, updatedAt: ISO });
+    };
+    const reader = barReader([
+      { t: T0, o: 100, h: 100, l: 100, c: 100, v: 1 },
+      { t: F2, o: 100, h: 100, l: 100, c: 100, v: 1 },
+      { t: T0 + 120_000, o: 100, h: 100, l: 100, c: 100, v: 1 },
+    ]);
+    const h = await mountController([initial], repository, async () => reader);
+    await select(h); await h.setSnapshot({ nowUtcMs: E });
+
+    await act(async () => { await h.state().exit(1); });
+
+    expect(repository.certifiedExitCalls).toHaveLength(2);
+    expect(reader.reads).toHaveLength(2);
+    expect(reader.reads.map((read) => read.fromUtcMs)).toEqual([
+      T0 - 60_000 + 1, F2 - 60_000 + 1,
+    ]);
+    expect(repository.certifiedExitRawCommands[1].certification)
+      .not.toBe(repository.certifiedExitRawCommands[0].certification);
+    expect(repository.certifiedExitCalls[1].expectedRevision).toBe(initial.revision + 1);
+    expect(repository.sessions[0].conditionalOrderFrontierUtcMs).toBe(E);
+    await h.unmount();
+  });
+
+  it('reclassifies an advanced frontier covering E onto the direct path without rescanning or lowering F', async () => {
+    const E = T0 + 180_000;
+    const F2 = E + 60_000;
+    const initial = protectedSession('long', ['stop_loss'], 2);
+    const repository = new RepositoryStub([initial]);
+    repository.certifiedExitHook = () => {
+      repository.certifiedExitHook = undefined;
+      const current = repository.sessions[0];
+      repository.replace({ ...current, conditionalOrderFrontierUtcMs: F2,
+        revision: current.revision + 1, updatedAt: ISO });
+    };
+    const reader = barReader([
+      { t: T0, o: 100, h: 100, l: 100, c: 100, v: 1 },
+      { t: T0 + 120_000, o: 100, h: 100, l: 100, c: 100, v: 1 },
+    ]);
+    const h = await mountController([initial], repository, async () => reader);
+    await select(h); await h.setSnapshot({ nowUtcMs: E });
+
+    await act(async () => { await h.state().exit(1); });
+
+    expect(reader.reads).toHaveLength(1);
+    expect(repository.certifiedExitCalls).toHaveLength(2);
+    expect(repository.certifiedExitRawCommands[0].certification).toBeDefined();
+    expect(repository.certifiedExitRawCommands[1].certification).toBeNull();
+    expect(repository.certifiedExitRawCommands[1].actionId)
+      .not.toBe(repository.certifiedExitRawCommands[0].actionId);
+    expect(repository.sessions[0].conditionalOrderFrontierUtcMs).toBe(F2);
+    await h.unmount();
+  });
+
+  it('reclassifies a quantity change, rescans Q2 truth, and never retargets the stale Q1 command', async () => {
+    const E = T0 + 180_000;
+    const initial = protectedSession('long', ['stop_loss'], 3);
+    const repository = new RepositoryStub([initial]);
+    repository.certifiedExitHook = () => {
+      repository.certifiedExitHook = undefined;
+      repository.replace(appendConcurrentPartialExit(repository.sessions[0],
+        'cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd'));
+    };
+    const reader = barReader([{ t: T0, o: 100, h: 100, l: 100, c: 100, v: 1 }]);
+    const h = await mountController([initial], repository, async () => reader);
+    await select(h); await h.setSnapshot({ nowUtcMs: E });
+
+    await act(async () => { await h.state().exit(1); });
+
+    expect(reader.reads).toHaveLength(2);
+    expect(repository.certifiedExitCalls).toHaveLength(2);
+    expect(repository.certifiedExitCalls.map((call) => call.command.expectedRemainingQuantity)).toEqual([3, 2]);
+    expect(repository.certifiedExitRawCommands[1].actionId)
+      .not.toBe(repository.certifiedExitRawCommands[0].actionId);
+    expect(repository.certifiedExitRawCommands[1].certification)
+      .not.toBe(repository.certifiedExitRawCommands[0].certification);
+    expect(repository.sessions[0].actions.filter((candidate) => candidate.kind === 'exit')).toHaveLength(2);
+    await h.unmount();
+  });
+
+  it('reclassifies a trigger after Q1 changes and executes only a fresh Q2 protective command', async () => {
+    const E = T0 + 180_000;
+    const initial = protectedSession('long', ['stop_loss'], 3);
+    const repository = new RepositoryStub([initial]);
+    repository.protectiveTriggerHook = () => {
+      repository.protectiveTriggerHook = undefined;
+      repository.replace(appendConcurrentPartialExit(repository.sessions[0],
+        'dededede-dede-4ede-8ede-dededededede'));
+    };
+    const reader = barReader([protectiveTriggerBar('long', 'stop_loss')]);
+    const h = await mountController([initial], repository, async () => reader);
+    await select(h); await h.setSnapshot({ nowUtcMs: E });
+
+    await act(async () => { await h.state().exit(1); });
+
+    expect(reader.reads).toHaveLength(2);
+    expect(repository.protectiveTriggerCalls).toHaveLength(2);
+    expect(repository.protectiveTriggerCalls.map((call) => call.command.expectedRemainingQuantity)).toEqual([3, 2]);
+    expect(repository.protectiveTriggerRawCommands[1]).not.toBe(repository.protectiveTriggerRawCommands[0]);
+    expect(repository.protectiveTriggerRawCommands[1].actionId)
+      .not.toBe(repository.protectiveTriggerRawCommands[0].actionId);
+    expect(repository.certifiedExitCalls).toHaveLength(0);
+    expect(repository.sessions[0].cursorUtcMs).toBe(TRIGGER_UTC_MS);
+    await h.unmount();
+  });
+
+  it('reclassifies a changed sibling identity and never retargets the stale trigger command', async () => {
+    const E = T0 + 180_000;
+    const initial = protectedSession('long', ['stop_loss', 'take_profit'], 2);
+    const repository = new RepositoryStub([initial]);
+    repository.protectiveTriggerHook = () => {
+      repository.protectiveTriggerHook = undefined;
+      const cancelled = appendProtectiveOrderCancelled(repository.sessions[0],
+        { protectiveOrderId: TAKE_ID, tradeId: TID },
+        { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, ISO);
+      repository.replace(appendProtectiveOrderCreated(cancelled, {
+        protectiveOrderId: NEW_TAKE_ID, tradeId: TID, type: 'take_profit', price: 102,
+        capturedReferencePrice: 100,
+      }, { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, ISO));
+    };
+    const reader = barReader([protectiveTriggerBar('long', 'stop_loss')]);
+    const h = await mountController([initial], repository, async () => reader);
+    await select(h); await h.setSnapshot({ nowUtcMs: E });
+
+    await act(async () => { await h.state().exit(1); });
+
+    expect(reader.reads).toHaveLength(2);
+    expect(repository.protectiveTriggerCalls).toHaveLength(2);
+    expect(repository.protectiveTriggerCalls.map((call) =>
+      call.command.expectedSiblingProtectiveOrderId)).toEqual([TAKE_ID, NEW_TAKE_ID]);
+    expect(repository.protectiveTriggerRawCommands[1]).not.toBe(repository.protectiveTriggerRawCommands[0]);
+    expect(repository.protectiveTriggerRawCommands[1].actionId)
+      .not.toBe(repository.protectiveTriggerRawCommands[0].actionId);
+    expect(repository.certifiedExitCalls).toHaveLength(0);
+    expect(repository.appendCalls).toHaveLength(0);
+    expect(repository.sessions[0].cursorUtcMs).toBe(TRIGGER_UTC_MS);
+    await h.unmount();
+  });
+
+  it('rejects an old-set certificate, rescans the replacement protective identity, and applies only the new set', async () => {
+    const E = T0 + 180_000;
+    const initial = protectedSession('long', ['stop_loss'], 2);
+    const repository = new RepositoryStub([initial]);
+    repository.certifiedExitHook = () => {
+      repository.certifiedExitHook = undefined;
+      const cancelled = appendProtectiveOrderCancelled(repository.sessions[0],
+        { protectiveOrderId: STOP_ID, tradeId: TID },
+        { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, ISO);
+      repository.replace(appendProtectiveOrderCreated(cancelled, {
+        protectiveOrderId: NEW_STOP_ID, tradeId: TID, type: 'stop_loss', price: 98,
+        capturedReferencePrice: 100,
+      }, { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, ISO));
+    };
+    const reader = barReader([{ t: T0, o: 100, h: 100, l: 100, c: 100, v: 1 }]);
+    const h = await mountController([initial], repository, async () => reader);
+    await select(h); await h.setSnapshot({ nowUtcMs: E });
+
+    await act(async () => { await h.state().exit(1); });
+
+    expect(reader.reads).toHaveLength(2);
+    expect(repository.certifiedExitCalls).toHaveLength(2);
+    expect(repository.certifiedExitCalls[0].command.expectedWorkingProtectiveOrderIds).toEqual([STOP_ID]);
+    expect(repository.certifiedExitCalls[1].command.expectedWorkingProtectiveOrderIds).toEqual([NEW_STOP_ID]);
+    expect(repository.certifiedExitRawCommands[1].certification)
+      .not.toBe(repository.certifiedExitRawCommands[0].certification);
+    expect(workingProtectiveOrders(repository.sessions[0].protectionEvents)
+      .map((order) => order.protectiveOrderId)).toEqual([NEW_STOP_ID]);
+    await h.unmount();
+  });
+
+  it('retries an unchanged ambiguous trigger command exactly and performs one real protective write', async () => {
+    const E = T0 + 180_000;
+    const initial = protectedSession('long', ['stop_loss'], 2);
+    const repository = new RepositoryStub([initial]);
+    repository.protectiveTriggerQueue = [
+      Promise.resolve({ ok: false, code: 'outcome_unknown', message: 'outcome_unknown' }),
+    ];
+    const reader = barReader([protectiveTriggerBar('long', 'stop_loss')]);
+    const h = await mountController([initial], repository, async () => reader);
+    await select(h); await h.setSnapshot({ nowUtcMs: E });
+
+    await act(async () => { await h.state().exit(1); });
+
+    expect(repository.protectiveTriggerCalls).toHaveLength(2);
+    expect(repository.protectiveTriggerRawCommands[1]).toBe(repository.protectiveTriggerRawCommands[0]);
+    expect(reader.reads).toHaveLength(1);
+    expect(repository.certifiedExitCalls).toHaveLength(0);
+    expect(repository.appendCalls).toHaveLength(0);
+    expect(repository.sessions[0].actions.filter((candidate) => candidate.kind === 'exit')).toHaveLength(1);
+    expect(repository.sessions[0].cursorUtcMs).toBe(TRIGGER_UTC_MS);
+    await h.unmount();
+  });
+
+  it('reclassifies an ambiguous trigger after its leg is cancelled and uses fresh unprotected truth', async () => {
+    const E = T0 + 180_000;
+    const initial = protectedSession('long', ['stop_loss'], 2);
+    const repository = new RepositoryStub([initial]);
+    repository.protectiveTriggerHook = () => {
+      repository.protectiveTriggerHook = undefined;
+      repository.replace(appendProtectiveOrderCancelled(repository.sessions[0],
+        { protectiveOrderId: STOP_ID, tradeId: TID },
+        { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, ISO));
+    };
+    repository.protectiveTriggerQueue = [
+      Promise.resolve({ ok: false, code: 'outcome_unknown', message: 'outcome_unknown' }),
+    ];
+    const reader = barReader([protectiveTriggerBar('long', 'stop_loss')]);
+    const h = await mountController([initial], repository, async () => reader);
+    await select(h); await h.setSnapshot({ nowUtcMs: E });
+
+    await act(async () => { await h.state().exit(1); });
+
+    expect(repository.protectiveTriggerCalls).toHaveLength(2);
+    expect(repository.protectiveTriggerRawCommands[1]).toBe(repository.protectiveTriggerRawCommands[0]);
+    expect(repository.appendCalls).toHaveLength(1);
+    expect(repository.certifiedExitCalls).toHaveLength(0);
+    expect(reader.reads).toHaveLength(1);
+    expect(repository.sessions[0].actions.filter((candidate) => candidate.kind === 'exit')).toHaveLength(1);
+    expect(h.state().safetyBlocked).toBe(false);
+    await h.unmount();
+  });
+
+  it('discards an ambiguous stale manual capability, then stops on the next semantic conflict', async () => {
+    const E = T0 + 180_000;
+    const initial = protectedSession('long', ['stop_loss'], 3);
+    const repository = new RepositoryStub([initial]);
+    let call = 0;
+    repository.certifiedExitHook = () => {
+      call += 1;
+      if (call === 1) {
+        repository.replace(appendConcurrentPartialExit(repository.sessions[0],
+          'efefefef-efef-4fef-8fef-efefefefefef'));
+      } else if (call === 3) {
+        const current = repository.sessions[0];
+        repository.replace({ ...current, revision: current.revision + 1, updatedAt: ISO });
+      }
+    };
+    repository.certifiedExitQueue = [
+      Promise.resolve({ ok: false, code: 'outcome_unknown', message: 'outcome_unknown' }),
+    ];
+    const reader = barReader([{ t: T0, o: 100, h: 100, l: 100, c: 100, v: 1 }]);
+    const h = await mountController([initial], repository, async () => reader);
+    await select(h); await h.setSnapshot({ nowUtcMs: E });
+
+    await act(async () => { await h.state().exit(1); });
+
+    expect(repository.certifiedExitCalls).toHaveLength(3);
+    expect(repository.certifiedExitRawCommands[1]).toBe(repository.certifiedExitRawCommands[0]);
+    expect(repository.certifiedExitRawCommands[2]).not.toBe(repository.certifiedExitRawCommands[0]);
+    expect(repository.certifiedExitRawCommands[2].certification)
+      .not.toBe(repository.certifiedExitRawCommands[0].certification);
+    expect(reader.reads).toHaveLength(2);
+    expect(repository.sessions[0].actions.filter((candidate) => candidate.kind === 'exit')).toHaveLength(1);
+    expect(h.state().safetyBlocked).toBe(true);
+    await h.unmount();
+  });
+
+  it('permits only one protected semantic reclassification and fails safely on the second conflict', async () => {
+    const E = T0 + 60_000;
+    const initial = protectedSession('long', ['stop_loss'], 2);
+    const repository = new RepositoryStub([initial]);
+    repository.certifiedExitQueue = [
+      Promise.resolve({ ok: false, code: 'stale_revision', message: 'stale_revision' }),
+      Promise.resolve({ ok: false, code: 'stale_revision', message: 'stale_revision' }),
+    ];
+    const reader = barReader([{ t: T0, o: 100, h: 100, l: 100, c: 100, v: 1 }]);
+    const h = await mountController([initial], repository, async () => reader);
+    await select(h); await h.setSnapshot({ nowUtcMs: E });
+
+    await act(async () => { await h.state().exit(1); });
+
+    expect(repository.certifiedExitCalls).toHaveLength(2);
+    expect(reader.reads).toHaveLength(2);
+    expect(repository.sessions[0].actions.filter((candidate) => candidate.kind === 'exit')).toHaveLength(0);
+    expect(h.state().safetyBlocked).toBe(true);
+    await h.unmount();
+  });
+
+  it('fails closed when the protective scan fails and never falls back to generic Exit', async () => {
+    const E = T0 + 60_000;
+    const initial = protectedSession('long', ['stop_loss'], 2);
+    const reader = barReader([{ t: T0, o: 100, h: 100, l: 100, c: 100, v: 1 }], true);
+    const h = await mountController([initial], new RepositoryStub([initial]), async () => reader);
+    await select(h); await h.setSnapshot({ nowUtcMs: E });
+
+    await act(async () => { await h.state().exit(1); });
+
+    expect(h.repository.certifiedExitCalls).toHaveLength(0);
+    expect(h.repository.protectiveTriggerCalls).toHaveLength(0);
+    expect(h.repository.appendCalls).toHaveLength(0);
+    expect(h.repository.sessions[0].cursorUtcMs).toBe(T0);
+    expect(h.state().safetyBlocked).toBe(true);
+    await h.unmount();
+  });
+
+  it('rejects a non-certifying no_trigger result without fabricating frontier authority or falling back', async () => {
+    const E = T0 + 60_000;
+    const initial = protectedSession('long', ['stop_loss'], 2);
+    const scan = vi.spyOn(protectiveOrderResolver, 'scanProtectiveOrdersForward')
+      .mockResolvedValueOnce({ kind: 'no_trigger' });
+    const reader = barReader([{ t: T0, o: 100, h: 100, l: 100, c: 100, v: 1 }]);
+    const h = await mountController([initial], new RepositoryStub([initial]), async () => reader);
+    await select(h); await h.setSnapshot({ nowUtcMs: E });
+
+    await act(async () => { await h.state().exit(1); });
+
+    expect(scan).toHaveBeenCalledTimes(1);
+    expect(h.repository.certifiedExitCalls).toHaveLength(0);
+    expect(h.repository.protectiveTriggerCalls).toHaveLength(0);
+    expect(h.repository.appendCalls).toHaveLength(0);
+    expect(h.repository.sessions[0].conditionalOrderFrontierUtcMs).toBe(T0);
+    expect(h.repository.sessions[0].actions.filter((candidate) => candidate.kind === 'exit')).toHaveLength(0);
+    expect(h.state().safetyBlocked).toBe(true);
+    scan.mockRestore();
+    await h.unmount();
+  });
+
+  it('fails closed when protective availability changes during the scan', async () => {
+    const E = T0 + 60_000;
+    const initial = protectedSession('long', ['stop_loss'], 2);
+    let availabilityCall = 0;
+    const reader: HistoricalBarReader = {
+      async getLocalAvailability() {
+        availabilityCall += 1;
+        return {
+          available: true as const,
+          observedFirstUtcMs: T0,
+          observedLastUtcMs: availabilityCall === 1 ? T0 : T0 + 60_000,
+          observedDays: ['2023-11-14'],
+        };
+      },
+      async readBars() { return productionRead([]); },
+    };
+    const h = await mountController([initial], new RepositoryStub([initial]), async () => reader);
+    await select(h); await h.setSnapshot({ nowUtcMs: E });
+
+    await act(async () => { await h.state().exit(1); });
+
+    expect(availabilityCall).toBe(2);
+    expect(h.repository.certifiedExitCalls).toHaveLength(0);
+    expect(h.repository.protectiveTriggerCalls).toHaveLength(0);
+    expect(h.repository.appendCalls).toHaveLength(0);
+    expect(h.repository.sessions[0].conditionalOrderFrontierUtcMs).toBe(T0);
+    expect(h.state().safetyBlocked).toBe(true);
+    await h.unmount();
+  });
+
+  it('recovers an ambiguous landed trigger without writing the superseded manual Exit', async () => {
+    const E = T0 + 180_000;
+    const initial = protectedSession('long', ['stop_loss'], 2);
+    const repository = new RepositoryStub([initial]);
+    let first = true;
+    repository.protectiveTriggerHook = (command) => {
+      if (!first) return;
+      first = false;
+      repository.replace(appendProtectiveTrigger(repository.sessions[0], command, ISO));
+    };
+    repository.protectiveTriggerQueue = [
+      Promise.resolve({ ok: false, code: 'outcome_unknown', message: 'outcome_unknown' }),
+    ];
+    const bar = protectiveTriggerBar('long', 'stop_loss');
+    const h = await mountController([initial], repository, async () => barReader([bar]));
+    await select(h); await h.setSnapshot({ nowUtcMs: E });
+
+    await act(async () => { await h.state().exit(1); });
+
+    expect(repository.protectiveTriggerCalls).toHaveLength(2);
+    expect(repository.protectiveTriggerRawCommands[1]).toBe(repository.protectiveTriggerRawCommands[0]);
+    expect(repository.certifiedExitCalls).toHaveLength(0);
+    expect(repository.appendCalls).toHaveLength(0);
+    expect(repository.sessions[0].actions.filter((candidate) => candidate.kind === 'exit')).toHaveLength(1);
+    expect(repository.sessions[0].cursorUtcMs).toBe(TRIGGER_UTC_MS);
+    await h.unmount();
+  });
+
+  it('adopts a concurrent protective close at T and does not retry the stale trigger or manual Exit', async () => {
+    const E = T0 + 180_000;
+    const initial = protectedSession('long', ['stop_loss'], 2);
+    const repository = new RepositoryStub([initial]);
+    repository.protectiveTriggerHook = (command) => {
+      repository.protectiveTriggerHook = undefined;
+      repository.replace(appendProtectiveTrigger(repository.sessions[0], {
+        ...command,
+        actionId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+        clientCreatedAt: ISO,
+      }, ISO));
+    };
+    const h = await mountController([initial], repository,
+      async () => barReader([protectiveTriggerBar('long', 'stop_loss')]));
+    await select(h); await h.setSnapshot({ nowUtcMs: E });
+
+    await act(async () => { await h.state().exit(1); });
+
+    expect(repository.protectiveTriggerCalls).toHaveLength(1);
+    expect(repository.certifiedExitCalls).toHaveLength(0);
+    expect(repository.appendCalls).toHaveLength(0);
+    expect(repository.sessions[0].actions.filter((candidate) => candidate.kind === 'exit')).toHaveLength(1);
+    expect(h.state().activeSession?.cursorUtcMs).toBe(TRIGGER_UTC_MS);
+    expect(h.runtime.getSnapshot().nowUtcMs).toBe(TRIGGER_UTC_MS);
+    expect(h.state().safetyBlocked).toBe(false);
+    await h.unmount();
+  });
+
+  it('uses a distinct automatic trigger identity and persists no manual action identity', async () => {
+    const MANUAL_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const AUTOMATIC_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const E = T0 + 180_000;
+    const initial = protectedSession('long', ['stop_loss'], 2);
+    const h = await mountManualExit(initial, [protectiveTriggerBar('long', 'stop_loss')]);
+    await h.setSnapshot({ nowUtcMs: E });
+    const uuid = vi.spyOn(globalThis.crypto, 'randomUUID')
+      .mockReturnValueOnce(MANUAL_ID).mockReturnValueOnce(AUTOMATIC_ID);
+
+    await act(async () => { await h.state().exit(1); });
+
+    expect(h.repository.protectiveTriggerCalls[0].command.actionId).toBe(AUTOMATIC_ID);
+    expect(h.repository.sessions[0].actions.some((candidate) => candidate.actionId === MANUAL_ID)).toBe(false);
+    expect(h.repository.sessions[0].actions.some((candidate) => candidate.actionId === AUTOMATIC_ID)).toBe(true);
+    uuid.mockRestore();
+    await h.unmount();
+  });
+
+  it('re-establishes the production runtime at T and never checkpoints the superseded E', async () => {
+    const E = T0 + 180_000;
+    const initial = { ...protectedSession('long', ['stop_loss'], 2), cursorUtcMs: E };
+    const repository = new RepositoryStub([initial]);
+    const bars = [
+      protectiveTriggerBar('long', 'stop_loss'),
+      { t: T0 + 60_000, o: 100, h: 100, l: 100, c: 100, v: 1 },
+      { t: T0 + 120_000, o: 100, h: 100, l: 100, c: 100, v: 1 },
+    ];
+    const h = await mountProductionController(
+      initial, repository, undefined, barReader(bars),
+    );
+    await h.select();
+
+    await act(async () => { await h.state().exit(1); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(REPLAY_CHECKPOINT_INTERVAL_MS); });
+
+    expect(repository.protectiveTriggerCalls).toHaveLength(1);
+    expect(h.runtime.getSnapshot().nowUtcMs).toBe(TRIGGER_UTC_MS);
+    expect(repository.saveCalls.some((call) => call.progress.cursorUtcMs === E)).toBe(false);
+    expect(repository.sessions[0].cursorUtcMs).toBe(TRIGGER_UTC_MS);
+    expect(repository.certifiedExitCalls).toHaveLength(0);
+    expect(repository.appendCalls).toHaveLength(0);
+    await h.unmount();
+  });
+
+  it('does not activate protected Scale-In orchestration', async () => {
+    const initial = protectedSession();
+    const openReader = vi.fn(async () => barReader([{ t: T0, o: 100, h: 100, l: 100, c: 100, v: 1 }]));
+    const h = await mountController([initial], new RepositoryStub([initial]), openReader);
+    await select(h);
+
+    await act(async () => { await h.state().enter('long', 1, null); });
+
+    expect(h.repository.appendCalls).toHaveLength(1);
+    expect(h.repository.certifiedExitCalls).toHaveLength(0);
+    expect(h.repository.protectiveTriggerCalls).toHaveLength(0);
+    expect(openReader).not.toHaveBeenCalled();
+    expect(h.state().safetyBlocked).toBe(true);
     await h.unmount();
   });
 });
@@ -4163,9 +4909,7 @@ describe('B2e-d remediation — Entry and Complete reconcile against fresh durab
     await h.unmount();
   });
 
-  it('leaves Exit untouched by the fresh-read reconciliation', async () => {
-    // Exit stays legal with an order working, so it must reach the repository
-    // exactly as before — the remediation is scoped to Entry-producing paths.
+  it('keeps an unprotected Exit on the ordinary append path after fresh classification', async () => {
     const open = openSession();
     const repository = new RepositoryStub([open]);
     const h = await mountController([open], repository);
@@ -4174,8 +4918,7 @@ describe('B2e-d remediation — Entry and Complete reconcile against fresh durab
     await act(async () => { await h.state().exit(1); });
     expect(repository.appendCalls).toHaveLength(1);
     expect(repository.appendCalls[0].action.kind).toBe('exit');
-    // Not one extra durable read was introduced on the Exit path.
-    expect(repository.listCalls).toBe(listsBefore);
+    expect(repository.listCalls).toBe(listsBefore + 1);
     expect(h.state().safetyBlocked).toBe(false);
     await h.unmount();
   });
@@ -4538,9 +5281,7 @@ describe('B2e-d remediation — post-read/pre-write pending-order race', () => {
     await h.unmount();
   });
 
-  it('leaves Exit on the released fail-safe, with no recovery read at all', async () => {
-    // Exit is not an Entry-producing path and is deliberately untouched: no
-    // extra durable read, no reclassification, no soft convergence.
+  it('keeps an unrelated generic Exit stale race on the released fail-safe', async () => {
     const open = p3Open(2, null);
     const { h, repository } = await mountSelected(open);
     const listsBefore = repository.listCalls;
@@ -4549,7 +5290,9 @@ describe('B2e-d remediation — post-read/pre-write pending-order race', () => {
     await act(async () => { await h.state().exit(1); });
 
     expect(repository.appendCalls).toHaveLength(1);
-    expect(repository.listCalls).toBe(listsBefore);
+    // One fresh classification read, then one bounded read proving the stale
+    // result was not the specific generic -> protected escalation.
+    expect(repository.listCalls).toBe(listsBefore + 2);
     expect(h.state().safetyBlocked).toBe(true);
     await h.unmount();
   });

@@ -14,9 +14,10 @@ import {
 import { findLatestCanonicalClose, scanPendingOrderForward } from '@services/pendingOrderResolver.js';
 import { scanProtectiveOrdersForward } from '@services/protectiveOrderResolver.js';
 import {
-  createBacktestSessionRepository, type BacktestPendingFillFailureCode, type BacktestProtectiveOrderCommands,
+  createBacktestSessionRepository, type BacktestCertifiedManualExitCommands,
+  type BacktestPendingFillFailureCode, type BacktestProtectiveOrderCommands,
   type BacktestProtectiveTriggerFailureCode,
-  type BacktestPendingOrderCommands, type BacktestSessionRepository,
+  type BacktestPendingOrderCommands, type BacktestSessionRepository, type CertifiedManualExitRequest,
 } from '@services/backtestSessionRepository.js';
 import type { ForwardResolution, ReplayRuntime } from '@services/replayRuntime.js';
 import type { HistoricalBarReader } from '@services/historicalBarReader.js';
@@ -65,6 +66,11 @@ type PendingFillCommit =
 /** What ONE protective-trigger command attempt sequence established. */
 type ProtectiveTriggerCommit =
   | { kind: 'committed'; session: BacktestSession; decisionUtcMs: number }
+  | { kind: 'reclassify'; session: BacktestSession }
+  | { kind: 'abandoned' };
+
+type CertifiedManualExitCommit =
+  | { kind: 'committed'; session: BacktestSession }
   | { kind: 'reclassify'; session: BacktestSession }
   | { kind: 'abandoned' };
 
@@ -328,7 +334,8 @@ export interface ReplaySessionsDependencies {
    * the intersection is named explicitly. Only `appendPendingFill` is consumed:
    * B2e-c3 exposes no place or cancel command.
    */
-  repository?: BacktestSessionRepository & BacktestPendingOrderCommands & BacktestProtectiveOrderCommands;
+  repository?: BacktestSessionRepository & BacktestPendingOrderCommands & BacktestProtectiveOrderCommands
+    & BacktestCertifiedManualExitCommands;
   /** The composition's memoized canonical reader. Absent means no scan is possible. */
   openReader?: () => Promise<HistoricalBarReader>;
 }
@@ -598,6 +605,42 @@ export function useReplaySessions(
       // A fresh durable read converted the failed candidate into an ordinary
       // semantic race. It must not poison the local mutation queue as though a
       // write had failed; the shared classifier now owns the refreshed truth.
+      mutationTail.current = Promise.resolve(true);
+      return { kind: 'reclassify', session: refreshed };
+    }
+    return { kind: 'abandoned' };
+  }, [hardFail]);
+
+  /** Commit one already-classified protected manual Exit without rebasing it. */
+  const commitCertifiedManualExit = useCallback(async (
+    base: BacktestSession,
+    command: CertifiedManualExitRequest,
+    isCurrent: () => boolean,
+  ): Promise<CertifiedManualExitCommit> => {
+    const repositoryNow = repositoryRef.current;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const operation = repositoryNow.certifiedManualExit(
+        base.sessionId, base.revision, command, new Date().toISOString(),
+      );
+      mutationTail.current = operation.then((result) => result.ok, () => false);
+      const result = await operation;
+      if (!isCurrent()) return { kind: 'abandoned' };
+      if (result.ok) {
+        const exit = result.value.actions.find((action) => action.actionId === command.actionId);
+        if (exit?.kind !== 'exit' || exit.fill.decisionUtcMs !== command.decisionUtcMs) {
+          hardFail('corrupt'); return { kind: 'abandoned' };
+        }
+        return { kind: 'committed', session: result.value };
+      }
+      if (result.code === 'outcome_unknown' && attempt === 0) continue;
+      const reclassifiable = result.code === 'stale_revision'
+        || result.code === 'invalid_protection' || result.code === 'invalid_action';
+      if (!reclassifiable) { hardFail(result.code); return { kind: 'abandoned' }; }
+      const listed = await repositoryNow.listSessions();
+      if (!isCurrent()) return { kind: 'abandoned' };
+      if (!listed.ok) { hardFail(listed.code); return { kind: 'abandoned' }; }
+      const refreshed = listed.value.find((item) => item.sessionId === base.sessionId);
+      if (refreshed === undefined) { hardFail('not_found'); return { kind: 'abandoned' }; }
       mutationTail.current = Promise.resolve(true);
       return { kind: 'reclassify', session: refreshed };
     }
@@ -1116,6 +1159,9 @@ export function useReplaySessions(
     }
     const capture = runtime.beginExecutionCommand(sessionAtClick.series);
     if (!capture.ok) { setError(`Execution unavailable: ${capture.reason}.`); return Promise.resolve(); }
+    if (capture.fill.basis !== 'revealed_1m_close') {
+      runtime.releaseCanonicalCommand(); runtime.pause(); hardFail('corrupt'); return Promise.resolve();
+    }
     if (intent.kind === 'entry' && !validateInitialStop(
       sessionAtClick.series.root, intent.side, capture.fill.price, intent.initialStopPrice,
     )) {
@@ -1203,16 +1249,164 @@ export function useReplaySessions(
         }
         latest = fresh;
       }
+      const finish = (session: BacktestSession) => {
+        setPending(false); adopt(session); runtime.releaseCanonicalCommand(); runtime.pause();
+      };
+      const finishAtDurableCursor = async (session: BacktestSession): Promise<void> => {
+        // A trigger may have won at T < E. Suppress checkpoint publication while
+        // the runtime is re-established at durable T; otherwise the still-visible
+        // E snapshot could race the ordinary checkpoint effect and overwrite T.
+        setSafetyBlocked(true);
+        runtime.releaseCanonicalCommand(); runtime.pause();
+        const resumed = await runtime.resumeSession(session.series, session.cursorUtcMs);
+        cancelPendingCheckpoint();
+        if (!isCurrent()) return;
+        if (!resumed || !sameSessionSeries(runtime.getSnapshot().series, session.series)) {
+          setPending(false); adopt(session); hardFail('invalid_session'); return;
+        }
+        runtime.setTimeframe(session.displayTimeframe); runtime.setSpeed(session.speed); runtime.pause();
+        adopt(session); setPending(false); setSafetyBlocked(false); runtime.setSessionSafetyBlock(false);
+      };
+
+      if (intent.kind === 'exit') {
+        // Manual Exit is classified from fresh durable truth, never the render
+        // snapshot. E, its fill, quantity and first semantic identity remain the
+        // values captured above while repository and resolver work completes.
+        const listed = await repository.listSessions();
+        if (!isCurrent()) { abandon(); return; }
+        if (!listed.ok) { setPending(false); hardFail(listed.code); return; }
+        const fresh = listed.value.find((item) => item.sessionId === commandSessionId);
+        if (fresh === undefined) { setPending(false); hardFail('not_found'); return; }
+        latest = fresh; adopt(fresh);
+
+        const classifyExit = async (session: BacktestSession, semanticAttempt: number): Promise<void> => {
+          if (!isCurrent()) { abandon(); return; }
+          if (!validateBacktestSession(session)) { setPending(false); hardFail('corrupt'); return; }
+          if (!sameSessionSeries(session.series, sessionAtClick.series)) {
+            setPending(false); hardFail('invalid_session'); return;
+          }
+          if (session.status !== 'active') {
+            if (semanticAttempt > 0) { await finishAtDurableCursor(session); return; }
+            setPending(false); hardFail('invalid_session'); return;
+          }
+          adopt(session);
+          const open = projectBacktestSession(session, Number.MAX_SAFE_INTEGER).openAggregate;
+          const pendingOrders = workingPendingOrders(session);
+          const protection = workingProtectiveOrders(session.protectionEvents);
+          const corruptProtection = protection.length > 2
+            || (protection.length > 0 && (open === null || pendingOrders.length > 0
+              || protection.some((order) => order.tradeId !== open.tradeId)));
+          if (corruptProtection) { setPending(false); hardFail('corrupt'); return; }
+          if (open === null) {
+            if (semanticAttempt > 0) { await finishAtDurableCursor(session); return; }
+            setPending(false); hardFail('invalid_action'); return;
+          }
+          if (open.tradeId !== tradeId || intent.quantity > open.remainingQuantity) {
+            setPending(false); hardFail('invalid_action'); return;
+          }
+
+          const roundIdentity = semanticAttempt === 0
+            ? identity : { actionId: crypto.randomUUID(), clientCreatedAt: new Date().toISOString() };
+          if (protection.length === 0) {
+            const action = buildCanonicalReplayAction(session, capturedFill,
+              { ...roundIdentity, tradeId }, intent);
+            const operation = repository.appendAction(
+              session.sessionId, session.revision, action, capturedProgress, new Date().toISOString(),
+            );
+            mutationTail.current = operation.then((result) => result.ok, () => false);
+            const result = await operation;
+            if (!isCurrent()) { abandon(); return; }
+            if (result.ok) { finish(result.value); return; }
+
+            // A stale generic apply is reclassified only when fresh truth proves
+            // the specific no-protection -> protected race. Unrelated stale
+            // actions retain the released fail-safe behavior.
+            if (semanticAttempt < 1 && (result.code === 'protective_certification_required'
+              || result.code === 'stale_revision')) {
+              const relisted = await repository.listSessions();
+              if (!isCurrent()) { abandon(); return; }
+              if (!relisted.ok) { setPending(false); hardFail(relisted.code); return; }
+              const refreshed = relisted.value.find((item) => item.sessionId === commandSessionId);
+              if (refreshed === undefined) { setPending(false); hardFail('not_found'); return; }
+              const refreshedOpen = projectBacktestSession(refreshed, Number.MAX_SAFE_INTEGER).openAggregate;
+              const refreshedProtection = workingProtectiveOrders(refreshed.protectionEvents);
+              if (refreshedOpen !== null && refreshedProtection.length > 0
+                && refreshedProtection.every((order) => order.tradeId === refreshedOpen.tradeId)) {
+                mutationTail.current = Promise.resolve(true);
+                await classifyExit(refreshed, semanticAttempt + 1); return;
+              }
+            }
+            setPending(false); hardFail(result.code, { kind: 'action', action }); return;
+          }
+
+          const frontier = session.conditionalOrderFrontierUtcMs;
+          let certification: CertifiedManualExitRequest['certification'] = null;
+          if (capturedProgress.cursorUtcMs > frontier) {
+            const openReader = openReaderRef.current;
+            if (openReader === null) { setPending(false); hardFail('invalid_protection'); return; }
+            let reader: HistoricalBarReader;
+            try { reader = await openReader(); }
+            catch { setPending(false); hardFail('read_failed'); return; }
+            if (!isCurrent()) { abandon(); return; }
+            const scan = await scanProtectiveOrdersForward(reader, {
+              session,
+              previousCursorUtcMs: frontier,
+              targetCursorUtcMs: capturedProgress.cursorUtcMs,
+            });
+            if (!isCurrent()) { abandon(); return; }
+            if (scan.kind === 'failed') { setPending(false); hardFail('invalid_protection'); return; }
+            if (scan.kind === 'first_trigger') {
+              const commit = await commitProtectiveTrigger(
+                session, { decision: scan.decision, bar: scan.bar }, open,
+                protection.map((order) => order.protectiveOrderId),
+                { displayTimeframe: capturedProgress.displayTimeframe, speed: capturedProgress.speed }, isCurrent,
+              );
+              if (commit.kind === 'abandoned') { setPending(false); return; }
+              if (commit.kind === 'committed') { await finishAtDurableCursor(commit.session); return; }
+              adopt(commit.session);
+              if (semanticAttempt >= 1) { setPending(false); hardFail('stale_revision'); return; }
+              await classifyExit(commit.session, semanticAttempt + 1); return;
+            }
+            if (scan.certification === undefined) {
+              setPending(false); hardFail('invalid_protection'); return;
+            }
+            certification = scan.certification;
+          }
+
+          const command: CertifiedManualExitRequest = {
+            actionId: roundIdentity.actionId,
+            expectedTradeId: open.tradeId,
+            expectedSide: open.side,
+            expectedRemainingQuantity: open.remainingQuantity,
+            exitQuantity: intent.quantity,
+            decisionUtcMs: capturedProgress.cursorUtcMs,
+            fill: capturedFill,
+            clientCreatedAt: roundIdentity.clientCreatedAt,
+            displayTimeframe: capturedProgress.displayTimeframe,
+            speed: capturedProgress.speed,
+            expectedProtectionEventCount: session.protectionEvents.length,
+            expectedWorkingProtectiveOrderIds: protection.map((order) => order.protectiveOrderId),
+            certification,
+          };
+          const commit = await commitCertifiedManualExit(session, command, isCurrent);
+          if (commit.kind === 'abandoned') { setPending(false); return; }
+          if (commit.kind === 'committed') { finish(commit.session); return; }
+          adopt(commit.session);
+          if (semanticAttempt >= 1) { setPending(false); hardFail('stale_revision'); return; }
+          await classifyExit(commit.session, semanticAttempt + 1);
+        };
+
+        await classifyExit(latest, 0);
+        return;
+      }
+
       const action = buildCanonicalReplayAction(latest, capturedFill,
         { ...identity, tradeId }, intent);
       const operation = repository.appendAction(latest.sessionId, latest.revision, action, capturedProgress, new Date().toISOString());
       mutationTail.current = operation.then((result) => result.ok, () => false);
       const result = await operation;
       if (commandGeneration !== ownerGeneration.current) return;
-      if (result.ok) {
-        setPending(false);
-        adopt(result.value); runtime.releaseCanonicalCommand(); runtime.pause(); return;
-      }
+      if (result.ok) { finish(result.value); return; }
       /*
        * B2e-d — the POST-READ / PRE-WRITE remainder of the same race.
        *
@@ -1264,7 +1458,7 @@ export function useReplaySessions(
       setPending(false);
       hardFail(result.code, { kind: 'action', action });
     })();
-  }, [adopt, hardFail, pending, repository, runtime, safetyBlocked, snapshot.nowUtcMs]);
+  }, [adopt, commitCertifiedManualExit, commitProtectiveTrigger, hardFail, pending, repository, runtime, safetyBlocked, snapshot.nowUtcMs]);
 
   const enter = useCallback((side: 'long' | 'short', quantity: number, initialStopPrice: number | null) => execute({ kind: 'entry', side, quantity, initialStopPrice }), [execute]);
   const exit = useCallback((quantity?: number) => execute({ kind: 'exit', quantity }), [execute]);

@@ -3,6 +3,10 @@ import {
   pendingOrderSide, resolvePendingOrderTrigger, validatePendingOrderEvents, workingPendingOrdersAt,
 } from '@calculations/pendingOrder.js';
 import { projectProtectiveOrdersAt, workingProtectiveOrders } from '@calculations/protectiveOrder.js';
+import {
+  isCanonicalProtectiveBar, resolveProtectiveTriggerAtBar,
+  type ProtectiveTriggerDecision,
+} from '@calculations/protectiveResolution.js';
 import { MINUTE_MS, type HistoricalBar } from '@apptypes/marketData.js';
 import {
   PENDING_ORDER_TYPES,
@@ -23,7 +27,8 @@ import {
   type StoredBacktestSessionV4,
 } from '@apptypes/backtestSession.js';
 import {
-  PROTECTIVE_ORDER_TYPES, type ProtectiveOrderCreatedEvent, type ProtectiveOrderEvent, type ProtectiveOrderType,
+  PROTECTIVE_ORDER_TYPES, type ProtectiveOrderCreatedEvent, type ProtectiveOrderEvent,
+  type ProtectiveOrderFilledEvent, type ProtectiveOrderType,
 } from '@apptypes/protectiveOrder.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -53,7 +58,7 @@ const PROTECTIVE_FILLED_KEYS = ['kind', 'protectiveOrderId', 'eventUtcMs', 'acti
 
 export type BacktestDomainFailure =
   | 'invalid_session' | 'invalid_action' | 'invalid_order' | 'invalid_transition' | 'series_mismatch'
-  | 'rewound' | 'completed' | 'position_open' | 'pending_trigger_mismatch'
+  | 'rewound' | 'completed' | 'position_open' | 'pending_trigger_mismatch' | 'protective_trigger_mismatch'
   | 'invalid_protection'
   /** B2e-c4 — placement behind, and cancellation beyond, the certified frontier. */
   | 'behind_frontier' | 'frontier_unresolved';
@@ -89,6 +94,21 @@ export interface ProtectiveOrderCreation {
 export interface ProtectiveOrderCancellation {
   protectiveOrderId: string;
   tradeId: string;
+}
+
+/** Stable scanner evidence and identity for one durable automatic Exit-All. */
+export interface ProtectiveTrigger {
+  protectiveOrderId: string;
+  expectedTradeId: string;
+  expectedSide: 'long' | 'short';
+  expectedRemainingQuantity: number;
+  expectedSiblingProtectiveOrderId: string | null;
+  bar: HistoricalBar;
+  decision: ProtectiveTriggerDecision;
+  actionId: string;
+  clientCreatedAt: string;
+  displayTimeframe: ReplayTimeframe;
+  speed: ReplaySpeed;
 }
 
 /**
@@ -1531,6 +1551,136 @@ export function appendPendingOrderFill(
     // SAME atomic session as the FILLED event and its Entry. No second frontier
     // write exists, so no state carrying only one half is ever emitted.
     conditionalOrderFrontierUtcMs: Math.max(session.conditionalOrderFrontierUtcMs, decision.decisionUtcMs),
+  };
+  if (!validateBacktestSession(next)) throw new Error('invalid_session');
+  return next;
+}
+
+export function canonicalProtectiveDecisionEqual(
+  left: ProtectiveTriggerDecision, right: ProtectiveTriggerDecision,
+): boolean {
+  return left.protectiveOrderId === right.protectiveOrderId
+    && left.tradeId === right.tradeId
+    && left.type === right.type
+    && left.triggerPrice === right.triggerPrice
+    && left.fillPrice === right.fillPrice
+    && left.sourceBarStartUtcMs === right.sourceBarStartUtcMs
+    && left.sourceBarCloseUtcMs === right.sourceBarCloseUtcMs
+    && left.decisionUtcMs === right.decisionUtcMs;
+}
+
+/** Reproduce the scanner decision from durable lifecycle bytes and one bar. */
+export function resolveProtectiveTriggerDecision(
+  session: Pick<BacktestSession, 'actions' | 'protectionEvents'>,
+  bar: HistoricalBar,
+): ProtectiveTriggerDecision | null {
+  if (!isCanonicalProtectiveBar(bar)) return null;
+  const sides = new Map(session.actions
+    .filter((action) => action.kind === 'entry')
+    .map((action) => [action.tradeId, action.side] as const));
+  const terminals = new Map(session.protectionEvents
+    .filter((event) => event.kind !== 'CREATED')
+    .map((event) => [event.protectiveOrderId, event.eventUtcMs] as const));
+  return resolveProtectiveTriggerAtBar(session.protectionEvents
+    .filter((event): event is ProtectiveOrderCreatedEvent => event.kind === 'CREATED')
+    .map((event) => ({
+      protectiveOrderId: event.protectiveOrderId,
+      tradeId: event.tradeId,
+      type: event.type,
+      triggerPrice: event.price,
+      side: sides.get(event.tradeId) as 'long' | 'short',
+      createdUtcMs: event.eventUtcMs,
+      terminalUtcMs: terminals.get(event.protectiveOrderId) ?? null,
+    })), bar);
+}
+
+/** Deterministic Exit-All artifact used by mutation and exact recovery. */
+export function buildProtectiveTriggerExitAction(
+  sessionId: string, command: ProtectiveTrigger, decision: ProtectiveTriggerDecision,
+  quantity: number, sequence: number,
+): BacktestExitAction {
+  return {
+    actionVersion: BACKTEST_ACTION_VERSION,
+    actionId: command.actionId,
+    tradeId: command.expectedTradeId,
+    sessionId,
+    sequence,
+    kind: 'exit',
+    quantity,
+    fill: {
+      decisionUtcMs: decision.decisionUtcMs,
+      sourceBarStartUtcMs: decision.sourceBarStartUtcMs,
+      sourceBarCloseUtcMs: decision.sourceBarCloseUtcMs,
+      price: decision.fillPrice,
+      basis: PROTECTIVE_ORDER_FILL_BASIS,
+      protectiveOrderId: command.protectiveOrderId,
+    },
+    clientCreatedAt: command.clientCreatedAt,
+  };
+}
+
+/**
+ * Applies one automatic protective decision as one complete next session:
+ * Exit-All, FILLED, optional sibling CANCELLED, cursor and frontier at T.
+ */
+export function appendProtectiveTrigger(
+  session: BacktestSession, command: ProtectiveTrigger, updatedAt: string,
+): BacktestSession {
+  if (session.status === 'completed') throw new Error('invalid_protection');
+  if (!validateBacktestSession(session)) throw new Error('invalid_session');
+  if (!isUuid(command.protectiveOrderId) || !isUuid(command.expectedTradeId)
+    || !isUuid(command.actionId) || !isIsoUtc(command.clientCreatedAt) || !isIsoUtc(updatedAt)
+    || (command.expectedSide !== 'long' && command.expectedSide !== 'short')
+    || !Number.isSafeInteger(command.expectedRemainingQuantity) || command.expectedRemainingQuantity < 1
+    || (command.expectedSiblingProtectiveOrderId !== null
+      && !isUuid(command.expectedSiblingProtectiveOrderId))
+    || !TIMEFRAMES.includes(command.displayTimeframe)
+    || !(REPLAY_SPEEDS as readonly number[]).includes(command.speed)
+    || !isCanonicalProtectiveBar(command.bar)) throw new Error('invalid_protection');
+
+  const open = projectBacktestSession(session, FULL_HISTORY_CURSOR_UTC_MS).openAggregate;
+  if (open === null || open.tradeId !== command.expectedTradeId
+    || open.side !== command.expectedSide
+    || open.remainingQuantity !== command.expectedRemainingQuantity) throw new Error('invalid_protection');
+  const working = workingProtectiveOrders(session.protectionEvents);
+  const trigger = working.find((order) => order.protectiveOrderId === command.protectiveOrderId);
+  if (trigger === undefined || trigger.tradeId !== open.tradeId) throw new Error('invalid_protection');
+  const siblings = working.filter((order) => order.tradeId === open.tradeId
+    && order.protectiveOrderId !== command.protectiveOrderId);
+  const sibling = siblings.length === 1 ? siblings[0] : undefined;
+  if (siblings.length > 1 || (sibling?.protectiveOrderId ?? null) !== command.expectedSiblingProtectiveOrderId) {
+    throw new Error('invalid_protection');
+  }
+  const reproduced = resolveProtectiveTriggerDecision(session, command.bar);
+  if (reproduced === null || !canonicalProtectiveDecisionEqual(reproduced, command.decision)
+    || reproduced.protectiveOrderId !== command.protectiveOrderId
+    || reproduced.tradeId !== command.expectedTradeId) throw new Error('protective_trigger_mismatch');
+  const triggerUtcMs = reproduced.decisionUtcMs;
+  if (session.conditionalOrderFrontierUtcMs >= triggerUtcMs) throw new Error('stale_revision');
+  const existingHighWater = canonicalHighWaterMarkUtcMs(session);
+  if (existingHighWater !== null && triggerUtcMs < existingHighWater) throw new Error('invalid_protection');
+  if (session.actions.some((action) => action.actionId === command.actionId)) throw new Error('invalid_protection');
+
+  const exit = buildProtectiveTriggerExitAction(
+    session.sessionId, command, reproduced, open.remainingQuantity, session.actions.length + 1,
+  );
+  const filled: ProtectiveOrderFilledEvent = {
+    kind: 'FILLED', protectiveOrderId: command.protectiveOrderId,
+    eventUtcMs: triggerUtcMs, actionId: command.actionId,
+  };
+  const cancelled = sibling === undefined ? [] : [{
+    kind: 'CANCELLED' as const, protectiveOrderId: sibling.protectiveOrderId, eventUtcMs: triggerUtcMs,
+  }];
+  const next: BacktestSession = {
+    ...session,
+    cursorUtcMs: triggerUtcMs,
+    displayTimeframe: command.displayTimeframe,
+    speed: command.speed,
+    updatedAt,
+    revision: session.revision + 1,
+    actions: [...session.actions, exit],
+    protectionEvents: [...session.protectionEvents, filled, ...cancelled],
+    conditionalOrderFrontierUtcMs: triggerUtcMs,
   };
   if (!validateBacktestSession(next)) throw new Error('invalid_session');
   return next;

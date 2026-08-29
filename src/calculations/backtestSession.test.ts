@@ -2,12 +2,12 @@ import { describe, expect, it } from 'vitest';
 import {
   advanceConditionalOrderFrontier, appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated,
   appendPendingOrderFill, appendPendingOrderReplaced, appendProtectiveOrderCancelled,
-  appendProtectiveOrderCreated, calculateClosedTrade, canonicalActionEqual,
+  appendProtectiveOrderCreated, appendProtectiveTrigger, calculateClosedTrade, canonicalActionEqual,
   createBacktestSession, projectBacktestSession,
   upgradeLegacyBacktestSession, upgradeLegacyBacktestSessionV2, validateBacktestAction, validateBacktestSession,
   validateExecutionFill, validateLegacyBacktestSessionV1, validateLegacyBacktestSessionV2, workingPendingOrders,
   type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
-  type ProtectiveOrderCancellation, type ProtectiveOrderCreation,
+  type ProtectiveOrderCancellation, type ProtectiveOrderCreation, type ProtectiveTrigger,
 } from './backtestSession.js';
 import type { BacktestAction, BacktestEntryAction, BacktestSession } from '@apptypes/backtestSession.js';
 import type { HistoricalBar } from '@apptypes/marketData.js';
@@ -23,6 +23,121 @@ const progress = (cursorUtcMs = T0) => ({ cursorUtcMs, displayTimeframe: '1m' as
 const session = () => createBacktestSession({
   sessionId: SESSION_ID, series: { root: 'NQ', expiryYear: 2026, expiryMonth: 9, timeframe: '1m' },
   progress: progress(), createdAt: ISO,
+});
+
+const AUTO_EXIT_ID = 'a1000000-0000-4000-8000-000000000003';
+const TRIGGER_CLOSE = T0 + 60_000;
+const triggerBar = (overrides: Partial<HistoricalBar> = {}): HistoricalBar => ({
+  t: T0, o: 100, h: 101, l: 99, c: 100, v: 10, ...overrides,
+});
+const triggerDecision = (
+  side: 'long' | 'short', type: ProtectiveOrderCreation['type'], bar = triggerBar(),
+) => {
+  const triggerPrice = type === 'stop_loss'
+    ? side === 'long' ? 99.75 : 100.25
+    : side === 'long' ? 100.25 : 99.75;
+  const fillPrice = type === 'take_profit' ? triggerPrice
+    : side === 'long' ? Math.min(triggerPrice, bar.o) : Math.max(triggerPrice, bar.o);
+  return {
+    protectiveOrderId: PROTECTION_ID, tradeId: TRADE_ID, type, triggerPrice, fillPrice,
+    sourceBarStartUtcMs: bar.t, sourceBarCloseUtcMs: bar.t + 60_000, decisionUtcMs: bar.t + 60_000,
+  };
+};
+const protectiveTriggerCommand = (
+  side: 'long' | 'short', type: ProtectiveOrderCreation['type'], bar = triggerBar(),
+  sibling: string | null = null, overrides: Partial<ProtectiveTrigger> = {},
+): ProtectiveTrigger => ({
+  protectiveOrderId: PROTECTION_ID, expectedTradeId: TRADE_ID, expectedSide: side,
+  expectedRemainingQuantity: 3, expectedSiblingProtectiveOrderId: sibling,
+  bar, decision: triggerDecision(side, type, bar), actionId: AUTO_EXIT_ID,
+  clientCreatedAt: ISO, displayTimeframe: '5m', speed: 2, ...overrides,
+});
+const protectiveReady = (
+  side: 'long' | 'short', type: ProtectiveOrderCreation['type'], sibling = false,
+) => {
+  const open = appendBacktestAction(session(), entry({
+    side, quantity: 3, initialStopPrice: side === 'long' ? 99 : 101,
+  }), progress(), ISO);
+  const triggerPrice = type === 'stop_loss'
+    ? side === 'long' ? 99.75 : 100.25
+    : side === 'long' ? 100.25 : 99.75;
+  const first = appendProtectiveOrderCreated(open, protection({ type, price: triggerPrice,
+    capturedReferencePrice: 100 }), progress(), ISO);
+  if (!sibling) return first;
+  const siblingType = type === 'stop_loss' ? 'take_profit' : 'stop_loss';
+  const siblingPrice = siblingType === 'stop_loss'
+    ? side === 'long' ? 99.5 : 100.5
+    : side === 'long' ? 100.5 : 99.5;
+  return appendProtectiveOrderCreated(first, protection({
+    protectiveOrderId: PROTECTION_ID_2, type: siblingType, price: siblingPrice,
+    capturedReferencePrice: 100,
+  }), progress(), ISO);
+};
+
+describe('B2e-f3a.2 durable protective trigger domain', () => {
+  it.each([
+    ['long SL', 'long', 'stop_loss', triggerBar(), 99.75],
+    ['short SL', 'short', 'stop_loss', triggerBar(), 100.25],
+    ['long TP', 'long', 'take_profit', triggerBar(), 100.25],
+    ['short TP', 'short', 'take_profit', triggerBar(), 99.75],
+    ['long gapped SL', 'long', 'stop_loss', triggerBar({ o: 99, h: 100, l: 98, c: 99.5 }), 99],
+  ] as const)('atomically resolves %s as Exit-All with exact provenance',
+    (_label, side, type, bar, fillPrice) => {
+      const before = protectiveReady(side, type);
+      const after = appendProtectiveTrigger(before, protectiveTriggerCommand(side, type, bar), ISO);
+      expect(after).toMatchObject({
+        revision: before.revision + 1, cursorUtcMs: TRIGGER_CLOSE,
+        conditionalOrderFrontierUtcMs: TRIGGER_CLOSE, displayTimeframe: '5m', speed: 2,
+      });
+      expect(after.actions[after.actions.length - 1]).toMatchObject({
+        kind: 'exit', actionId: AUTO_EXIT_ID, tradeId: TRADE_ID, quantity: 3,
+        fill: { decisionUtcMs: TRIGGER_CLOSE, sourceBarStartUtcMs: T0,
+          sourceBarCloseUtcMs: TRIGGER_CLOSE, price: fillPrice,
+          basis: 'protective_order_trigger', protectiveOrderId: PROTECTION_ID },
+      });
+      expect(after.protectionEvents[after.protectionEvents.length - 1]).toEqual({
+        kind: 'FILLED', protectiveOrderId: PROTECTION_ID,
+        eventUtcMs: TRIGGER_CLOSE, actionId: AUTO_EXIT_ID,
+      });
+      expect(projectBacktestSession(after, Number.MAX_SAFE_INTEGER).openAggregate).toBeNull();
+      expect(validateBacktestSession(after)).toBe(true);
+    });
+
+  it('writes FILLED then the exact working sibling CANCELLED and leaves no working protection', () => {
+    const before = protectiveReady('long', 'stop_loss', true);
+    const after = appendProtectiveTrigger(before,
+      protectiveTriggerCommand('long', 'stop_loss', triggerBar(), PROTECTION_ID_2), ISO);
+    expect(after.protectionEvents.slice(-2)).toEqual([
+      { kind: 'FILLED', protectiveOrderId: PROTECTION_ID, eventUtcMs: TRIGGER_CLOSE, actionId: AUTO_EXIT_ID },
+      { kind: 'CANCELLED', protectiveOrderId: PROTECTION_ID_2, eventUtcMs: TRIGGER_CLOSE },
+    ]);
+    expect(validateBacktestSession(after)).toBe(true);
+  });
+
+  it('rejects stale quantity, trade, side, sibling and frontier fingerprints', () => {
+    const one = protectiveReady('long', 'stop_loss');
+    for (const command of [
+      protectiveTriggerCommand('long', 'stop_loss', triggerBar(), null, { expectedRemainingQuantity: 2 }),
+      protectiveTriggerCommand('long', 'stop_loss', triggerBar(), null, {
+        expectedTradeId: 'a1000000-0000-4000-8000-000000000099',
+      }),
+      protectiveTriggerCommand('long', 'stop_loss', triggerBar(), null, { expectedSide: 'short' }),
+      protectiveTriggerCommand('long', 'stop_loss', triggerBar(), PROTECTION_ID_2),
+    ]) expect(() => appendProtectiveTrigger(one, command, ISO)).toThrow('invalid_protection');
+    const atT = { ...one, conditionalOrderFrontierUtcMs: TRIGGER_CLOSE };
+    expect(validateBacktestSession(atT)).toBe(true);
+    expect(() => appendProtectiveTrigger(atT,
+      protectiveTriggerCommand('long', 'stop_loss'), ISO)).toThrow('stale_revision');
+  });
+
+  it('rejects a non-reproducing candidate and a trigger that is no longer working', () => {
+    const ready = protectiveReady('long', 'stop_loss');
+    expect(() => appendProtectiveTrigger(ready, protectiveTriggerCommand('long', 'stop_loss',
+      triggerBar({ l: 100 })), ISO)).toThrow('protective_trigger_mismatch');
+    const cancelled = appendProtectiveOrderCancelled(ready, protectionCancel(), progress(), ISO);
+    expect(() => appendProtectiveTrigger(cancelled,
+      protectiveTriggerCommand('long', 'stop_loss'), ISO)).toThrow('invalid_protection');
+  });
 });
 
 const PROTECTION_ID = 'a1000000-0000-4000-8000-000000000001';

@@ -3,7 +3,7 @@ import {
   appendBacktestAction, createBacktestSession, projectBacktestSession,
   validateBacktestAction, validateBacktestSession, validateLegacyBacktestSessionV1, workingPendingOrders,
   type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
-  type ProtectiveOrderCancellation, type ProtectiveOrderCreation,
+  type ProtectiveOrderCancellation, type ProtectiveOrderCreation, type ProtectiveTrigger,
 } from '@calculations/backtestSession.js';
 import type { HistoricalBar } from '@apptypes/marketData.js';
 import { USER_STORAGE_LOGICAL_KEYS, createUserStorageScope, type RawStorage } from './storageNamespace.js';
@@ -43,6 +43,37 @@ const withOpenTrade = async (h: ReturnType<typeof setup>) => {
 const withProtectiveOrder = async (h: ReturnType<typeof setup>) => {
   await withOpenTrade(h);
   await h.repository.createProtectiveOrder(SID, 2, protectiveCreation(), progress(), ISO);
+  return h;
+};
+
+const PROTECTIVE_EXIT_ID = 'a2000000-0000-4000-8000-000000000003';
+const PROTECTIVE_T = T0 + 60_000;
+const protectiveBar = (overrides: Partial<HistoricalBar> = {}): HistoricalBar => ({
+  t: T0, o: 100, h: 101, l: 99, c: 100, v: 1, ...overrides,
+});
+const protectiveTrigger = (overrides: Partial<ProtectiveTrigger> = {}): ProtectiveTrigger => ({
+  protectiveOrderId: PROTECTIVE_ID,
+  expectedTradeId: TID,
+  expectedSide: 'long',
+  expectedRemainingQuantity: 1,
+  expectedSiblingProtectiveOrderId: null,
+  bar: protectiveBar(),
+  decision: {
+    protectiveOrderId: PROTECTIVE_ID, tradeId: TID, type: 'stop_loss',
+    triggerPrice: 99.75, fillPrice: 99.75,
+    sourceBarStartUtcMs: T0, sourceBarCloseUtcMs: PROTECTIVE_T, decisionUtcMs: PROTECTIVE_T,
+  },
+  actionId: PROTECTIVE_EXIT_ID,
+  clientCreatedAt: ISO,
+  displayTimeframe: '1m',
+  speed: 1,
+  ...overrides,
+});
+const withProtectivePair = async (h: ReturnType<typeof setup>) => {
+  await withProtectiveOrder(h);
+  await h.repository.createProtectiveOrder(SID, 3, protectiveCreation({
+    protectiveOrderId: PROTECTIVE_ID_2, type: 'take_profit', price: 100.25,
+  }), progress(), ISO);
   return h;
 };
 
@@ -200,6 +231,158 @@ describe('B2e-f1 A.3 — repository protective cancel', () => {
     expect(await h.repository.cancelProtectiveOrder(SID, 3, protectiveCancellation(), progress(), ISO))
       .toMatchObject({ ok: true, idempotent: true });
     expect(h.storage.writes).toBe(writes);
+  });
+});
+
+describe('B2e-f3a.2 — repository durable protective trigger', () => {
+  it('uses one lock/write/revision for Exit-All, FILLED, cursor and frontier', async () => {
+    const h = await withProtectiveOrder(setup());
+    const writes = h.storage.writes;
+    const result = await h.repository.resolveProtectiveTrigger(SID, 3, protectiveTrigger(), ISO);
+    expect(result).toMatchObject({ ok: true });
+    expect(h.storage.writes).toBe(writes + 1);
+    expect(storedSession(h)).toMatchObject({
+      revision: 4, cursorUtcMs: PROTECTIVE_T, conditionalOrderFrontierUtcMs: PROTECTIVE_T,
+    });
+    const stored = storedSession(h);
+    expect(stored.actions[stored.actions.length - 1]).toMatchObject({
+      kind: 'exit', actionId: PROTECTIVE_EXIT_ID, tradeId: TID, quantity: 1,
+      fill: { basis: 'protective_order_trigger', protectiveOrderId: PROTECTIVE_ID,
+        decisionUtcMs: PROTECTIVE_T, sourceBarStartUtcMs: T0, sourceBarCloseUtcMs: PROTECTIVE_T },
+    });
+    expect(stored.protectionEvents[stored.protectionEvents.length - 1]).toEqual({
+      kind: 'FILLED', protectiveOrderId: PROTECTIVE_ID,
+      eventUtcMs: PROTECTIVE_T, actionId: PROTECTIVE_EXIT_ID,
+    });
+  });
+
+  it('appends FILLED before the exact sibling CANCELLED in the same write', async () => {
+    const h = await withProtectivePair(setup());
+    const writes = h.storage.writes;
+    expect(await h.repository.resolveProtectiveTrigger(SID, 4, protectiveTrigger({
+      expectedSiblingProtectiveOrderId: PROTECTIVE_ID_2,
+    }), ISO)).toMatchObject({ ok: true });
+    expect(h.storage.writes).toBe(writes + 1);
+    expect(storedSession(h).protectionEvents.slice(-2)).toEqual([
+      { kind: 'FILLED', protectiveOrderId: PROTECTIVE_ID,
+        eventUtcMs: PROTECTIVE_T, actionId: PROTECTIVE_EXIT_ID },
+      { kind: 'CANCELLED', protectiveOrderId: PROTECTIVE_ID_2, eventUtcMs: PROTECTIVE_T },
+    ]);
+    expect(validateBacktestSession(storedSession(h))).toBe(true);
+  });
+
+  it('rejects stale revision/frontier, changed fingerprints, and non-reproducing evidence without writes', async () => {
+    const h = await withProtectiveOrder(setup());
+    const cases: Array<[number, ProtectiveTrigger, string]> = [
+      [2, protectiveTrigger(), 'stale_revision'],
+      [3, protectiveTrigger({ expectedRemainingQuantity: 2 }), 'invalid_protection'],
+      [3, protectiveTrigger({ expectedSide: 'short' }), 'invalid_protection'],
+      [3, protectiveTrigger({ expectedTradeId: 'a2000000-0000-4000-8000-000000000099' }), 'invalid_protection'],
+      [3, protectiveTrigger({ expectedSiblingProtectiveOrderId: PROTECTIVE_ID_2 }), 'invalid_protection'],
+      [3, protectiveTrigger({ bar: protectiveBar({ l: 100 }) }), 'protective_trigger_mismatch'],
+    ];
+    for (const [revision, command, code] of cases) {
+      const writes = h.storage.writes;
+      expect(await h.repository.resolveProtectiveTrigger(SID, revision, command, ISO))
+        .toMatchObject({ ok: false, code });
+      expect(h.storage.writes).toBe(writes);
+    }
+    const envelope = JSON.parse(h.storage.values.get(h.key)!);
+    envelope.sessions[SID].conditionalOrderFrontierUtcMs = PROTECTIVE_T;
+    h.storage.values.set(h.key, JSON.stringify(envelope));
+    const writes = h.storage.writes;
+    expect(await h.repository.resolveProtectiveTrigger(SID, 3, protectiveTrigger(), ISO))
+      .toMatchObject({ ok: false, code: 'stale_revision' });
+    expect(h.storage.writes).toBe(writes);
+  });
+
+  it('recovers an exact landed outcome_unknown before revision/frontier guards with no duplicate write', async () => {
+    const h = await withProtectivePair(setup());
+    const original = h.storage.getItem.bind(h.storage);
+    let reads = 0;
+    h.storage.getItem = (key: string) => { reads += 1; if (reads === 2) throw new Error('read'); return original(key); };
+    const command = protectiveTrigger({ expectedSiblingProtectiveOrderId: PROTECTIVE_ID_2 });
+    expect(await h.repository.resolveProtectiveTrigger(SID, 4, command, ISO))
+      .toMatchObject({ ok: false, code: 'outcome_unknown' });
+    h.storage.getItem = original;
+    expect((await h.repository.advanceConditionalOrderFrontier(SID, 5, PROTECTIVE_T + 120_000)).ok).toBe(true);
+    expect((await h.repository.saveProgress(SID, 6, progress(PROTECTIVE_T + 120_000), ISO)).ok).toBe(true);
+    expect((await h.repository.placePendingOrder(SID, 7, {
+      orderId: 'a2000000-0000-4000-8000-000000000004', type: 'buy_stop', price: 101, quantity: 1,
+    }, progress(PROTECTIVE_T + 120_000), ISO)).ok).toBe(true);
+    const writes = h.storage.writes;
+    expect(await h.repository.resolveProtectiveTrigger(SID, 4, command, ISO))
+      .toMatchObject({ ok: true, idempotent: true });
+    expect(h.storage.writes).toBe(writes);
+    expect(storedSession(h).actions.filter((candidate) => candidate.actionId === PROTECTIVE_EXIT_ID)).toHaveLength(1);
+    expect(storedSession(h).protectionEvents.filter((event) => event.kind === 'FILLED'
+      && event.actionId === PROTECTIVE_EXIT_ID)).toHaveLength(1);
+  });
+
+  it('does not recover a landed action/FILLED pair when its required sibling cancellation is missing', async () => {
+    const h = await withProtectivePair(setup());
+    const command = protectiveTrigger({ expectedSiblingProtectiveOrderId: PROTECTIVE_ID_2 });
+    expect((await h.repository.resolveProtectiveTrigger(SID, 4, command, ISO)).ok).toBe(true);
+    const envelope = JSON.parse(h.storage.values.get(h.key)!);
+    envelope.sessions[SID].protectionEvents = envelope.sessions[SID].protectionEvents
+      .filter((event: { kind: string }) => event.kind !== 'CANCELLED');
+    h.storage.values.set(h.key, JSON.stringify(envelope));
+    const writes = h.storage.writes;
+    expect(await h.repository.resolveProtectiveTrigger(SID, 4, command, ISO))
+      .toMatchObject({ ok: false, code: 'corrupt' });
+    expect(h.storage.writes).toBe(writes);
+  });
+
+  it('classifies divergent stable action/protection identity as collision, never success', async () => {
+    const h = await withProtectivePair(setup());
+    const command = protectiveTrigger({ expectedSiblingProtectiveOrderId: PROTECTIVE_ID_2 });
+    expect((await h.repository.resolveProtectiveTrigger(SID, 4, command, ISO)).ok).toBe(true);
+    const writes = h.storage.writes;
+    expect(await h.repository.resolveProtectiveTrigger(SID, 4, {
+      ...command, clientCreatedAt: '2026-08-14T12:00:01.000Z',
+    }, ISO)).toMatchObject({ ok: false, code: 'id_collision' });
+    expect(await h.repository.resolveProtectiveTrigger(SID, 4, {
+      ...command, expectedSide: 'short',
+    }, ISO)).toMatchObject({ ok: false, code: 'id_collision' });
+    expect(await h.repository.resolveProtectiveTrigger(SID, 4, {
+      ...command, expectedSiblingProtectiveOrderId: null,
+    }, ISO)).toMatchObject({ ok: false, code: 'id_collision' });
+    expect(await h.repository.resolveProtectiveTrigger(SID, 4, {
+      ...command, protectiveOrderId: PROTECTIVE_ID_2,
+    }, ISO)).toMatchObject({ ok: false, code: 'id_collision' });
+    expect(h.storage.writes).toBe(writes);
+  });
+
+  it('retries an unchanged not-landed outcome_unknown as one real write and rejects concurrent semantic change', async () => {
+    const notLanded = await withProtectiveOrder(setup());
+    const original = notLanded.storage.getItem.bind(notLanded.storage);
+    let reads = 0;
+    notLanded.storage.dropWrite = true;
+    notLanded.storage.getItem = (key: string) => { reads += 1; if (reads === 2) throw new Error('read'); return original(key); };
+    expect(await notLanded.repository.resolveProtectiveTrigger(SID, 3, protectiveTrigger(), ISO))
+      .toMatchObject({ ok: false, code: 'outcome_unknown' });
+    notLanded.storage.dropWrite = false;
+    notLanded.storage.getItem = original;
+    const beforeRetry = notLanded.storage.writes;
+    expect(await notLanded.repository.resolveProtectiveTrigger(SID, 3, protectiveTrigger(), ISO))
+      .toMatchObject({ ok: true });
+    expect(notLanded.storage.writes).toBe(beforeRetry + 1);
+
+    const changed = await withProtectiveOrder(setup());
+    const changedOriginal = changed.storage.getItem.bind(changed.storage);
+    let changedReads = 0;
+    changed.storage.dropWrite = true;
+    changed.storage.getItem = (key: string) => {
+      changedReads += 1; if (changedReads === 2) throw new Error('read'); return changedOriginal(key);
+    };
+    expect(await changed.repository.resolveProtectiveTrigger(SID, 3, protectiveTrigger(), ISO))
+      .toMatchObject({ ok: false, code: 'outcome_unknown' });
+    changed.storage.dropWrite = false;
+    changed.storage.getItem = changedOriginal;
+    expect((await changed.repository.cancelProtectiveOrder(SID, 3, protectiveCancellation(), progress(), ISO)).ok)
+      .toBe(true);
+    expect(await changed.repository.resolveProtectiveTrigger(SID, 3, protectiveTrigger(), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_protection' });
   });
 });
 

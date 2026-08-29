@@ -2,14 +2,16 @@ import type { UserStorageScope } from './storageNamespace.js';
 import {
   advanceConditionalOrderFrontier, appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated,
   appendPendingOrderFill, appendPendingOrderReplaced, buildPendingFillEntryAction, canonicalActionEqual,
-  appendProtectiveOrderCancelled, appendProtectiveOrderCreated, isUuid, projectBacktestSession,
-  resolvePendingFillDecision, upgradeLegacyBacktestSession, upgradeLegacyBacktestSessionV2,
+  appendProtectiveOrderCancelled, appendProtectiveOrderCreated, appendProtectiveTrigger,
+  buildProtectiveTriggerExitAction, canonicalProtectiveDecisionEqual, isUuid, projectBacktestSession,
+  resolvePendingFillDecision, resolveProtectiveTriggerDecision,
+  upgradeLegacyBacktestSession, upgradeLegacyBacktestSessionV2,
   upgradeLegacyBacktestSessionV3, upgradeLegacyBacktestSessionV4,
   validateBacktestAction, validateBacktestSession,
   validateLegacyBacktestSessionV1, validateLegacyBacktestSessionV2,
   validateLegacyBacktestSessionV3, validateLegacyBacktestSessionV4, workingPendingOrders,
   type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
-  type ProtectiveOrderCancellation, type ProtectiveOrderCreation,
+  type ProtectiveOrderCancellation, type ProtectiveOrderCreation, type ProtectiveTrigger,
 } from '@calculations/backtestSession.js';
 import { workingProtectiveOrders } from '@calculations/protectiveOrder.js';
 import { PENDING_ORDER_FILL_BASIS, type BacktestAction, type BacktestSession, type SessionProgress } from '@apptypes/backtestSession.js';
@@ -131,6 +133,12 @@ export type BacktestProtectiveOrderFailureCode = BacktestRepositoryFailureCode
 export type BacktestProtectiveOrderResult = { ok: true; value: BacktestSession; idempotent?: boolean }
   | { ok: false; code: BacktestProtectiveOrderFailureCode; message: string };
 
+export type BacktestProtectiveTriggerFailureCode = BacktestRepositoryFailureCode
+  | 'invalid_protection' | 'protective_trigger_mismatch';
+
+export type BacktestProtectiveTriggerResult = { ok: true; value: BacktestSession; idempotent?: boolean }
+  | { ok: false; code: BacktestProtectiveTriggerFailureCode; message: string };
+
 export interface BacktestSessionRepository {
   listSessions(): Promise<BacktestRepositoryResult<BacktestSession[]>>;
   createSession(session: BacktestSession): Promise<BacktestRepositoryResult<BacktestSession>>;
@@ -190,6 +198,9 @@ export interface BacktestProtectiveOrderCommands {
     sessionId: string, expectedRevision: number, cancellation: ProtectiveOrderCancellation,
     progress: SessionProgress, updatedAt: string,
   ): Promise<BacktestProtectiveOrderResult>;
+  resolveProtectiveTrigger(
+    sessionId: string, expectedRevision: number, command: ProtectiveTrigger, updatedAt: string,
+  ): Promise<BacktestProtectiveTriggerResult>;
 }
 
 export interface BacktestRepositoryDependencies {
@@ -211,6 +222,12 @@ function failCancel(code: BacktestPendingCancelFailureCode, message: string = co
 function failProtection(
   code: BacktestProtectiveOrderFailureCode, message: string = code,
 ): BacktestProtectiveOrderResult {
+  return { ok: false, code, message };
+}
+
+function failProtectiveTrigger(
+  code: BacktestProtectiveTriggerFailureCode, message: string = code,
+): BacktestProtectiveTriggerResult {
   return { ok: false, code, message };
 }
 
@@ -346,6 +363,13 @@ export function createBacktestSessionRepository(
   async function lockedProtection(task: () => Promise<BacktestProtectiveOrderResult>): Promise<BacktestProtectiveOrderResult> {
     try { return await runExclusive(BACKTEST_SESSIONS_LOCK_NAME, task); }
     catch { return failProtection('lock_unavailable', 'Exclusive Replay-session storage is unavailable.'); }
+  }
+
+  async function lockedProtectiveTrigger(
+    task: () => Promise<BacktestProtectiveTriggerResult>,
+  ): Promise<BacktestProtectiveTriggerResult> {
+    try { return await runExclusive(BACKTEST_SESSIONS_LOCK_NAME, task); }
+    catch { return failProtectiveTrigger('lock_unavailable', 'Exclusive Replay-session storage is unavailable.'); }
   }
 
   function verifiedWrite(envelope: BacktestSessionsEnvelope): BacktestRepositoryResult<BacktestSessionsEnvelope> {
@@ -534,6 +558,81 @@ export function createBacktestSessionRepository(
         const nextEnvelope = { ...envelope, sessions: { ...envelope.sessions, [sessionId]: next } };
         const write = verifiedWrite(nextEnvelope);
         return write.ok ? { ok: true, value: cloneSession(write.value.sessions[sessionId]) } : write;
+      });
+    },
+
+    resolveProtectiveTrigger(
+      sessionId: string, expectedRevision: number, command: ProtectiveTrigger, updatedAt: string,
+    ): Promise<BacktestProtectiveTriggerResult> {
+      return lockedProtectiveTrigger(async () => {
+        const read = readExisting();
+        if (!read.ok) return read;
+        const envelope = read.value;
+        if (envelope === null || envelope.sessions[sessionId] === undefined) {
+          return failProtectiveTrigger('not_found');
+        }
+        const persisted = envelope.sessions[sessionId];
+        if (!isUuid(command.protectiveOrderId) || !isUuid(command.expectedTradeId)) {
+          return failProtectiveTrigger('invalid_protection');
+        }
+        if (!isUuid(command.actionId)) return failProtectiveTrigger('invalid_action');
+
+        const storedAction = persisted.actions.find((action) => action.actionId === command.actionId);
+        const triggerTerminal = persisted.protectionEvents.find((event) => event.kind !== 'CREATED'
+          && event.protectiveOrderId === command.protectiveOrderId);
+        const filledByAction = persisted.protectionEvents.find((event) => event.kind === 'FILLED'
+          && event.actionId === command.actionId);
+        const reproduced = resolveProtectiveTriggerDecision(persisted, command.bar);
+        if (storedAction !== undefined && triggerTerminal?.kind === 'FILLED'
+          && triggerTerminal.actionId === command.actionId && filledByAction === triggerTerminal) {
+          if (reproduced === null || !canonicalProtectiveDecisionEqual(reproduced, command.decision)) {
+            return failProtectiveTrigger('protective_trigger_mismatch');
+          }
+          const expectedAction = buildProtectiveTriggerExitAction(
+            sessionId, command, reproduced, command.expectedRemainingQuantity, storedAction.sequence,
+          );
+          const recoveredEntry = persisted.actions.find((action) => action.kind === 'entry'
+            && action.tradeId === command.expectedTradeId);
+          const recoveredSide = recoveredEntry?.kind === 'entry' ? recoveredEntry.side : undefined;
+          const siblingCancellations = persisted.protectionEvents.filter((event) => {
+            if (event.kind !== 'CANCELLED' || event.eventUtcMs !== reproduced.decisionUtcMs
+              || event.protectiveOrderId === command.protectiveOrderId) return false;
+            return persisted.protectionEvents.some((origin) => origin.kind === 'CREATED'
+              && origin.protectiveOrderId === event.protectiveOrderId
+              && origin.tradeId === command.expectedTradeId);
+          });
+          const siblingRecovered = command.expectedSiblingProtectiveOrderId === null
+            ? siblingCancellations.length === 0
+            : siblingCancellations.length === 1
+              && siblingCancellations[0].protectiveOrderId === command.expectedSiblingProtectiveOrderId;
+          if (canonicalActionEqual(storedAction, expectedAction)
+            && recoveredSide === command.expectedSide && siblingRecovered) {
+            return { ok: true, value: cloneSession(persisted), idempotent: true };
+          }
+          return failProtectiveTrigger('id_collision');
+        }
+        // Any partial or divergent reuse of either stable identity is a
+        // collision. A command never repairs or retargets durable history.
+        if (storedAction !== undefined || filledByAction !== undefined
+          || triggerTerminal?.kind === 'FILLED') return failProtectiveTrigger('id_collision');
+        if (triggerTerminal !== undefined) return failProtectiveTrigger('invalid_protection');
+        if (persisted.revision !== expectedRevision) return failProtectiveTrigger('stale_revision');
+
+        let next: BacktestSession;
+        try { next = appendProtectiveTrigger(persisted, command, updatedAt); }
+        catch (error) {
+          const message = error instanceof Error ? error.message : '';
+          if (message === 'protective_trigger_mismatch') {
+            return failProtectiveTrigger('protective_trigger_mismatch');
+          }
+          if (message === 'stale_revision') return failProtectiveTrigger('stale_revision');
+          return failProtectiveTrigger('invalid_protection');
+        }
+        const nextEnvelope = { ...envelope, sessions: { ...envelope.sessions, [sessionId]: next } };
+        const write = verifiedWrite(nextEnvelope);
+        return write.ok
+          ? { ok: true, value: cloneSession(write.value.sessions[sessionId]) }
+          : write;
       });
     },
 

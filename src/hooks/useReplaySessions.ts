@@ -1,17 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useUserStorage } from '@contexts/UserStorageContext.js';
 import {
-  canonicalActionEqual, createBacktestSession, projectBacktestSession, sameSessionSeries, validateInitialStop,
+  canonicalActionEqual, createBacktestSession, projectBacktestSession, sameSessionSeries,
+  validateBacktestSession, validateInitialStop,
   workingPendingOrders,
-  type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
+  type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement, type ProtectiveTrigger,
 } from '@calculations/backtestSession.js';
+import { workingProtectiveOrders } from '@calculations/protectiveOrder.js';
 import {
   canCancelPendingOrder, canEditPendingOrderPrice, canPlacePendingOrder, durableWorkingPendingOrder,
   isPendingOrderBlockingMarketAction,
 } from '@calculations/replayWorkspace.js';
 import { findLatestCanonicalClose, scanPendingOrderForward } from '@services/pendingOrderResolver.js';
+import { scanProtectiveOrdersForward } from '@services/protectiveOrderResolver.js';
 import {
-  createBacktestSessionRepository, type BacktestPendingFillFailureCode,
+  createBacktestSessionRepository, type BacktestPendingFillFailureCode, type BacktestProtectiveOrderCommands,
+  type BacktestProtectiveTriggerFailureCode,
   type BacktestPendingOrderCommands, type BacktestSessionRepository,
 } from '@services/backtestSessionRepository.js';
 import type { ForwardResolution, ReplayRuntime } from '@services/replayRuntime.js';
@@ -56,6 +60,12 @@ type PendingFillCommit =
   /** Another writer terminalized the order; the caller re-reasons from this session. */
   | { kind: 'reclassify'; session: BacktestSession }
   /** Nothing was established. The controller has already failed closed. */
+  | { kind: 'abandoned' };
+
+/** What ONE protective-trigger command attempt sequence established. */
+type ProtectiveTriggerCommit =
+  | { kind: 'committed'; session: BacktestSession; decisionUtcMs: number }
+  | { kind: 'reclassify'; session: BacktestSession }
   | { kind: 'abandoned' };
 
 export interface ReplaySessionsState {
@@ -123,7 +133,7 @@ export interface ReplaySessionsState {
  * restated here rather than inherited from one of them.
  */
 type ReplayFailureCode =
-  | BacktestPendingFillFailureCode | 'behind_frontier' | 'frontier_unresolved'
+  | BacktestPendingFillFailureCode | BacktestProtectiveTriggerFailureCode | 'behind_frontier' | 'frontier_unresolved'
   | 'protective_certification_required' | 'protection_working';
 
 const resultMessage = (code: ReplayFailureCode) => (({
@@ -202,6 +212,22 @@ export function earliestPendingFillDecisionUtcMs(
     const entry = session.actions.find((action) => action.actionId === event.actionId);
     if (entry === undefined) continue;
     const decisionUtcMs = entry.fill.decisionUtcMs;
+    if (!(decisionUtcMs > previousCursorUtcMs && decisionUtcMs <= targetCursorUtcMs)) continue;
+    if (earliest === null || decisionUtcMs < earliest) earliest = decisionUtcMs;
+  }
+  return earliest;
+}
+
+/** Earliest already-durable automatic protective execution in `(previous, target]`. */
+export function earliestProtectiveTriggerDecisionUtcMs(
+  session: BacktestSession,
+  previousCursorUtcMs: number,
+  targetCursorUtcMs: number,
+): number | null {
+  let earliest: number | null = null;
+  for (const action of session.actions) {
+    if (action.kind !== 'exit' || action.fill.basis !== 'protective_order_trigger') continue;
+    const decisionUtcMs = action.fill.decisionUtcMs;
     if (!(decisionUtcMs > previousCursorUtcMs && decisionUtcMs <= targetCursorUtcMs)) continue;
     if (earliest === null || decisionUtcMs < earliest) earliest = decisionUtcMs;
   }
@@ -302,7 +328,7 @@ export interface ReplaySessionsDependencies {
    * the intersection is named explicitly. Only `appendPendingFill` is consumed:
    * B2e-c3 exposes no place or cancel command.
    */
-  repository?: BacktestSessionRepository & BacktestPendingOrderCommands;
+  repository?: BacktestSessionRepository & BacktestPendingOrderCommands & BacktestProtectiveOrderCommands;
   /** The composition's memoized canonical reader. Absent means no scan is possible. */
   openReader?: () => Promise<HistoricalBarReader>;
 }
@@ -513,6 +539,72 @@ export function useReplaySessions(
   }, [hardFail]);
 
   /**
+   * Commit ONE canonical protective trigger without ever rebuilding its scan
+   * evidence or retargeting its identity. An ambiguous first result is retried
+   * as the byte-for-byte same semantic command; any durable semantic change is
+   * returned to the shared classifier instead of revision-rebasing the stale
+   * candidate.
+   */
+  const commitProtectiveTrigger = useCallback(async (
+    base: BacktestSession,
+    commandEvidence: Pick<ProtectiveTrigger, 'decision' | 'bar'>,
+    open: NonNullable<ReturnType<typeof projectBacktestSession>['openAggregate']>,
+    protectiveOrderIds: readonly string[],
+    view: { displayTimeframe: ReplayTimeframe; speed: ReplaySpeed },
+    isCurrent: () => boolean,
+  ): Promise<ProtectiveTriggerCommit> => {
+    const repositoryNow = repositoryRef.current;
+    const triggerId = commandEvidence.decision.protectiveOrderId;
+    const siblings = protectiveOrderIds.filter((id) => id !== triggerId);
+    if (siblings.length > 1) { hardFail('corrupt'); return { kind: 'abandoned' }; }
+    const command: ProtectiveTrigger = {
+      protectiveOrderId: triggerId,
+      expectedTradeId: open.tradeId,
+      expectedSide: open.side,
+      expectedRemainingQuantity: open.remainingQuantity,
+      expectedSiblingProtectiveOrderId: siblings[0] ?? null,
+      decision: commandEvidence.decision,
+      bar: commandEvidence.bar,
+      actionId: crypto.randomUUID(),
+      clientCreatedAt: new Date().toISOString(),
+      displayTimeframe: view.displayTimeframe,
+      speed: view.speed,
+    };
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const operation = repositoryNow.resolveProtectiveTrigger(
+        base.sessionId, base.revision, command, new Date().toISOString(),
+      );
+      mutationTail.current = operation.then((result) => result.ok, () => false);
+      const result = await operation;
+      if (!isCurrent()) return { kind: 'abandoned' };
+      if (result.ok) {
+        const exit = result.value.actions.find((action) => action.actionId === command.actionId);
+        if (exit?.kind !== 'exit' || exit.fill.decisionUtcMs !== command.decision.decisionUtcMs) {
+          hardFail('corrupt'); return { kind: 'abandoned' };
+        }
+        return { kind: 'committed', session: result.value, decisionUtcMs: exit.fill.decisionUtcMs };
+      }
+      if (result.code === 'outcome_unknown' && attempt === 0) continue;
+
+      const reclassifiable = result.code === 'stale_revision'
+        || result.code === 'invalid_protection' || result.code === 'protective_trigger_mismatch';
+      if (!reclassifiable) { hardFail(result.code); return { kind: 'abandoned' }; }
+      const listed = await repositoryNow.listSessions();
+      if (!isCurrent()) return { kind: 'abandoned' };
+      if (!listed.ok) { hardFail(listed.code); return { kind: 'abandoned' }; }
+      const refreshed = listed.value.find((item) => item.sessionId === base.sessionId);
+      if (refreshed === undefined) { hardFail('not_found'); return { kind: 'abandoned' }; }
+      // A fresh durable read converted the failed candidate into an ordinary
+      // semantic race. It must not poison the local mutation queue as though a
+      // write had failed; the shared classifier now owns the refreshed truth.
+      mutationTail.current = Promise.resolve(true);
+      return { kind: 'reclassify', session: refreshed };
+    }
+    return { kind: 'abandoned' };
+  }, [hardFail]);
+
+  /**
    * B2e-c3 — the ONE stable forward-resolution port.
    *
    * ── WHY IT IS INSTALLED FOR EVERY ACTIVE SESSION ───────────────
@@ -663,6 +755,7 @@ export function useReplaySessions(
       // Authority first: owner, selection and active-session identity can all
       // invalidate this operation WITHOUT the session revision moving.
       if (!isCurrent()) return FORWARD_ABORT;
+      if (!validateBacktestSession(session)) { hardFail('corrupt'); return FORWARD_ABORT; }
       if (!sameSessionSeries(session.series, capturedSeries)
         || !sameSessionSeries(session.series, snapshotNow.series)) {
         publishFresh(session);
@@ -670,29 +763,40 @@ export function useReplaySessions(
       }
       publishFresh(session);
 
-      // A fill another writer already made durable settles this interval
-      // outright. Checked before the working set, because "no order is working"
-      // is not the same claim as "nothing executed".
-      const remote = earliestPendingFillDecisionUtcMs(session, previousCursorUtcMs, targetCursorUtcMs);
-      if (remote !== null) return { kind: 'settled', cursorUtcMs: remote };
-
-      // A COMPLETED session is navigable but permanently inert: completion
-      // requires no working order, and placement requires an ACTIVE session, so
-      // it can neither hold nor ever acquire one. Nothing remains to certify and
-      // nothing a frontier write could protect, so movement proceeds on that
-      // proof — never on the frontier — and never writes. Refusing to move would
-      // make a finished session unreadable rather than safer.
-      if (session.status !== 'active') return FORWARD_PROCEED;
-
       const working = workingPendingOrders(session);
+      const protection = workingProtectiveOrders(session.protectionEvents);
+      const open = projectBacktestSession(session, Number.MAX_SAFE_INTEGER).openAggregate;
       // Within THIS session an order that is no longer working cannot be
       // re-created under the same id, so its watermark can only accumulate.
       // Dropped here rather than on each terminal path, so a terminal state
       // reached by ANOTHER writer prunes it too. Only this session's entries are
       // inspected — the same orderId in a different session is untouched.
       pruneScannedThrough(scannedThrough.current, sessionId, working);
-      // Valid storage cannot hold two working orders at once.
-      if (working.length > 1) { hardFail('corrupt'); return FORWARD_ABORT; }
+      // Conditional families are mutually exclusive by canonical position
+      // state. Never reinterpret an impossible combination as order-free.
+      const invalidConditionalState = working.length > 1 || protection.length > 2
+        || (working.length > 0 && (open !== null || protection.length > 0))
+        || (protection.length > 0 && (open === null
+          || protection.some((order) => order.tradeId !== open.tradeId)));
+      if (invalidConditionalState) { hardFail('corrupt'); return FORWARD_ABORT; }
+
+      // A fill another writer already made durable settles this interval
+      // outright. Checked after fail-closed conditional classification, but
+      // before the frontier fast path: "no order is working" is not the same
+      // claim as "nothing executed".
+      const remote = earliestPendingFillDecisionUtcMs(session, previousCursorUtcMs, targetCursorUtcMs);
+      const remoteProtection = earliestProtectiveTriggerDecisionUtcMs(
+        session, previousCursorUtcMs, targetCursorUtcMs,
+      );
+      const earliestRemote = remote === null ? remoteProtection
+        : remoteProtection === null ? remote : Math.min(remote, remoteProtection);
+      if (earliestRemote !== null) return { kind: 'settled', cursorUtcMs: earliestRemote };
+
+      // A COMPLETED session is navigable but permanently inert: completion
+      // requires no working conditional order. After honoring an execution
+      // already durable in this interval, it can proceed without scanning or
+      // writing any frontier state.
+      if (session.status !== 'active') return FORWARD_PROCEED;
 
       const frontier = session.conditionalOrderFrontierUtcMs;
       // Already certified through the target: nothing crossed here is unresolved,
@@ -705,10 +809,47 @@ export function useReplaySessions(
       try { reader = await openReader(); } catch { return FORWARD_ABORT; }
       if (!isCurrent()) return FORWARD_ABORT;
 
-      // No order exists, so the only question is whether this movement crosses a
+      // No conditional order exists, so the only question is whether this movement crosses a
       // trigger opportunity at all. If it does not, it commutes with any
       // concurrent CREATE and needs no durable ordering.
-      if (working.length === 0) return certifyOrderFree(session, reader, attempt);
+      if (working.length === 0 && protection.length === 0) return certifyOrderFree(session, reader, attempt);
+
+      if (protection.length > 0 && open !== null) {
+        const scan = await scanProtectiveOrdersForward(reader, {
+          session,
+          previousCursorUtcMs: frontier,
+          targetCursorUtcMs,
+        });
+        if (!isCurrent()) return FORWARD_ABORT;
+        if (scan.kind === 'failed') return FORWARD_ABORT;
+        if (scan.kind === 'no_trigger') {
+          // The manual-Exit certification capability is intentionally ignored:
+          // this checkpoint activates automatic forward execution only.
+          const evidence = await findLatestCanonicalClose(reader, {
+            series: session.series, fromCursorUtcMs: frontier, toCursorUtcMs: targetCursorUtcMs,
+          });
+          if (!isCurrent()) return FORWARD_ABORT;
+          if (evidence.kind === 'failed') return FORWARD_ABORT;
+          if (evidence.kind === 'no_close') return FORWARD_PROCEED;
+          return certifyThrough(session, targetCursorUtcMs, attempt);
+        }
+
+        const commit = await commitProtectiveTrigger(
+          session, { decision: scan.decision, bar: scan.bar }, open,
+          protection.map((order) => order.protectiveOrderId),
+          { displayTimeframe: snapshotNow.timeframe, speed: snapshotNow.speed }, isCurrent,
+        );
+        if (commit.kind === 'abandoned') return FORWARD_ABORT;
+        if (commit.kind === 'reclassify') {
+          publishFresh(commit.session);
+          if (attempt >= 1) return FORWARD_ABORT;
+          return classifyForward(commit.session, attempt + 1);
+        }
+        publishFresh(commit.session);
+        return commit.decisionUtcMs > previousCursorUtcMs && commit.decisionUtcMs <= targetCursorUtcMs
+          ? { kind: 'settled', cursorUtcMs: commit.decisionUtcMs }
+          : FORWARD_ABORT;
+      }
 
       const order = working[0];
       // The certification floor is the DURABLE frontier, never the in-memory
@@ -770,7 +911,7 @@ export function useReplaySessions(
     }
 
     return classifyForward(fresh, 0);
-  }, [adopt, commitPendingFill, hardFail]);
+  }, [adopt, commitPendingFill, commitProtectiveTrigger, hardFail]);
 
   /**
    * Installed on ACTIVE-SESSION PRESENCE alone.

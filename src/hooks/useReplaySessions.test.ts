@@ -3,13 +3,16 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   advanceConditionalOrderFrontier, appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated,
-  appendPendingOrderFill, appendPendingOrderReplaced, canonicalActionEqual, createBacktestSession,
+  appendPendingOrderFill, appendPendingOrderReplaced, appendProtectiveOrderCreated, appendProtectiveTrigger,
+  canonicalActionEqual, createBacktestSession,
   projectBacktestSession, sameSessionSeries,
   validateBacktestSession,
   workingPendingOrders,
   type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
+  type ProtectiveOrderCancellation, type ProtectiveOrderCreation, type ProtectiveTrigger,
 } from '@calculations/backtestSession.js';
 import { submitReplayEntryIntent } from '@components/replay/ReplayTradingPanel.js';
+import { workingProtectiveOrders } from '@calculations/protectiveOrder.js';
 import {
   REPLAY_CHECKPOINT_INTERVAL_MS, buildCanonicalReplayAction, captureReplayProgress, coalesceReplayCheckpoint,
   earliestPendingFillDecisionUtcMs, resolvePendingActionRecovery, samePendingOrderTerms, shouldPersistReplayCheckpoint,
@@ -21,6 +24,7 @@ import {
   BACKTEST_SESSIONS_STORAGE_KEY, createBacktestSessionRepository,
   type BacktestPendingCancelResult, type BacktestPendingFillResult, type BacktestPendingOrderCommands,
   type BacktestPendingPlaceResult, type BacktestPendingReplaceResult,
+  type BacktestProtectiveOrderCommands, type BacktestProtectiveOrderResult, type BacktestProtectiveTriggerResult,
   type BacktestSessionRepository, type BacktestRepositoryResult,
 } from '@services/backtestSessionRepository.js';
 import type { ForwardResolution, ForwardResolver, ReplayRuntime } from '@services/replayRuntime.js';
@@ -106,6 +110,37 @@ const PENDING_BARS: HistoricalBar[] = [
 const FLAT_BARS: HistoricalBar[] = PENDING_BARS.map((bar) => ({ ...bar, l: 120 }));
 /** The trigger produced by `PENDING_BARS[1]`: the bar starting at C, closing one minute later. */
 const TRIGGER_UTC_MS = T0 + 60_000;
+const STOP_ID = '88888888-8888-4888-8888-888888888888';
+const TAKE_ID = '99999999-9999-4999-8999-999999999999';
+
+function protectedSession(
+  side: 'long' | 'short' = 'long', types: readonly ('stop_loss' | 'take_profit')[] = ['stop_loss'],
+): BacktestSession {
+  const entered = appendBacktestAction(session(), { ...action(), side },
+    { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, ISO);
+  return types.reduce((current, type) => appendProtectiveOrderCreated(current, {
+    protectiveOrderId: type === 'stop_loss' ? STOP_ID : TAKE_ID,
+    tradeId: TID,
+    type,
+    price: side === 'long'
+      ? (type === 'stop_loss' ? 99 : 101)
+      : (type === 'stop_loss' ? 101 : 99),
+    capturedReferencePrice: 100,
+  }, { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, ISO), entered);
+}
+
+function protectiveTriggerBar(
+  side: 'long' | 'short', type: 'stop_loss' | 'take_profit', gap = false, startUtcMs = T0,
+): HistoricalBar {
+  if (side === 'long' && type === 'stop_loss') {
+    return { t: startUtcMs, o: gap ? 98 : 100, h: 100, l: 98, c: 99, v: 1 };
+  }
+  if (side === 'short' && type === 'stop_loss') {
+    return { t: startUtcMs, o: gap ? 102 : 100, h: 102, l: 100, c: 101, v: 1 };
+  }
+  if (side === 'long') return { t: startUtcMs, o: 100, h: 102, l: 100, c: 101, v: 1 };
+  return { t: startUtcMs, o: 100, h: 100, l: 98, c: 99, v: 1 };
+}
 
 /**
  * A session holding ONE working pending order. `sessionId` and `price` are
@@ -153,13 +188,14 @@ function cancelledOrderSession(): BacktestSession {
   return appendPendingOrderCancelled(orderSession(), OID, { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, '2026-08-14T12:04:00.000Z');
 }
 
-interface RecordingReader extends HistoricalBarReader { reads: HistoricalReadRequest[] }
+interface RecordingReader extends HistoricalBarReader { reads: HistoricalReadRequest[]; availabilityCalls: number }
 
 function barReader(bars: HistoricalBar[], failReads = false): RecordingReader {
   const reads: HistoricalReadRequest[] = [];
   return {
-    reads,
+    reads, availabilityCalls: 0,
     async getLocalAvailability(): Promise<HistoricalAvailability> {
+      this.availabilityCalls += 1;
       return { available: true, observedFirstUtcMs: bars[0].t, observedLastUtcMs: bars[bars.length - 1].t, observedDays: ['2023-11-14'] };
     },
     async readBars(request: HistoricalReadRequest): Promise<HistoricalReadResult> {
@@ -170,7 +206,7 @@ function barReader(bars: HistoricalBar[], failReads = false): RecordingReader {
   };
 }
 
-class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderCommands {
+class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderCommands, BacktestProtectiveOrderCommands {
   sessions: BacktestSession[];
   listCalls = 0;
   createCalls: BacktestSession[] = [];
@@ -214,6 +250,10 @@ class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderC
   frontierQueue: Array<Promise<BacktestRepositoryResult<BacktestSession>>> = [];
   /** Runs INSIDE the frontier command, so a concurrent writer can be simulated mid-flight. */
   frontierHook: ((targetUtcMs: number) => void) | undefined = undefined;
+  protectiveTriggerCalls: Array<{ sessionId: string; expectedRevision: number; command: ProtectiveTrigger }> = [];
+  protectiveTriggerRawCommands: ProtectiveTrigger[] = [];
+  protectiveTriggerQueue: Array<Promise<BacktestProtectiveTriggerResult>> = [];
+  protectiveTriggerHook: ((command: ProtectiveTrigger) => void) | undefined = undefined;
 
   constructor(sessions: BacktestSession[]) { this.sessions = clone(sessions); }
 
@@ -399,6 +439,45 @@ class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderC
     this.replace(next); return { ok: true as const, value: clone(next) };
   }
 
+  async createProtectiveOrder(
+    _sessionId: string, _expectedRevision: number, _creation: ProtectiveOrderCreation,
+    _progress: SessionProgress, _updatedAt: string,
+  ): Promise<BacktestProtectiveOrderResult> {
+    return { ok: false, code: 'invalid_protection', message: 'not exercised by this hook' };
+  }
+
+  async cancelProtectiveOrder(
+    _sessionId: string, _expectedRevision: number, _cancellation: ProtectiveOrderCancellation,
+    _progress: SessionProgress, _updatedAt: string,
+  ): Promise<BacktestProtectiveOrderResult> {
+    return { ok: false, code: 'invalid_protection', message: 'not exercised by this hook' };
+  }
+
+  async resolveProtectiveTrigger(
+    sessionId: string, expectedRevision: number, command: ProtectiveTrigger, updatedAt: string,
+  ): Promise<BacktestProtectiveTriggerResult> {
+    this.protectiveTriggerRawCommands.push(command);
+    this.protectiveTriggerCalls.push({ sessionId, expectedRevision, command: clone(command) });
+    const hook = this.protectiveTriggerHook; if (hook !== undefined) hook(command);
+    const queued = this.protectiveTriggerQueue.shift(); if (queued) return queued;
+    const current = this.sessions.find((item) => item.sessionId === sessionId)!;
+    const landed = current.actions.some((action) => action.actionId === command.actionId)
+      && current.protectionEvents.some((event) => event.kind === 'FILLED'
+        && event.protectiveOrderId === command.protectiveOrderId && event.actionId === command.actionId);
+    if (landed) return { ok: true, value: clone(current), idempotent: true };
+    if (current.revision !== expectedRevision) {
+      return { ok: false, code: 'stale_revision', message: 'stale_revision' };
+    }
+    let next: BacktestSession;
+    try { next = appendProtectiveTrigger(current, command, updatedAt); }
+    catch (error) {
+      const code = error instanceof Error && error.message === 'protective_trigger_mismatch'
+        ? 'protective_trigger_mismatch' as const : 'invalid_protection' as const;
+      return { ok: false, code, message: code };
+    }
+    this.replace(next); return { ok: true, value: clone(next) };
+  }
+
   replace(value: BacktestSession) {
     this.sessions = [clone(value), ...this.sessions.filter((item) => item.sessionId !== value.sessionId)];
   }
@@ -531,13 +610,14 @@ async function mountController(
 }
 
 /** The full port the controller now depends on: the released commands plus the pending-order ones. */
-type SessionRepositoryPort = BacktestSessionRepository & BacktestPendingOrderCommands;
+type SessionRepositoryPort = BacktestSessionRepository & BacktestPendingOrderCommands & BacktestProtectiveOrderCommands;
 
 interface ProductionMountedHarness<T extends SessionRepositoryPort = RepositoryStub> {
   repository: T;
   runtime: ReplayRuntime;
   state(): ReplaySessionsState;
   select(sessionId?: string): Promise<void>;
+  playFrame(elapsedMs: number): Promise<void>;
   unmount(): Promise<void>;
 }
 
@@ -573,9 +653,12 @@ async function mountProductionController(
   const reader = suppliedReader ?? defaultReader;
   const openReader = vi.fn(async () => reader);
   let frameId = 0;
+  let perfMs = 0;
+  const frames = new Map<number, FrameRequestCallback>();
   const runtime = createReplayRuntime({
-    openReader, monotonicNow: () => 0,
-    requestFrame: () => { frameId += 1; return frameId; }, cancelFrame: () => {},
+    openReader, monotonicNow: () => perfMs,
+    requestFrame: (callback) => { frameId += 1; frames.set(frameId, callback); return frameId; },
+    cancelFrame: (id) => { frames.delete(id); },
     visibility: { isHidden: () => false, add: () => {}, remove: () => {} },
   });
   runtime.attach();
@@ -598,6 +681,13 @@ async function mountProductionController(
   return {
     repository, runtime, state: () => currentState,
     async select(sessionId = initial.sessionId) { await act(async () => { await currentState.selectSession(sessionId); }); },
+    async playFrame(elapsedMs) {
+      runtime.play(); perfMs += elapsedMs;
+      const next = [...frames.entries()][0];
+      if (next === undefined) throw new Error('missing frame');
+      frames.delete(next[0]);
+      await act(async () => { next[1](perfMs); await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
+    },
     async unmount() { runtime.detach(); await act(async () => root.unmount()); },
   };
 }
@@ -2273,6 +2363,340 @@ describe('B2e-c3 — forward resolver installation', () => {
     expect(h.runtime.forwardResolver).toBe(installed);
     await h.unmount();
   });
+});
+
+describe('B2e-f3b-b — unified conditional forward orchestration', () => {
+  async function mountProtected(
+    initial: BacktestSession, bars: HistoricalBar[], repository = new RepositoryStub([initial]),
+  ) {
+    const reader = barReader(bars);
+    const h = await mountController([initial], repository, async () => reader);
+    await select(h);
+    reader.reads.length = 0;
+    repository.frontierCalls.length = 0;
+    return { ...h, reader };
+  }
+
+  it('dispatches Flat + pending only to pending and Open + protection only to protective', async () => {
+    const pending = await mountController([orderSession()], new RepositoryStub([orderSession()]),
+      async () => barReader(PENDING_BARS));
+    await select(pending);
+    await act(async () => { await pending.runtime.resolveForward(T0, T0 + 120_000); });
+    expect(pending.repository.fillCalls).toHaveLength(1);
+    expect(pending.repository.protectiveTriggerCalls).toHaveLength(0);
+    await pending.unmount();
+
+    const bar = protectiveTriggerBar('long', 'stop_loss');
+    const protective = await mountProtected(protectedSession(), [bar]);
+    const outcome = await act(async () => protective.runtime.resolveForward(T0, T0 + 120_000));
+    expect(outcome).toEqual({ kind: 'settled', cursorUtcMs: TRIGGER_UTC_MS });
+    expect(protective.repository.fillCalls).toHaveLength(0);
+    expect(protective.repository.protectiveTriggerCalls).toHaveLength(1);
+    await protective.unmount();
+  });
+
+  it('keeps the no-conditional no-close path write-free and allocation-free', async () => {
+    const uuid = vi.spyOn(globalThis.crypto, 'randomUUID');
+    const reader = barReader([protectiveTriggerBar('long', 'stop_loss')]);
+    const h = await mountController([session()], new RepositoryStub([session()]),
+      async () => reader);
+    await select(h);
+    uuid.mockClear();
+    const outcome = await act(async () => h.runtime.resolveForward(T0, T0 + 30_000));
+    expect(outcome).toEqual({ kind: 'proceed' });
+    expect(h.repository.fillCalls).toHaveLength(0);
+    expect(h.repository.protectiveTriggerCalls).toHaveLength(0);
+    expect(h.repository.frontierCalls).toHaveLength(0);
+    expect(reader.availabilityCalls).toBe(2);
+    expect(uuid).not.toHaveBeenCalled();
+    uuid.mockRestore();
+    await h.unmount();
+  });
+
+  it('fails closed on impossible cross-family and Flat + protection states', async () => {
+    const dual: BacktestSession = {
+      ...protectedSession(),
+      orderEvents: [{ kind: 'created', orderId: OID, eventUtcMs: T0,
+        type: 'buy_limit', price: 90, quantity: 1 }],
+    };
+    const flatProtected: BacktestSession = {
+      ...session(), protectionEvents: protectedSession().protectionEvents,
+    };
+    for (const invalid of [dual, flatProtected]) {
+      const h = await mountController([invalid], new RepositoryStub([invalid]),
+        async () => barReader([protectiveTriggerBar('long', 'stop_loss')]));
+      await select(h);
+      h.repository.frontierCalls.length = 0;
+      const outcome = await act(async () => h.runtime.resolveForward(T0, T0 + 120_000));
+      expect(outcome).toEqual({ kind: 'abort' });
+      expect(h.repository.fillCalls).toHaveLength(0);
+      expect(h.repository.protectiveTriggerCalls).toHaveLength(0);
+      expect(h.repository.frontierCalls).toHaveLength(0);
+      expect(h.state().safetyBlocked).toBe(true);
+      await h.unmount();
+    }
+  });
+
+  for (const testCase of [
+    { side: 'long', type: 'stop_loss', gap: true },
+    { side: 'short', type: 'stop_loss', gap: false },
+    { side: 'long', type: 'take_profit', gap: false },
+    { side: 'short', type: 'take_profit', gap: false },
+  ] as const) {
+    it(`executes ${testCase.side} ${testCase.type} with canonical evidence and stops at T`, async () => {
+      const bar = protectiveTriggerBar(testCase.side, testCase.type, testCase.gap);
+      const h = await mountProtected(protectedSession(testCase.side, [testCase.type]), [bar]);
+      const outcome = await act(async () => h.runtime.resolveForward(T0, T0 + 180_000));
+      expect(outcome).toEqual({ kind: 'settled', cursorUtcMs: TRIGGER_UTC_MS });
+      expect(h.repository.protectiveTriggerCalls).toHaveLength(1);
+      const call = h.repository.protectiveTriggerCalls[0].command;
+      expect(h.repository.protectiveTriggerRawCommands[0].bar).toBe(bar);
+      expect(call.decision).toMatchObject({
+        protectiveOrderId: testCase.type === 'stop_loss' ? STOP_ID : TAKE_ID,
+        tradeId: TID, type: testCase.type, decisionUtcMs: TRIGGER_UTC_MS,
+      });
+      expect(call.bar).toEqual(bar);
+      const durable = h.repository.sessions[0];
+      expect(durable.cursorUtcMs).toBe(TRIGGER_UTC_MS);
+      expect(durable.conditionalOrderFrontierUtcMs).toBe(TRIGGER_UTC_MS);
+      expect(durable.actions[durable.actions.length - 1]).toMatchObject({ kind: 'exit', quantity: 1,
+        fill: { decisionUtcMs: TRIGGER_UTC_MS, protectiveOrderId: call.protectiveOrderId } });
+      await h.unmount();
+    });
+  }
+
+  it('delegates OCO Exit-All and sibling cancellation to the one durable command', async () => {
+    const initial = protectedSession('long', ['stop_loss', 'take_profit']);
+    const h = await mountProtected(initial, [protectiveTriggerBar('long', 'stop_loss')]);
+    const outcome = await act(async () => h.runtime.resolveForward(T0, T0 + 180_000));
+    expect(outcome).toEqual({ kind: 'settled', cursorUtcMs: TRIGGER_UTC_MS });
+    expect(h.repository.protectiveTriggerCalls).toHaveLength(1);
+    expect(h.repository.protectiveTriggerCalls[0].command.expectedSiblingProtectiveOrderId).toBe(TAKE_ID);
+    const durable = h.repository.sessions[0];
+    expect(workingProtectiveOrders(durable.protectionEvents)).toHaveLength(0);
+    expect(durable.protectionEvents.filter((event) => event.kind === 'FILLED')).toHaveLength(1);
+    expect(durable.protectionEvents.filter((event) => event.kind === 'CANCELLED')).toHaveLength(1);
+    expect(h.repository.frontierCalls).toHaveLength(0);
+    await h.unmount();
+  });
+
+  it('separates stable no-trigger certification from no-close elision', async () => {
+    const noTriggerBar: HistoricalBar = { t: T0, o: 100, h: 100, l: 100, c: 100, v: 1 };
+    const withClose = await mountProtected(protectedSession(), [noTriggerBar]);
+    const certified = await act(async () => withClose.runtime.resolveForward(T0, T0 + 120_000));
+    expect(certified).toEqual({ kind: 'proceed' });
+    expect(withClose.repository.protectiveTriggerCalls).toHaveLength(0);
+    expect(withClose.repository.frontierCalls.map((call) => call.targetUtcMs)).toEqual([T0 + 120_000]);
+    expect(storedFrontier(withClose)).toBe(T0 + 120_000);
+    expect(withClose.repository.appendCalls).toHaveLength(0);
+    await withClose.unmount();
+
+    const noClose = await mountProtected(protectedSession(), [noTriggerBar]);
+    const elided = await act(async () => noClose.runtime.resolveForward(T0, T0 + 30_000));
+    expect(elided).toEqual({ kind: 'proceed' });
+    expect(noClose.repository.protectiveTriggerCalls).toHaveLength(0);
+    expect(noClose.repository.frontierCalls).toHaveLength(0);
+    expect(storedFrontier(noClose)).toBe(T0);
+    expect(noClose.repository.appendCalls).toHaveLength(0);
+    await noClose.unmount();
+  });
+
+  it('uses only durable F across rewind and never rescans certified history', async () => {
+    const F = T0 + 60_000;
+    const initial = { ...protectedSession(), cursorUtcMs: T0, conditionalOrderFrontierUtcMs: F };
+    const bar = protectiveTriggerBar('long', 'stop_loss', false, F);
+    const h = await mountProtected(initial, [bar]);
+    const outcome = await act(async () => h.runtime.resolveForward(T0, T0 + 180_000));
+    expect(outcome).toEqual({ kind: 'settled', cursorUtcMs: F + 60_000 });
+    expect(h.reader.reads[0].fromUtcMs).toBe(F - 60_000 + 1);
+    expect(h.repository.protectiveTriggerCalls[0].command.decision.decisionUtcMs).toBeGreaterThan(F);
+    await h.unmount();
+
+    const covered = { ...protectedSession(), cursorUtcMs: T0, conditionalOrderFrontierUtcMs: T0 + 600_000 };
+    const already = await mountProtected(covered, [protectiveTriggerBar('long', 'stop_loss')]);
+    const proceed = await act(async () => already.runtime.resolveForward(T0, T0 + 120_000));
+    expect(proceed).toEqual({ kind: 'proceed' });
+    expect(already.reader.reads).toHaveLength(0);
+    expect(storedFrontier(already)).toBe(T0 + 600_000);
+    await already.unmount();
+  });
+
+  it('reclassifies a stale protective candidate once and fails safely on a second conflict', async () => {
+    const initial = protectedSession();
+    const repository = new RepositoryStub([initial]);
+    repository.protectiveTriggerQueue = [
+      Promise.resolve({ ok: false, code: 'stale_revision', message: 'stale_revision' }),
+      Promise.resolve({ ok: false, code: 'stale_revision', message: 'stale_revision' }),
+    ];
+    const h = await mountProtected(initial, [protectiveTriggerBar('long', 'stop_loss')], repository);
+    const outcome = await act(async () => h.runtime.resolveForward(T0, T0 + 180_000));
+    expect(outcome).toEqual({ kind: 'abort' });
+    expect(repository.protectiveTriggerCalls).toHaveLength(2);
+    expect(h.reader.reads.length).toBeGreaterThanOrEqual(2);
+    expect(repository.sessions[0].actions).toHaveLength(1);
+    expect(h.state().safetyBlocked).toBe(false);
+    await h.unmount();
+  });
+
+  it('reclassifies fresh when protection disappears instead of retargeting the stale command', async () => {
+    const initial = protectedSession();
+    const repository = new RepositoryStub([initial]);
+    repository.protectiveTriggerHook = () => {
+      repository.protectiveTriggerHook = undefined;
+      const current = repository.sessions[0];
+      repository.replace({ ...current, revision: current.revision + 1,
+        protectionEvents: [...current.protectionEvents,
+          { kind: 'CANCELLED', protectiveOrderId: STOP_ID, eventUtcMs: T0 }] });
+    };
+    const h = await mountProtected(initial, [protectiveTriggerBar('long', 'stop_loss')], repository);
+    const outcome = await act(async () => h.runtime.resolveForward(T0, T0 + 180_000));
+    expect(outcome).toEqual({ kind: 'proceed' });
+    expect(repository.protectiveTriggerCalls).toHaveLength(1);
+    expect(repository.sessions[0].actions).toHaveLength(1);
+    await h.unmount();
+  });
+
+  it('rescans from a concurrently advanced F and mints a new semantic identity', async () => {
+    const initial = protectedSession();
+    const repository = new RepositoryStub([initial]);
+    repository.protectiveTriggerHook = () => {
+      repository.protectiveTriggerHook = undefined;
+      repository.replace(advanceConditionalOrderFrontier(repository.sessions[0], T0 + 30_000));
+    };
+    const h = await mountProtected(initial, [protectiveTriggerBar('long', 'stop_loss')], repository);
+    const outcome = await act(async () => h.runtime.resolveForward(T0, T0 + 180_000));
+    expect(outcome).toEqual({ kind: 'settled', cursorUtcMs: TRIGGER_UTC_MS });
+    expect(repository.protectiveTriggerCalls).toHaveLength(2);
+    expect(repository.protectiveTriggerCalls[1].expectedRevision).toBe(repository.sessions[0].revision - 1);
+    expect(repository.protectiveTriggerCalls[1].command.actionId)
+      .not.toBe(repository.protectiveTriggerCalls[0].command.actionId);
+    expect(h.reader.reads.some((read) => read.fromUtcMs === T0 - 60_000 + 30_001)).toBe(true);
+    await h.unmount();
+  });
+
+  it('reclassifies a changed protective lifecycle and binds the new sibling exactly once', async () => {
+    const initial = protectedSession();
+    const repository = new RepositoryStub([initial]);
+    repository.protectiveTriggerHook = () => {
+      repository.protectiveTriggerHook = undefined;
+      repository.replace(appendProtectiveOrderCreated(repository.sessions[0], {
+        protectiveOrderId: TAKE_ID, tradeId: TID, type: 'take_profit', price: 101,
+        capturedReferencePrice: 100,
+      }, { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, ISO));
+    };
+    const h = await mountProtected(initial, [protectiveTriggerBar('long', 'stop_loss')], repository);
+    const outcome = await act(async () => h.runtime.resolveForward(T0, T0 + 180_000));
+    expect(outcome).toEqual({ kind: 'settled', cursorUtcMs: TRIGGER_UTC_MS });
+    expect(repository.protectiveTriggerCalls).toHaveLength(2);
+    expect(repository.protectiveTriggerCalls[0].command.expectedSiblingProtectiveOrderId).toBeNull();
+    expect(repository.protectiveTriggerCalls[1].command.expectedSiblingProtectiveOrderId).toBe(TAKE_ID);
+    expect(repository.sessions[0].protectionEvents.filter((event) => event.kind === 'CANCELLED')).toHaveLength(1);
+    await h.unmount();
+  });
+
+  it('adopts a concurrent protective execution and settles at its T without duplicate apply', async () => {
+    const initial = protectedSession();
+    const repository = new RepositoryStub([initial]);
+    repository.protectiveTriggerHook = (command) => {
+      repository.protectiveTriggerHook = undefined;
+      repository.replace(appendProtectiveTrigger(repository.sessions[0], {
+        ...command, actionId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', clientCreatedAt: ISO,
+      }, ISO));
+    };
+    repository.protectiveTriggerQueue = [
+      Promise.resolve({ ok: false, code: 'stale_revision', message: 'stale_revision' }),
+    ];
+    const h = await mountProtected(initial, [protectiveTriggerBar('long', 'stop_loss')], repository);
+    const outcome = await act(async () => h.runtime.resolveForward(T0, T0 + 180_000));
+    expect(outcome).toEqual({ kind: 'settled', cursorUtcMs: TRIGGER_UTC_MS });
+    expect(repository.protectiveTriggerCalls).toHaveLength(1);
+    expect(repository.sessions[0].actions.filter((candidate) => candidate.kind === 'exit')).toHaveLength(1);
+    await h.unmount();
+  });
+
+  it('aborts a failed protective scan without moving or downgrading to order-free', async () => {
+    const initial = protectedSession();
+    const reader = barReader([protectiveTriggerBar('long', 'stop_loss')], true);
+    const repository = new RepositoryStub([initial]);
+    const h = await mountController([initial], repository, async () => reader);
+    await select(h);
+    repository.frontierCalls.length = 0;
+    const outcome = await act(async () => h.runtime.resolveForward(T0, T0 + 180_000));
+    expect(outcome).toEqual({ kind: 'abort' });
+    expect(repository.protectiveTriggerCalls).toHaveLength(0);
+    expect(repository.frontierCalls).toHaveLength(0);
+    expect(repository.sessions[0].cursorUtcMs).toBe(T0);
+    await h.unmount();
+  });
+
+  it('retries outcome_unknown with identical identity and exact scan evidence when landed', async () => {
+    const initial = protectedSession();
+    const repository = new RepositoryStub([initial]);
+    let first = true;
+    repository.protectiveTriggerHook = (command) => {
+      if (!first) return;
+      first = false;
+      repository.replace(appendProtectiveTrigger(repository.sessions[0], command, ISO));
+    };
+    repository.protectiveTriggerQueue = [
+      Promise.resolve({ ok: false, code: 'outcome_unknown', message: 'outcome_unknown' }),
+    ];
+    const bar = protectiveTriggerBar('long', 'stop_loss');
+    const h = await mountProtected(initial, [bar], repository);
+    const outcome = await act(async () => h.runtime.resolveForward(T0, T0 + 180_000));
+    expect(outcome).toEqual({ kind: 'settled', cursorUtcMs: TRIGGER_UTC_MS });
+    expect(repository.protectiveTriggerCalls).toHaveLength(2);
+    const [firstCall, retry] = repository.protectiveTriggerCalls.map((call) => call.command);
+    expect(retry).toEqual(firstCall);
+    expect(repository.protectiveTriggerRawCommands[1]).toBe(repository.protectiveTriggerRawCommands[0]);
+    expect(firstCall.bar).toEqual(bar);
+    expect(repository.sessions[0].actions.filter((candidate) => candidate.kind === 'exit')).toHaveLength(1);
+    await h.unmount();
+  });
+
+  it('retries outcome_unknown unchanged as the same command and performs one durable mutation', async () => {
+    const initial = protectedSession();
+    const repository = new RepositoryStub([initial]);
+    repository.protectiveTriggerQueue = [
+      Promise.resolve({ ok: false, code: 'outcome_unknown', message: 'outcome_unknown' }),
+    ];
+    const h = await mountProtected(initial, [protectiveTriggerBar('long', 'stop_loss')], repository);
+    const outcome = await act(async () => h.runtime.resolveForward(T0, T0 + 180_000));
+    expect(outcome).toEqual({ kind: 'settled', cursorUtcMs: TRIGGER_UTC_MS });
+    expect(repository.protectiveTriggerCalls).toHaveLength(2);
+    expect(repository.protectiveTriggerCalls[1].command).toEqual(repository.protectiveTriggerCalls[0].command);
+    expect(repository.sessions[0].revision).toBe(initial.revision + 1);
+    expect(repository.sessions[0].actions.filter((candidate) => candidate.kind === 'exit')).toHaveLength(1);
+    await h.unmount();
+  });
+
+  for (const movement of ['step', 'play', 'goto'] as const) {
+    it(`${movement} uses the shared authority and publishes T instead of B`, async () => {
+      const initial = protectedSession();
+      const repository = new RepositoryStub([initial]);
+      const bars = [
+        protectiveTriggerBar('long', 'stop_loss'),
+        { t: T0 + 60_000, o: 100, h: 100, l: 100, c: 100, v: 1 },
+        { t: T0 + 120_000, o: 100, h: 100, l: 100, c: 100, v: 1 },
+      ];
+      const h = await mountProductionController(initial, repository, undefined, barReader(bars));
+      await h.select();
+
+      if (movement === 'step') {
+        expect(await act(async () => h.runtime.stepForward())).toBe(true);
+      } else if (movement === 'goto') {
+        expect(await act(async () => h.runtime.goTo(T0 + 120_000))).toBe(true);
+      } else {
+        await h.playFrame(120_000);
+      }
+
+      expect(h.runtime.getSnapshot().nowUtcMs).toBe(TRIGGER_UTC_MS);
+      expect(h.runtime.getSnapshot().playState).toBe('paused');
+      expect(repository.protectiveTriggerCalls).toHaveLength(1);
+      expect(repository.sessions[0].cursorUtcMs).toBe(TRIGGER_UTC_MS);
+      await h.unmount();
+    });
+  }
 });
 
 describe('B2e-c3 — fresh repository authority', () => {

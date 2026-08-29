@@ -1,12 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
 import resolverSource from './protectiveOrderResolver.ts?raw';
+import * as calculationApi from '@calculations/backtestSession.js';
+import * as resolverApi from './protectiveOrderResolver.js';
 import type { BacktestAction, BacktestSession } from '@apptypes/backtestSession.js';
 import { DAY_MS, MINUTE_MS, utcDayOf, type HistoricalBar } from '@apptypes/marketData.js';
 import type { ProtectiveOrderEvent } from '@apptypes/protectiveOrder.js';
 import type {
   HistoricalAvailability, HistoricalBarReader, HistoricalReadRequest, HistoricalReadResult,
 } from './historicalBarReader.js';
-import { scanProtectiveOrdersForward, type ProtectiveScanRequest } from './protectiveOrderResolver.js';
+import {
+  scanProtectiveOrdersForward, verifyManualExitNoTriggerCertification,
+  type ProtectiveScanRequest,
+} from './protectiveOrderResolver.js';
 
 const DAY1 = Date.UTC(2026, 7, 20);
 const DAY2 = DAY1 + DAY_MS;
@@ -104,7 +109,10 @@ function request(overrides: Partial<ProtectiveScanRequest> = {}): ProtectiveScan
 describe('canonical protective scan bounds and authority', () => {
   it('uses exact (F,B] bounds, canonical 1m session series, and two availability reads', async () => {
     const source = reader();
-    expect(await scanProtectiveOrdersForward(source, request())).toEqual({ kind: 'no_trigger' });
+    const result = await scanProtectiveOrdersForward(source, request());
+    expect(result).toMatchObject({ kind: 'no_trigger', certification: expect.any(Object) });
+    if (result.kind !== 'no_trigger') throw new Error('expected no_trigger');
+    expect(verifyManualExitNoTriggerCertification(result.certification, session(), F, B)).toBe(true);
     expect(source.readCalls).toEqual([{
       series: session().series, fromUtcMs: F - MINUTE_MS + 1, toUtcMs: B - MINUTE_MS + 1,
     }]);
@@ -113,8 +121,9 @@ describe('canonical protective scan bounds and authority', () => {
 
   it('does no reader work for a non-advancing valid interval', async () => {
     const source = reader();
-    expect(await scanProtectiveOrdersForward(source, request({ targetCursorUtcMs: F })))
-      .toEqual({ kind: 'no_trigger' });
+    const result = await scanProtectiveOrdersForward(source, request({ targetCursorUtcMs: F }));
+    expect(result).toEqual({ kind: 'no_trigger' });
+    expect(result).not.toHaveProperty('certification');
     expect(source.readCalls).toEqual([]);
     expect(source.availabilityCalls).toBe(0);
   });
@@ -149,7 +158,7 @@ describe('lifecycle projection advances at each canonical close', () => {
     const trigger = bar(start, { l: 99 });
     const atClose = session({ protectionEvents: [created({ eventUtcMs: close })] });
     expect(await scanProtectiveOrdersForward(reader({ bars: [trigger] }), request({ session: atClose })))
-      .toEqual({ kind: 'no_trigger' });
+      .toMatchObject({ kind: 'no_trigger', certification: expect.any(Object) });
     const midBar = session({ protectionEvents: [created({ eventUtcMs: start + 1 })] });
     expect(await scanProtectiveOrdersForward(reader({ bars: [trigger] }), request({ session: midBar })))
       .toMatchObject({ kind: 'first_trigger', decision: { decisionUtcMs: close } });
@@ -160,7 +169,7 @@ describe('lifecycle projection advances at each canonical close', () => {
     const second = bar(F + MINUTE_MS, { l: 99 });
     const cancelledBefore = session({ protectionEvents: [created(), cancelled(STOP_ID, second.t + MINUTE_MS - 1)] });
     expect(await scanProtectiveOrdersForward(reader({ bars: [first, second] }), request({ session: cancelledBefore })))
-      .toEqual({ kind: 'no_trigger' });
+      .toMatchObject({ kind: 'no_trigger', certification: expect.any(Object) });
     const cancelledLater = session({ protectionEvents: [created(), cancelled(STOP_ID, second.t + MINUTE_MS + 1)] });
     expect(await scanProtectiveOrdersForward(reader({ bars: [first, second] }), request({ session: cancelledLater })))
       .toMatchObject({ kind: 'first_trigger', decision: { sourceBarStartUtcMs: second.t } });
@@ -180,7 +189,7 @@ describe('lifecycle projection advances at each canonical close', () => {
     const afterK = bar(k, { l: 99 });
     const simultaneous = session({ protectionEvents: [created({ eventUtcMs: k }), cancelled(STOP_ID, k)] });
     expect(await scanProtectiveOrdersForward(reader({ bars: [atK] }), request({ session: simultaneous })))
-      .toEqual({ kind: 'no_trigger' });
+      .toMatchObject({ kind: 'no_trigger', certification: expect.any(Object) });
 
     const replaced = session({ protectionEvents: [
       created(), cancelled(STOP_ID, k),
@@ -198,7 +207,7 @@ describe('lifecycle projection advances at each canonical close', () => {
     const secondStart = F + 2 * MINUTE_MS;
     const future = session({ protectionEvents: [created({ eventUtcMs: B + 1 })] });
     expect(await scanProtectiveOrdersForward(reader({ bars: [bar(firstStart, { l: 99 })] }), request({ session: future })))
-      .toEqual({ kind: 'no_trigger' });
+      .toMatchObject({ kind: 'no_trigger', certification: expect.any(Object) });
 
     const sequential = session({ protectionEvents: [
       created(), cancelled(STOP_ID, firstStart + MINUTE_MS),
@@ -306,6 +315,99 @@ describe('availability, read, and canonical-bar failures', () => {
       returnedFirstUtcMs: bars[0].t, returnedLastUtcMs: bars[bars.length - 1].t }) });
     expect(await scanProtectiveOrdersForward(source, request()))
       .toEqual({ kind: 'failed', reason: 'non_ascending' });
+  });
+});
+
+describe('resolver-owned manual Exit certification provenance', () => {
+  async function issue(input = session(), from = F, through = B) {
+    const result = await scanProtectiveOrdersForward(reader(), request({
+      session: input, previousCursorUtcMs: from, targetCursorUtcMs: through,
+    }));
+    expect(result).toMatchObject({ kind: 'no_trigger', certification: expect.any(Object) });
+    if (result.kind !== 'no_trigger' || result.certification === undefined) {
+      throw new Error('expected certified no_trigger');
+    }
+    return result.certification;
+  }
+
+  it('is authentic, rejects structural copies/plain objects, and verifies non-consumingly', async () => {
+    const input = session();
+    const certification = await issue(input);
+    expect(verifyManualExitNoTriggerCertification(certification, input, F, B)).toBe(true);
+    expect(verifyManualExitNoTriggerCertification(certification, input, F, B)).toBe(true);
+    expect(verifyManualExitNoTriggerCertification({ ...certification }, input, F, B)).toBe(false);
+    expect(verifyManualExitNoTriggerCertification(
+      {} as typeof certification, input, F, B,
+    )).toBe(false);
+  });
+
+  it('binds session, complete series, revision, exact F/E, trade, side, quantity, and every leg field', async () => {
+    const input = session();
+    const certification = await issue(input);
+    const changed: BacktestSession[] = [
+      { ...input, sessionId: '88888888-8888-4888-8888-888888888888' },
+      { ...input, series: { ...input.series, root: 'ES' } },
+      { ...input, series: { ...input.series, expiryYear: 2027 } },
+      { ...input, series: { ...input.series, expiryMonth: 12 } },
+      { ...input, revision: input.revision + 1 },
+      { ...input, actions: [{ ...marketEntry(), tradeId: NEXT_ID }],
+        protectionEvents: [{ ...created(), tradeId: NEXT_ID }] },
+      { ...input, actions: [marketEntry('short')] },
+      { ...input, actions: [{ ...marketEntry(), quantity: 3 }] },
+      { ...input, protectionEvents: [{ ...created(), protectiveOrderId: NEXT_ID }] },
+      { ...input, protectionEvents: [{ ...created(), tradeId: NEXT_ID }] },
+      { ...input, protectionEvents: [{ ...created(), type: 'take_profit' }] },
+      { ...input, protectionEvents: [{ ...created(), price: 99.5 }] },
+      { ...input, protectionEvents: [{ ...created(), eventUtcMs: DAY1 + 2 }] },
+      { ...input, protectionEvents: [created(), cancelled(STOP_ID, B)] },
+    ];
+    expect(verifyManualExitNoTriggerCertification(certification, input, F + 1, B)).toBe(false);
+    expect(verifyManualExitNoTriggerCertification(certification, input, F, B + 1)).toBe(false);
+    for (const candidate of changed) {
+      expect(verifyManualExitNoTriggerCertification(certification, candidate, F, B)).toBe(false);
+    }
+  });
+
+  it('returns no capability for empty, first_trigger, failed, and availability_changed outcomes', async () => {
+    const empty = await scanProtectiveOrdersForward(reader(), request({ targetCursorUtcMs: F }));
+    const trigger = await scanProtectiveOrdersForward(reader({ bars: [bar(F, { l: 99 })] }), request());
+    const failed = await scanProtectiveOrdersForward(reader({ availability: { available: false } }), request());
+    const changed = await scanProtectiveOrdersForward(reader({
+      availability: [availability(), availability([utcDayOf(DAY1), utcDayOf(DAY2)])],
+    }), request());
+    for (const result of [empty, trigger, failed, changed]) expect(result).not.toHaveProperty('certification');
+  });
+
+  it('does not resolve or expose certification before the final availability check completes', async () => {
+    let release!: (value: HistoricalAvailability) => void;
+    const finalAvailability = new Promise<HistoricalAvailability>((resolve) => { release = resolve; });
+    let calls = 0;
+    const source: HistoricalBarReader = {
+      async getLocalAvailability() {
+        calls += 1;
+        return calls === 1 ? availability() : finalAvailability;
+      },
+      async readBars() {
+        return { ok: true, bars: [], returnedFirstUtcMs: null, returnedLastUtcMs: null };
+      },
+    };
+    let settled = false;
+    const pending = scanProtectiveOrdersForward(source, request()).then((result) => {
+      settled = true;
+      return result;
+    });
+    await vi.waitFor(() => expect(calls).toBe(2));
+    expect(settled).toBe(false);
+    release(availability());
+    const result = await pending;
+    expect(result).toMatchObject({ kind: 'no_trigger', certification: expect.any(Object) });
+  });
+
+  it('exports verification but no generic certification creator from either public module', () => {
+    expect(Object.keys(calculationApi).filter((name) => /Certification/i.test(name))).toEqual([]);
+    expect(Object.keys(resolverApi).filter((name) => /Certification/i.test(name)))
+      .toEqual(['verifyManualExitNoTriggerCertification']);
+    expect(resolverSource).not.toMatch(/export\s+function\s+(?:certify|mint|create)\w*Certification/i);
   });
 });
 

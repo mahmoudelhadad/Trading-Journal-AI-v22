@@ -123,9 +123,10 @@ export interface ReplaySessionsState {
  * restated here rather than inherited from one of them.
  */
 type ReplayFailureCode =
-  | BacktestPendingFillFailureCode | 'behind_frontier' | 'frontier_unresolved';
+  | BacktestPendingFillFailureCode | 'behind_frontier' | 'frontier_unresolved'
+  | 'protective_certification_required' | 'protection_working';
 
-const resultMessage = (code: ReplayFailureCode) => ({
+const resultMessage = (code: ReplayFailureCode) => (({
   stale_revision: 'This session changed in another tab. Reload the session before continuing.',
   outcome_unknown: 'The save outcome is unknown. Reload the session to resolve it safely.',
   id_collision: 'A saved action identity conflicts with this command. The session is safety-blocked.',
@@ -145,7 +146,7 @@ const resultMessage = (code: ReplayFailureCode) => ({
   pending_trigger_mismatch: 'The pending order no longer resolves against the scanned bar.',
   behind_frontier: 'The Replay cursor is behind resolved pending-order history.',
   frontier_unresolved: 'Pending history is not resolved through that instant yet.',
-}[code] ?? code);
+} as Partial<Record<ReplayFailureCode, string>>)[code] ?? code);
 
 export const REPLAY_CHECKPOINT_INTERVAL_MS = 1000;
 

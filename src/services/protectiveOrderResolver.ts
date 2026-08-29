@@ -2,7 +2,7 @@
 import type { BacktestSession } from '@apptypes/backtestSession.js';
 import type { HistoricalSeriesIdentity } from '@apptypes/marketData.js';
 import type { ProtectiveOrderCreatedEvent } from '@apptypes/protectiveOrder.js';
-import { validateBacktestSession } from '@calculations/backtestSession.js';
+import { projectBacktestSession, validateBacktestSession } from '@calculations/backtestSession.js';
 import {
   isStrictlyAscendingByBarStart, pendingScanWindow, planPendingScanChunks,
 } from '@calculations/pendingResolution.js';
@@ -30,9 +30,30 @@ export type ProtectiveScanFailureReason =
   | 'availability_changed';
 
 export type ProtectiveResolutionResult =
-  | { kind: 'no_trigger' }
+  | { kind: 'no_trigger'; certification?: ManualExitNoTriggerCertification }
   | { kind: 'first_trigger'; decision: ProtectiveTriggerDecision }
   | { kind: 'failed'; reason: ProtectiveScanFailureReason };
+
+declare const manualExitCertificationBrand: unique symbol;
+
+/** Opaque resolver-issued authority for one stable advancing no-trigger scan. */
+export interface ManualExitNoTriggerCertification {
+  readonly [manualExitCertificationBrand]: true;
+}
+
+interface ManualExitCertificationPayload {
+  sessionId: string;
+  sessionRevision: number;
+  series: HistoricalSeriesIdentity;
+  scannedFromFrontierUtcMs: number;
+  scannedThroughUtcMs: number;
+  tradeId: string;
+  side: 'long' | 'short';
+  remainingQuantity: number;
+  legs: readonly ProtectiveResolutionLeg[];
+}
+
+const manualExitCertifications = new WeakMap<object, ManualExitCertificationPayload>();
 
 function sameAvailability(left: HistoricalAvailability, right: HistoricalAvailability): boolean {
   if (!left.available || !right.available) return left.available === right.available;
@@ -64,6 +85,66 @@ function protectiveLegsOf(session: BacktestSession): ProtectiveResolutionLeg[] {
       createdUtcMs: event.eventUtcMs,
       terminalUtcMs: terminals.get(event.protectiveOrderId) ?? null,
     }));
+}
+
+function certificationPayloadOf(
+  session: BacktestSession, scannedFromFrontierUtcMs: number, scannedThroughUtcMs: number,
+): ManualExitCertificationPayload | null {
+  const open = projectBacktestSession(session, Number.MAX_SAFE_INTEGER).openAggregate;
+  if (open === null) return null;
+  return {
+    sessionId: session.sessionId,
+    sessionRevision: session.revision,
+    series: seriesOf(session),
+    scannedFromFrontierUtcMs,
+    scannedThroughUtcMs,
+    tradeId: open.tradeId,
+    side: open.side,
+    remainingQuantity: open.remainingQuantity,
+    legs: protectiveLegsOf(session),
+  };
+}
+
+function sameSeries(left: HistoricalSeriesIdentity, right: HistoricalSeriesIdentity): boolean {
+  return left.root === right.root && left.expiryYear === right.expiryYear
+    && left.expiryMonth === right.expiryMonth && left.timeframe === right.timeframe;
+}
+
+function sameLegs(left: readonly ProtectiveResolutionLeg[], right: readonly ProtectiveResolutionLeg[]): boolean {
+  return left.length === right.length && left.every((leg, index) => {
+    const candidate = right[index];
+    return leg.protectiveOrderId === candidate.protectiveOrderId
+      && leg.tradeId === candidate.tradeId
+      && leg.type === candidate.type
+      && leg.triggerPrice === candidate.triggerPrice
+      && leg.side === candidate.side
+      && leg.createdUtcMs === candidate.createdUtcMs
+      && leg.terminalUtcMs === candidate.terminalUtcMs;
+  });
+}
+
+/** Non-consuming authenticity and exact durable-snapshot binding check. */
+export function verifyManualExitNoTriggerCertification(
+  certification: ManualExitNoTriggerCertification | null | undefined,
+  session: BacktestSession,
+  scannedFromFrontierUtcMs: number,
+  scannedThroughUtcMs: number,
+): boolean {
+  if ((typeof certification !== 'object' && typeof certification !== 'function') || certification === null) {
+    return false;
+  }
+  const issued = manualExitCertifications.get(certification);
+  const current = certificationPayloadOf(session, scannedFromFrontierUtcMs, scannedThroughUtcMs);
+  return issued !== undefined && current !== null
+    && issued.sessionId === current.sessionId
+    && issued.sessionRevision === current.sessionRevision
+    && sameSeries(issued.series, current.series)
+    && issued.scannedFromFrontierUtcMs === current.scannedFromFrontierUtcMs
+    && issued.scannedThroughUtcMs === current.scannedThroughUtcMs
+    && issued.tradeId === current.tradeId
+    && issued.side === current.side
+    && issued.remainingQuantity === current.remainingQuantity
+    && sameLegs(issued.legs, current.legs);
 }
 
 /** Earliest protective decision in `(previousCursorUtcMs, targetCursorUtcMs]`. */
@@ -115,5 +196,12 @@ export async function scanProtectiveOrdersForward(
   if (!sameAvailability(initialAvailability, finalAvailability)) {
     return { kind: 'failed', reason: 'availability_changed' };
   }
-  return candidate === null ? { kind: 'no_trigger' } : { kind: 'first_trigger', decision: candidate };
+  if (candidate !== null) return { kind: 'first_trigger', decision: candidate };
+  const payload = certificationPayloadOf(
+    request.session, request.previousCursorUtcMs, request.targetCursorUtcMs,
+  );
+  if (payload === null) return { kind: 'no_trigger' };
+  const certification = Object.freeze({}) as ManualExitNoTriggerCertification;
+  manualExitCertifications.set(certification, payload);
+  return { kind: 'no_trigger', certification };
 }

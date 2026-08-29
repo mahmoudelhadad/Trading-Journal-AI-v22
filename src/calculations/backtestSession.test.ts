@@ -1,12 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
-  advanceConditionalOrderFrontier, appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated,
+  advanceConditionalOrderFrontier, appendBacktestAction, appendCertifiedManualExit,
+  appendPendingOrderCancelled, appendPendingOrderCreated,
   appendPendingOrderFill, appendPendingOrderReplaced, appendProtectiveOrderCancelled,
   appendProtectiveOrderCreated, appendProtectiveTrigger, calculateClosedTrade, canonicalActionEqual,
   createBacktestSession, projectBacktestSession,
   upgradeLegacyBacktestSession, upgradeLegacyBacktestSessionV2, validateBacktestAction, validateBacktestSession,
   validateExecutionFill, validateLegacyBacktestSessionV1, validateLegacyBacktestSessionV2, workingPendingOrders,
-  type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
+  type CertifiedManualExit, type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
   type ProtectiveOrderCancellation, type ProtectiveOrderCreation, type ProtectiveTrigger,
 } from './backtestSession.js';
 import type { BacktestAction, BacktestEntryAction, BacktestSession } from '@apptypes/backtestSession.js';
@@ -337,6 +338,114 @@ const exit = (overrides: Partial<Extract<BacktestAction, { kind: 'exit' }>> = {}
   kind: 'exit', quantity: 2,
   fill: { decisionUtcMs: T0 + 60_000, sourceBarStartUtcMs: T0, sourceBarCloseUtcMs: T0 + 60_000, price: 102.5, basis: 'revealed_1m_close' },
   clientCreatedAt: ISO, ...overrides,
+});
+
+const MANUAL_EXIT_ID = 'a3000000-0000-4000-8000-000000000001';
+const manualReady = (pair = false, frontierUtcMs = T0): BacktestSession => {
+  const first = appendProtectiveOrderCreated(openSession(), protection(), progress(), ISO);
+  const ready = pair ? appendProtectiveOrderCreated(first, protection({
+    protectiveOrderId: PROTECTION_ID_2, type: 'take_profit', price: 100.25,
+  }), progress(), ISO) : first;
+  return frontierUtcMs === T0 ? ready : advanceConditionalOrderFrontier(ready, frontierUtcMs);
+};
+const manualExit = (
+  before: BacktestSession, decisionUtcMs: number, exitQuantity: number,
+  overrides: Partial<CertifiedManualExit> = {},
+): CertifiedManualExit => ({
+  actionId: MANUAL_EXIT_ID,
+  expectedTradeId: TRADE_ID,
+  expectedSide: 'long',
+  expectedRemainingQuantity: 2,
+  exitQuantity,
+  decisionUtcMs,
+  fill: {
+    decisionUtcMs,
+    sourceBarStartUtcMs: decisionUtcMs - 60_000,
+    sourceBarCloseUtcMs: decisionUtcMs,
+    price: 101,
+    basis: 'revealed_1m_close',
+  },
+  clientCreatedAt: ISO,
+  displayTimeframe: '5m',
+  speed: 2,
+  expectedProtectionEventCount: before.protectionEvents.length,
+  expectedWorkingProtectiveOrderIds: before.protectionEvents
+    .filter((event) => event.kind === 'CREATED')
+    .map((event) => event.protectiveOrderId),
+  ...overrides,
+});
+
+describe('B2e-f3a.3 certified manual Exit domain', () => {
+  it.each([
+    ['SL', false], ['SL+TP', true],
+  ] as const)('blocks generic Exit and Scale-In while %s works', (_label, pair) => {
+    const before = manualReady(pair);
+    expect(() => appendBacktestAction(before, exit({ quantity: 1 }), progress(T0 + 60_000), ISO))
+      .toThrow('protective_certification_required');
+    expect(() => appendBacktestAction(before, entry({
+      actionId: EXIT_ID, sequence: 2, quantity: 1,
+    }), progress(), ISO)).toThrow('protection_working');
+  });
+
+  it('blocks generic Exit and Scale-In with TP as the only working leg', () => {
+    const before = appendProtectiveOrderCreated(openSession(), protection({
+      type: 'take_profit', price: 100.25,
+    }), progress(), ISO);
+    expect(() => appendBacktestAction(before, exit({ quantity: 1 }), progress(T0 + 60_000), ISO))
+      .toThrow('protective_certification_required');
+    expect(() => appendBacktestAction(before, entry({ actionId: EXIT_ID, sequence: 2 }), progress(), ISO))
+      .toThrow('protection_working');
+  });
+
+  it('preserves ordinary Exit and Scale-In when protection is absent', () => {
+    const open = openSession();
+    expect(appendBacktestAction(open, exit({ quantity: 1 }), progress(T0 + 60_000), ISO).actions).toHaveLength(2);
+    expect(appendBacktestAction(open, entry({ actionId: EXIT_ID, sequence: 2, quantity: 1 }), progress(), ISO)
+      .actions).toHaveLength(2);
+  });
+
+  it.each([
+    ['E < F', T0 + 120_000, T0],
+    ['E == F', T0, T0],
+    ['E > F', T0, T0 + 60_000],
+  ] as const)('partial %s preserves protection and applies max(F,E)', (_label, frontier, decision) => {
+    const before = manualReady(false, frontier);
+    const after = appendCertifiedManualExit(before, manualExit(before, decision, 1), ISO);
+    expect(after).toMatchObject({
+      revision: before.revision + 1, cursorUtcMs: decision,
+      conditionalOrderFrontierUtcMs: Math.max(frontier, decision), displayTimeframe: '5m', speed: 2,
+    });
+    expect(after.protectionEvents).toEqual(before.protectionEvents);
+    expect(projectBacktestSession(after, Number.MAX_SAFE_INTEGER).openAggregate?.remainingQuantity).toBe(1);
+  });
+
+  it.each([
+    ['E < F', T0 + 120_000, T0 + 60_000],
+    ['E == F', T0 + 60_000, T0 + 60_000],
+    ['E > F', T0, T0 + 60_000],
+  ] as const)('full %s cancels every leg in CREATED order atomically', (_label, frontier, decision) => {
+    const before = manualReady(true, frontier);
+    const after = appendCertifiedManualExit(before, manualExit(before, decision, 2), ISO);
+    expect(after.revision).toBe(before.revision + 1);
+    expect(after.conditionalOrderFrontierUtcMs).toBe(Math.max(frontier, decision));
+    expect(after.protectionEvents.slice(-2)).toEqual([
+      { kind: 'CANCELLED', protectiveOrderId: PROTECTION_ID, eventUtcMs: decision },
+      { kind: 'CANCELLED', protectiveOrderId: PROTECTION_ID_2, eventUtcMs: decision },
+    ]);
+    expect(projectBacktestSession(after, Number.MAX_SAFE_INTEGER).openAggregate).toBeNull();
+    expect(validateBacktestSession(after)).toBe(true);
+  });
+
+  it('rejects stale command protection fingerprints', () => {
+    const before = manualReady(true);
+    const E = T0 + 60_000;
+    for (const command of [
+      manualExit(before, E, 1, { expectedTradeId: 'a3000000-0000-4000-8000-000000000099' }),
+      manualExit(before, E, 1, { expectedSide: 'short' }),
+      manualExit(before, E, 1, { expectedRemainingQuantity: 1 }),
+      manualExit(before, E, 1, { expectedWorkingProtectiveOrderIds: [PROTECTION_ID] }),
+    ]) expect(() => appendCertifiedManualExit(before, command, ISO)).toThrow('invalid_protection');
+  });
 });
 
 describe('Backtest session domain', () => {

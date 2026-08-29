@@ -27,8 +27,8 @@ import {
   type StoredBacktestSessionV4,
 } from '@apptypes/backtestSession.js';
 import {
-  PROTECTIVE_ORDER_TYPES, type ProtectiveOrderCreatedEvent, type ProtectiveOrderEvent,
-  type ProtectiveOrderFilledEvent, type ProtectiveOrderType,
+  PROTECTIVE_ORDER_TYPES, type ProtectiveOrderCancelledEvent, type ProtectiveOrderCreatedEvent,
+  type ProtectiveOrderEvent, type ProtectiveOrderFilledEvent, type ProtectiveOrderType,
 } from '@apptypes/protectiveOrder.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -59,7 +59,7 @@ const PROTECTIVE_FILLED_KEYS = ['kind', 'protectiveOrderId', 'eventUtcMs', 'acti
 export type BacktestDomainFailure =
   | 'invalid_session' | 'invalid_action' | 'invalid_order' | 'invalid_transition' | 'series_mismatch'
   | 'rewound' | 'completed' | 'position_open' | 'pending_trigger_mismatch' | 'protective_trigger_mismatch'
-  | 'invalid_protection'
+  | 'invalid_protection' | 'protective_certification_required' | 'protection_working'
   /** B2e-c4 — placement behind, and cancellation beyond, the certified frontier. */
   | 'behind_frontier' | 'frontier_unresolved';
 
@@ -109,6 +109,22 @@ export interface ProtectiveTrigger {
   clientCreatedAt: string;
   displayTimeframe: ReplayTimeframe;
   speed: ReplaySpeed;
+}
+
+/** Stable caller-owned terms for one ordinary/manual Market Exit compound command. */
+export interface CertifiedManualExit {
+  actionId: string;
+  expectedTradeId: string;
+  expectedSide: 'long' | 'short';
+  expectedRemainingQuantity: number;
+  exitQuantity: number;
+  decisionUtcMs: number;
+  fill: MarketExecutionFill;
+  clientCreatedAt: string;
+  displayTimeframe: ReplayTimeframe;
+  speed: ReplaySpeed;
+  expectedProtectionEventCount: number;
+  expectedWorkingProtectiveOrderIds: readonly string[];
 }
 
 /**
@@ -1119,14 +1135,89 @@ export function appendBacktestAction(session: BacktestSession, action: BacktestA
   // Canonical B2c transition state comes from the aggregate projection, never
   // from the legacy `openPosition` compatibility view.
   const current = projectBacktestSession(session, FULL_HISTORY_CURSOR_UTC_MS).openAggregate;
+  const workingProtection = current === null ? [] : workingProtectiveOrders(session.protectionEvents)
+    .filter((order) => order.tradeId === current.tradeId);
   if (action.kind === 'entry') {
     if (current === null) {
       if (session.actions.some((existing) => existing.tradeId === action.tradeId)) throw new Error('invalid_transition');
+    } else if (workingProtection.length > 0) {
+      throw new Error('protection_working');
     } else if (action.tradeId !== current.tradeId || action.side !== current.side
       || action.initialStopPrice !== current.initialStopPrice) throw new Error('invalid_transition');
-  } else if (current === null || action.tradeId !== current.tradeId
-    || action.quantity > current.remainingQuantity) throw new Error('invalid_transition');
+  } else {
+    if (current !== null && workingProtection.length > 0) throw new Error('protective_certification_required');
+    if (current === null || action.tradeId !== current.tradeId
+      || action.quantity > current.remainingQuantity) throw new Error('invalid_transition');
+  }
   const next = { ...session, ...progress, updatedAt, revision: session.revision + 1, actions: [...session.actions, action] };
+  if (!validateBacktestSession(next)) throw new Error('invalid_session');
+  return next;
+}
+
+/** Builds the existing ordinary/manual Market Exit artifact. */
+export function buildCertifiedManualExitAction(
+  sessionId: string, command: CertifiedManualExit, sequence: number,
+): BacktestExitAction {
+  return {
+    actionVersion: BACKTEST_ACTION_VERSION,
+    actionId: command.actionId,
+    tradeId: command.expectedTradeId,
+    sessionId,
+    sequence,
+    kind: 'exit',
+    quantity: command.exitQuantity,
+    fill: { ...command.fill },
+    clientCreatedAt: command.clientCreatedAt,
+  };
+}
+
+/** Applies one certified partial/full manual Exit as one durable mutation. */
+export function appendCertifiedManualExit(
+  session: BacktestSession, command: CertifiedManualExit, updatedAt: string,
+): BacktestSession {
+  if (session.status !== 'active' || !validateBacktestSession(session)) throw new Error('invalid_session');
+  if (!isUuid(command.actionId) || !isUuid(command.expectedTradeId)
+    || (command.expectedSide !== 'long' && command.expectedSide !== 'short')
+    || !Number.isSafeInteger(command.expectedRemainingQuantity) || command.expectedRemainingQuantity < 1
+    || !Number.isSafeInteger(command.exitQuantity) || command.exitQuantity < 1
+    || !isUtcMs(command.decisionUtcMs) || command.fill.decisionUtcMs !== command.decisionUtcMs
+    || !validateExecutionFill(command.fill) || command.fill.basis !== BACKTEST_FILL_BASIS
+    || !isIsoUtc(command.clientCreatedAt) || !isIsoUtc(updatedAt)
+    || !TIMEFRAMES.includes(command.displayTimeframe)
+    || !(REPLAY_SPEEDS as readonly number[]).includes(command.speed)
+    || !Number.isSafeInteger(command.expectedProtectionEventCount) || command.expectedProtectionEventCount < 0
+    || !Array.isArray(command.expectedWorkingProtectiveOrderIds)
+    || command.expectedWorkingProtectiveOrderIds.some((id) => !isUuid(id))) throw new Error('invalid_action');
+  const open = projectBacktestSession(session, FULL_HISTORY_CURSOR_UTC_MS).openAggregate;
+  if (open === null || open.tradeId !== command.expectedTradeId || open.side !== command.expectedSide
+    || open.remainingQuantity !== command.expectedRemainingQuantity
+    || command.exitQuantity > open.remainingQuantity) throw new Error('invalid_protection');
+  const working = workingProtectiveOrders(session.protectionEvents)
+    .filter((order) => order.tradeId === open.tradeId);
+  const workingIds = working.map((order) => order.protectiveOrderId);
+  if (session.protectionEvents.length !== command.expectedProtectionEventCount
+    || workingIds.length === 0
+    || workingIds.length !== command.expectedWorkingProtectiveOrderIds.length
+    || workingIds.some((id, index) => id !== command.expectedWorkingProtectiveOrderIds[index])) {
+    throw new Error('invalid_protection');
+  }
+  const exit = buildCertifiedManualExitAction(session.sessionId, command, session.actions.length + 1);
+  if (!validateBacktestAction(exit, session.series.root)) throw new Error('invalid_action');
+  const full = command.exitQuantity === open.remainingQuantity;
+  const cancellations: ProtectiveOrderCancelledEvent[] = full ? working.map((order) => ({
+    kind: 'CANCELLED', protectiveOrderId: order.protectiveOrderId, eventUtcMs: command.decisionUtcMs,
+  })) : [];
+  const next: BacktestSession = {
+    ...session,
+    cursorUtcMs: command.decisionUtcMs,
+    displayTimeframe: command.displayTimeframe,
+    speed: command.speed,
+    updatedAt,
+    revision: session.revision + 1,
+    actions: [...session.actions, exit],
+    protectionEvents: [...session.protectionEvents, ...cancellations],
+    conditionalOrderFrontierUtcMs: Math.max(session.conditionalOrderFrontierUtcMs, command.decisionUtcMs),
+  };
   if (!validateBacktestSession(next)) throw new Error('invalid_session');
   return next;
 }

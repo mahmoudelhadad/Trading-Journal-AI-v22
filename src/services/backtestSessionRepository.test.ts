@@ -1,13 +1,21 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, expectTypeOf, it } from 'vitest';
+import repositorySource from './backtestSessionRepository.ts?raw';
 import {
   appendBacktestAction, createBacktestSession, projectBacktestSession,
   validateBacktestAction, validateBacktestSession, validateLegacyBacktestSessionV1, workingPendingOrders,
   type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
   type ProtectiveOrderCancellation, type ProtectiveOrderCreation, type ProtectiveTrigger,
 } from '@calculations/backtestSession.js';
-import type { HistoricalBar } from '@apptypes/marketData.js';
+import { utcDayOf, type HistoricalBar } from '@apptypes/marketData.js';
 import { USER_STORAGE_LOGICAL_KEYS, createUserStorageScope, type RawStorage } from './storageNamespace.js';
-import { BACKTEST_SESSIONS_LOCK_NAME, BACKTEST_SESSIONS_STORAGE_KEY, createBacktestSessionRepository } from './backtestSessionRepository.js';
+import {
+  BACKTEST_SESSIONS_LOCK_NAME, BACKTEST_SESSIONS_STORAGE_KEY, createBacktestSessionRepository,
+  type BacktestActionResult, type BacktestRepositoryFailureCode, type BacktestSessionRepository,
+  type CertifiedManualExitRequest,
+} from './backtestSessionRepository.js';
+import {
+  scanProtectiveOrdersForward, type ManualExitNoTriggerCertification,
+} from './protectiveOrderResolver.js';
 import type { BacktestAction, BacktestEntryAction, BacktestSession } from '@apptypes/backtestSession.js';
 
 const OWNER = 'a1234567-89ab-4cde-8fab-0123456789ab';
@@ -22,6 +30,21 @@ const makeSession = () => createBacktestSession({ sessionId: SID, series: { root
 const action = (overrides: Partial<BacktestEntryAction> = {}): BacktestEntryAction => ({
   actionVersion: 1, actionId: AID, tradeId: TID, sessionId: SID, sequence: 1, kind: 'entry', side: 'long', quantity: 1, initialStopPrice: 99,
   fill: { decisionUtcMs: T0, sourceBarStartUtcMs: T0 - 60_000, sourceBarCloseUtcMs: T0, price: 100, basis: 'revealed_1m_close' }, clientCreatedAt: ISO, ...overrides,
+});
+
+it('declares the exact truthful appendAction result contract', () => {
+  type AppendResult = Awaited<ReturnType<BacktestSessionRepository['appendAction']>>;
+  type FailureCode = Extract<AppendResult, { ok: false }>['code'];
+  type SuccessValue = Extract<AppendResult, { ok: true }>['value'];
+
+  expectTypeOf<AppendResult>().toEqualTypeOf<BacktestActionResult>();
+  expectTypeOf<'protective_certification_required'>().toExtend<FailureCode>();
+  expectTypeOf<'protection_working'>().toExtend<FailureCode>();
+  expectTypeOf<BacktestRepositoryFailureCode>().toExtend<FailureCode>();
+  expectTypeOf<SuccessValue>().toEqualTypeOf<BacktestSession>();
+  expectTypeOf<string>().not.toExtend<FailureCode>();
+  expectTypeOf<'random_failure_code'>().not.toExtend<FailureCode>();
+  expect(repositorySource).not.toMatch(/\bas\s+unknown\s+as\b|\bas\s+any\b/);
 });
 
 const PROTECTIVE_ID = 'a2000000-0000-4000-8000-000000000001';
@@ -2914,5 +2937,280 @@ describe('B2e-e — repository replace command', () => {
     quota.storage.failWrite = new Error('nope');
     expect(await quota.repository.replacePendingOrder(SID, 2, replacement(), progress(), ISO))
       .toMatchObject({ ok: false, code: 'write_failed' });
+  });
+});
+
+const MANUAL_EXIT_ID = 'a3000000-0000-4000-8000-000000000001';
+const SCALE_ID = 'a3000000-0000-4000-8000-000000000002';
+const withManualProtection = async (h: ReturnType<typeof setup>, pair = false) => {
+  await h.repository.createSession(makeSession());
+  await h.repository.appendAction(SID, 1, action({ quantity: 2 }), progress(), ISO);
+  await h.repository.createProtectiveOrder(SID, 2, protectiveCreation(), progress(), ISO);
+  if (pair) await h.repository.createProtectiveOrder(SID, 3, protectiveCreation({
+    protectiveOrderId: PROTECTIVE_ID_2, type: 'take_profit', price: 100.25,
+  }), progress(), ISO);
+  return h;
+};
+const manualCertification = async (
+  before: BacktestSession, fromUtcMs: number, throughUtcMs: number,
+): Promise<ManualExitNoTriggerCertification> => {
+  const result = await scanProtectiveOrdersForward({
+    async getLocalAvailability() {
+      return { available: true as const, observedFirstUtcMs: 0,
+        observedLastUtcMs: throughUtcMs, observedDays: [utcDayOf(throughUtcMs)] };
+    },
+    async readBars() {
+      return { ok: true as const, bars: [], returnedFirstUtcMs: null, returnedLastUtcMs: null };
+    },
+  }, { session: before, previousCursorUtcMs: fromUtcMs, targetCursorUtcMs: throughUtcMs });
+  if (result.kind !== 'no_trigger' || result.certification === undefined) {
+    throw new Error('test certification failed');
+  }
+  return result.certification;
+};
+const certifiedManualCommand = async (
+  before: BacktestSession, decisionUtcMs: number, exitQuantity: number,
+  overrides: Partial<CertifiedManualExitRequest> = {},
+): Promise<CertifiedManualExitRequest> => {
+  const certification = decisionUtcMs > before.conditionalOrderFrontierUtcMs
+    ? await manualCertification(before, before.conditionalOrderFrontierUtcMs, decisionUtcMs) : null;
+  return {
+  actionId: MANUAL_EXIT_ID, expectedTradeId: TID, expectedSide: 'long',
+  expectedRemainingQuantity: 2, exitQuantity, decisionUtcMs,
+  fill: { decisionUtcMs, sourceBarStartUtcMs: decisionUtcMs - 60_000,
+    sourceBarCloseUtcMs: decisionUtcMs, price: 101, basis: 'revealed_1m_close' },
+  clientCreatedAt: ISO, displayTimeframe: '5m', speed: 2,
+  expectedProtectionEventCount: before.protectionEvents.length,
+  expectedWorkingProtectiveOrderIds: before.protectionEvents
+    .filter((event) => event.kind === 'CREATED').map((event) => event.protectiveOrderId),
+  certification,
+  ...overrides,
+  };
+};
+
+describe('B2e-f3a.3 durable certified manual Exit repository', () => {
+  it('requires an authentic resolver capability for E > F and performs no repository market-data scan', async () => {
+    const h = await withManualProtection(setup());
+    const before = storedSession(h); const E = T0 + 60_000;
+    const absent = await certifiedManualCommand(before, E, 1, { certification: null });
+    const forged = await certifiedManualCommand(before, E, 1, {
+      certification: {} as ManualExitNoTriggerCertification,
+    });
+    expect(await h.repository.certifiedManualExit(SID, before.revision, absent, ISO))
+      .toMatchObject({ ok: false, code: 'invalid_protection' });
+    expect(await h.repository.certifiedManualExit(SID, before.revision, forged, ISO))
+      .toMatchObject({ ok: false, code: 'invalid_protection' });
+    expect(repositorySource).not.toMatch(/HistoricalBarReader|getLocalAvailability|readBars/);
+  });
+
+  it('rejects capability from another session, wrong target E, and wrong scan floor F', async () => {
+    const h = await withManualProtection(setup());
+    const before = storedSession(h); const E = T0 + 60_000;
+    const otherSession: BacktestSession = {
+      ...before, sessionId: OTHER,
+      actions: before.actions.map((candidate) => ({ ...candidate, sessionId: OTHER })),
+    };
+    expect(validateBacktestSession(otherSession)).toBe(true);
+    const other = await certifiedManualCommand(otherSession, E, 1);
+    expect(await h.repository.certifiedManualExit(SID, before.revision, other, ISO))
+      .toMatchObject({ ok: false, code: 'invalid_protection' });
+
+    const valid = await certifiedManualCommand(before, E, 1);
+    const wrongTarget = { ...valid, decisionUtcMs: E + 60_000,
+      fill: { ...valid.fill, decisionUtcMs: E + 60_000, sourceBarStartUtcMs: E,
+        sourceBarCloseUtcMs: E + 60_000 } };
+    expect(await h.repository.certifiedManualExit(SID, before.revision, wrongTarget, ISO))
+      .toMatchObject({ ok: false, code: 'invalid_protection' });
+
+    const wrongFloor = { ...valid,
+      certification: await manualCertification(before, before.conditionalOrderFrontierUtcMs + 1, E) };
+    expect(await h.repository.certifiedManualExit(SID, before.revision, wrongFloor, ISO))
+      .toMatchObject({ ok: false, code: 'invalid_protection' });
+  });
+
+  it('rejects same-revision fabricated relevant protection state, not merely revision drift', async () => {
+    const h = await withManualProtection(setup());
+    const before = storedSession(h); const E = T0 + 60_000;
+    const command = await certifiedManualCommand(before, E, 1);
+    const envelope = JSON.parse(h.storage.values.get(h.key)!);
+    envelope.sessions[SID].protectionEvents[0].price = 99.5;
+    h.storage.values.set(h.key, JSON.stringify(envelope));
+    expect(storedSession(h).revision).toBe(before.revision);
+    expect(await h.repository.certifiedManualExit(SID, before.revision, command, ISO))
+      .toMatchObject({ ok: false, code: 'invalid_protection' });
+  });
+
+  it.each([false, true])('blocks generic Exit and Scale-In against fresh protection (pair=%s)', async (pair) => {
+    const h = await withManualProtection(setup(), pair);
+    const revision = storedSession(h).revision;
+    const genericExit = {
+      actionVersion: 1 as const, actionId: MANUAL_EXIT_ID, tradeId: TID, sessionId: SID,
+      sequence: 2, kind: 'exit' as const, quantity: 1,
+      fill: { decisionUtcMs: T0 + 60_000, sourceBarStartUtcMs: T0,
+        sourceBarCloseUtcMs: T0 + 60_000, price: 101, basis: 'revealed_1m_close' as const },
+      clientCreatedAt: ISO,
+    };
+    expect(await h.repository.appendAction(SID, revision, genericExit, progress(T0 + 60_000), ISO))
+      .toMatchObject({ ok: false, code: 'protective_certification_required' });
+    expect(await h.repository.appendAction(
+      SID, revision, action({ actionId: SCALE_ID, sequence: 2 }), progress(), ISO,
+    )).toMatchObject({ ok: false, code: 'protection_working' });
+  });
+
+  it('uses fresh locked truth so a stale no-protection Scale-In cannot bypass the gate', async () => {
+    const h = await withOpenTrade(setup());
+    const staleScale = action({ actionId: SCALE_ID, sequence: 2 });
+    await h.repository.createProtectiveOrder(SID, 2, protectiveCreation(), progress(), ISO);
+    expect(await h.repository.appendAction(SID, 3, staleScale, progress(), ISO))
+      .toMatchObject({ ok: false, code: 'protection_working' });
+  });
+
+  it.each([
+    ['E < F', T0 + 180_000, T0 + 60_000], ['E == F', T0 + 60_000, T0 + 60_000],
+    ['E > F', T0, T0 + 60_000],
+  ] as const)('partial %s writes once, preserves protection and applies max(F,E)', async (_label, frontier, E) => {
+    const h = await withManualProtection(setup());
+    if (frontier > T0) await h.repository.advanceConditionalOrderFrontier(SID, 3, frontier);
+    const before = storedSession(h); const writes = h.storage.writes;
+    expect(await h.repository.certifiedManualExit(
+      SID, before.revision, await certifiedManualCommand(before, E, 1), ISO,
+    )).toMatchObject({ ok: true, value: { revision: before.revision + 1, cursorUtcMs: E,
+      conditionalOrderFrontierUtcMs: Math.max(frontier, E) } });
+    expect(h.storage.writes).toBe(writes + 1);
+    expect(storedSession(h).protectionEvents).toEqual(before.protectionEvents);
+  });
+
+  it('full Exit writes the action and canonical two-leg cancellation batch once', async () => {
+    const h = await withManualProtection(setup(), true);
+    const before = storedSession(h); const E = T0 + 60_000; const writes = h.storage.writes;
+    expect(await h.repository.certifiedManualExit(
+      SID, before.revision, await certifiedManualCommand(before, E, 2), ISO,
+    )).toMatchObject({ ok: true });
+    const after = storedSession(h);
+    expect(h.storage.writes).toBe(writes + 1);
+    expect(after.protectionEvents.slice(-2)).toEqual([
+      { kind: 'CANCELLED', protectiveOrderId: PROTECTIVE_ID, eventUtcMs: E },
+      { kind: 'CANCELLED', protectiveOrderId: PROTECTIVE_ID_2, eventUtcMs: E },
+    ]);
+    expect(projectBacktestSession(after, Number.MAX_SAFE_INTEGER).openAggregate).toBeNull();
+  });
+
+  it('rejects changed fresh frontier, working set, quantity, side and stale certification', async () => {
+    const h = await withManualProtection(setup());
+    const before = storedSession(h); const stale = await certifiedManualCommand(before, T0 + 60_000, 1);
+    await h.repository.advanceConditionalOrderFrontier(SID, before.revision, T0 + 30_000);
+    const current = storedSession(h);
+    expect(await h.repository.certifiedManualExit(SID, current.revision, stale, ISO))
+      .toMatchObject({ ok: false, code: 'invalid_protection' });
+    for (const overrides of [{ expectedRemainingQuantity: 1 }, { expectedSide: 'short' as const },
+      { expectedWorkingProtectiveOrderIds: [PROTECTIVE_ID_2] }]) {
+      expect(await h.repository.certifiedManualExit(SID, current.revision,
+        await certifiedManualCommand(current, T0 + 90_000, 1, overrides), ISO))
+        .toMatchObject({ ok: false, code: 'invalid_protection' });
+    }
+  });
+
+  it('uses fresh frontier races monotonically: below E invalidates, at/above E supersedes capability', async () => {
+    const below = await withManualProtection(setup());
+    const beforeBelow = storedSession(below); const E = T0 + 60_000;
+    const stale = await certifiedManualCommand(beforeBelow, E, 1);
+    await below.repository.advanceConditionalOrderFrontier(SID, beforeBelow.revision, T0 + 30_000);
+    const freshBelow = storedSession(below);
+    expect(await below.repository.certifiedManualExit(SID, freshBelow.revision, stale, ISO))
+      .toMatchObject({ ok: false, code: 'invalid_protection' });
+
+    const covered = await withManualProtection(setup());
+    const beforeCovered = storedSession(covered);
+    await covered.repository.advanceConditionalOrderFrontier(SID, beforeCovered.revision, E);
+    const freshCovered = storedSession(covered);
+    const noCapability = await certifiedManualCommand(freshCovered, E, 1, { certification: null });
+    const result = await covered.repository.certifiedManualExit(SID, freshCovered.revision, noCapability, ISO);
+    expect(result).toMatchObject({ ok: true, value: { conditionalOrderFrontierUtcMs: E } });
+    expect(storedSession(covered).conditionalOrderFrontierUtcMs).toBe(E);
+  });
+
+  it('rejects stale revision before capability reclassification and old capability after a successful mutation', async () => {
+    const h = await withManualProtection(setup());
+    const before = storedSession(h); const E = T0 + 60_000;
+    const command = await certifiedManualCommand(before, E, 1);
+    await h.repository.advanceConditionalOrderFrontier(SID, before.revision, T0 + 1);
+    expect(await h.repository.certifiedManualExit(SID, before.revision, command, ISO))
+      .toMatchObject({ ok: false, code: 'stale_revision' });
+
+    const applied = await withManualProtection(setup());
+    const appliedBefore = storedSession(applied);
+    const first = await certifiedManualCommand(appliedBefore, E, 1);
+    expect((await applied.repository.certifiedManualExit(SID, appliedBefore.revision, first, ISO)).ok).toBe(true);
+    const after = storedSession(applied);
+    const later = E + 60_000;
+    const reused = { ...first, actionId: 'a3000000-0000-4000-8000-000000000099',
+      expectedRemainingQuantity: 1, decisionUtcMs: later,
+      fill: { ...first.fill, decisionUtcMs: later, sourceBarStartUtcMs: E, sourceBarCloseUtcMs: later } };
+    expect(await applied.repository.certifiedManualExit(SID, after.revision, reused, ISO))
+      .toMatchObject({ ok: false, code: 'invalid_protection' });
+  });
+
+  it('recovers partial after later cursor/frontier/protective history and writes no duplicate', async () => {
+    const h = await withManualProtection(setup());
+    const before = storedSession(h); const E = T0 + 60_000;
+    const command = await certifiedManualCommand(before, E, 1);
+    expect((await h.repository.certifiedManualExit(SID, before.revision, command, ISO)).ok).toBe(true);
+    await h.repository.advanceConditionalOrderFrontier(SID, before.revision + 1, T0 + 180_000);
+    await h.repository.saveProgress(SID, before.revision + 2, progress(T0 + 120_000), ISO);
+    await h.repository.cancelProtectiveOrder(SID, before.revision + 3,
+      protectiveCancellation(), progress(T0 + 120_000), ISO);
+    const writes = h.storage.writes;
+    expect(await h.repository.certifiedManualExit(SID, before.revision, command, ISO))
+      .toMatchObject({ ok: true, idempotent: true });
+    expect(h.storage.writes).toBe(writes);
+  });
+
+  it('recovers full after frontier advance/completion and preserves exact batch proof', async () => {
+    const h = await withManualProtection(setup(), true);
+    const before = storedSession(h); const E = T0 + 60_000;
+    const command = await certifiedManualCommand(before, E, 2);
+    expect((await h.repository.certifiedManualExit(SID, before.revision, command, ISO)).ok).toBe(true);
+    await h.repository.advanceConditionalOrderFrontier(SID, before.revision + 1, T0 + 180_000);
+    await h.repository.completeSession(SID, before.revision + 2, progress(E), ISO);
+    const writes = h.storage.writes;
+    expect(await h.repository.certifiedManualExit(SID, before.revision, command, ISO))
+      .toMatchObject({ ok: true, idempotent: true });
+    expect(h.storage.writes).toBe(writes);
+  });
+
+  it('recovers landed outcome_unknown and rejects divergent stable identity', async () => {
+    const h = await withManualProtection(setup());
+    const before = storedSession(h); const command = await certifiedManualCommand(before, T0 + 60_000, 1);
+    const original = h.storage.getItem.bind(h.storage); let reads = 0;
+    h.storage.getItem = (key: string) => { reads += 1; if (reads === 2) throw new Error('read'); return original(key); };
+    expect(await h.repository.certifiedManualExit(SID, before.revision, command, ISO))
+      .toMatchObject({ ok: false, code: 'outcome_unknown' });
+    h.storage.getItem = original; const writes = h.storage.writes;
+    expect(await h.repository.certifiedManualExit(SID, before.revision, command, ISO))
+      .toMatchObject({ ok: true, idempotent: true });
+    expect(await h.repository.certifiedManualExit(SID, before.revision,
+      { ...command, certification: {} as ManualExitNoTriggerCertification }, ISO))
+      .toMatchObject({ ok: true, idempotent: true });
+    expect(await h.repository.certifiedManualExit(SID, before.revision,
+      { ...command, certification: null }, ISO))
+      .toMatchObject({ ok: true, idempotent: true });
+    expect(await h.repository.certifiedManualExit(SID, before.revision,
+      { ...command, exitQuantity: 2 }, ISO)).toMatchObject({ ok: false, code: 'id_collision' });
+    expect(h.storage.writes).toBe(writes);
+  });
+
+  it('retries outcome_unknown that did not land as one real compound write', async () => {
+    const h = await withManualProtection(setup());
+    const before = storedSession(h); const command = await certifiedManualCommand(before, T0 + 60_000, 1);
+    const original = h.storage.getItem.bind(h.storage); let reads = 0;
+    h.storage.dropWrite = true;
+    h.storage.getItem = (key: string) => { reads += 1; if (reads === 2) throw new Error('read'); return original(key); };
+    expect(await h.repository.certifiedManualExit(SID, before.revision, command, ISO))
+      .toMatchObject({ ok: false, code: 'outcome_unknown' });
+    h.storage.dropWrite = false; h.storage.getItem = original;
+    const writes = h.storage.writes;
+    expect(await h.repository.certifiedManualExit(SID, before.revision, command, ISO))
+      .toMatchObject({ ok: true });
+    expect(h.storage.writes).toBe(writes + 1);
   });
 });

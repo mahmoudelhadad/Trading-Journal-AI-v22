@@ -1,6 +1,6 @@
 /** Canonical, advisory, mutation-free scanner for all protective lifecycles. */
 import type { BacktestSession } from '@apptypes/backtestSession.js';
-import type { HistoricalSeriesIdentity } from '@apptypes/marketData.js';
+import type { HistoricalBar, HistoricalSeriesIdentity } from '@apptypes/marketData.js';
 import type { ProtectiveOrderCreatedEvent } from '@apptypes/protectiveOrder.js';
 import { projectBacktestSession, validateBacktestSession } from '@calculations/backtestSession.js';
 import {
@@ -31,7 +31,7 @@ export type ProtectiveScanFailureReason =
 
 export type ProtectiveResolutionResult =
   | { kind: 'no_trigger'; certification?: ManualExitNoTriggerCertification }
-  | { kind: 'first_trigger'; decision: ProtectiveTriggerDecision }
+  | { kind: 'first_trigger'; decision: ProtectiveTriggerDecision; bar: HistoricalBar }
   | { kind: 'failed'; reason: ProtectiveScanFailureReason };
 
 declare const manualExitCertificationBrand: unique symbol;
@@ -168,7 +168,8 @@ export async function scanProtectiveOrdersForward(
   if (!plan.ok) return { kind: 'failed', reason: plan.reason };
 
   const legs = protectiveLegsOf(request.session);
-  let candidate: ProtectiveTriggerDecision | null = null;
+  let candidateDecision: ProtectiveTriggerDecision | null = null;
+  let candidateBar: HistoricalBar | null = null;
   let previousBarStartUtcMs: number | null = null;
   for (const chunk of plan.chunks) {
     const read = await reader.readBars({
@@ -185,10 +186,14 @@ export async function scanProtectiveOrdersForward(
       return { kind: 'failed', reason: 'non_ascending' };
     }
     for (const bar of read.bars) {
-      candidate = resolveProtectiveTriggerAtBar(legs, bar);
-      if (candidate !== null) break;
+      const decision = resolveProtectiveTriggerAtBar(legs, bar);
+      if (decision !== null) {
+        candidateDecision = decision;
+        candidateBar = bar;
+        break;
+      }
     }
-    if (candidate !== null) break;
+    if (candidateDecision !== null) break;
     if (read.bars.length > 0) previousBarStartUtcMs = read.bars[read.bars.length - 1].t;
   }
 
@@ -196,7 +201,9 @@ export async function scanProtectiveOrdersForward(
   if (!sameAvailability(initialAvailability, finalAvailability)) {
     return { kind: 'failed', reason: 'availability_changed' };
   }
-  if (candidate !== null) return { kind: 'first_trigger', decision: candidate };
+  if (candidateDecision !== null && candidateBar !== null) {
+    return { kind: 'first_trigger', decision: candidateDecision, bar: candidateBar };
+  }
   const payload = certificationPayloadOf(
     request.session, request.previousCursorUtcMs, request.targetCursorUtcMs,
   );

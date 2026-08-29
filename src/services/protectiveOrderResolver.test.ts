@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, expectTypeOf, it, vi } from 'vitest';
 import resolverSource from './protectiveOrderResolver.ts?raw';
 import * as calculationApi from '@calculations/backtestSession.js';
 import * as resolverApi from './protectiveOrderResolver.js';
@@ -10,8 +10,9 @@ import type {
 } from './historicalBarReader.js';
 import {
   scanProtectiveOrdersForward, verifyManualExitNoTriggerCertification,
-  type ProtectiveScanRequest,
+  type ProtectiveResolutionResult, type ProtectiveScanRequest,
 } from './protectiveOrderResolver.js';
+import type { ProtectiveTriggerDecision } from '@calculations/protectiveResolution.js';
 
 const DAY1 = Date.UTC(2026, 7, 20);
 const DAY2 = DAY1 + DAY_MS;
@@ -273,6 +274,85 @@ describe('earliest-close, sparse-day, and same-bar selection', () => {
   });
 });
 
+describe('canonical first-trigger evidence', () => {
+  it.each([
+    {
+      name: 'long stop loss with a gap through the trigger', side: 'long' as const,
+      protection: created({ price: 99.75 }),
+      evidence: bar(F, { o: 98.13, h: 101.37, l: 97.91, c: 100.44, v: 111 }),
+      fillPrice: 98.13,
+    },
+    {
+      name: 'short stop loss', side: 'short' as const,
+      protection: created({ price: 100.25 }),
+      evidence: bar(F, { o: 99.11, h: 100.61, l: 98.73, c: 100.17, v: 222 }),
+      fillPrice: 100.25,
+    },
+    {
+      name: 'long take profit', side: 'long' as const,
+      protection: created({ protectiveOrderId: TAKE_ID, type: 'take_profit', price: 100.25 }),
+      evidence: bar(F, { o: 99.43, h: 101.29, l: 99.07, c: 100.83, v: 333 }),
+      fillPrice: 100.25,
+    },
+    {
+      name: 'short take profit', side: 'short' as const,
+      protection: created({ protectiveOrderId: TAKE_ID, type: 'take_profit', price: 99.75 }),
+      evidence: bar(F, { o: 100.57, h: 101.31, l: 99.19, c: 99.61, v: 444 }),
+      fillPrice: 99.75,
+    },
+  ])('returns the exact reader-produced bar for $name', async ({ side, protection, evidence, fillPrice }) => {
+    const input = session({ actions: [marketEntry(side)], protectionEvents: [protection] });
+    const source = reader({ bars: [evidence] });
+    const result = await scanProtectiveOrdersForward(source, request({ session: input }));
+    expect(result.kind).toBe('first_trigger');
+    if (result.kind !== 'first_trigger') throw new Error('expected first_trigger');
+
+    expect(source.readCalls).toHaveLength(1);
+    expect(result.bar).toBe(evidence);
+    expect(result.bar).toEqual(evidence);
+    expect(result.bar).toEqual({
+      t: evidence.t, o: evidence.o, h: evidence.h, l: evidence.l,
+      c: evidence.c, v: evidence.v,
+    });
+    expect(result.decision).toMatchObject({
+      protectiveOrderId: protection.protectiveOrderId,
+      type: protection.type,
+      fillPrice,
+      sourceBarStartUtcMs: result.bar.t,
+      sourceBarCloseUtcMs: result.bar.t + MINUTE_MS,
+      decisionUtcMs: result.bar.t + MINUTE_MS,
+    });
+  });
+
+  it('atomically returns the exact earliest triggering bar, not a timestamp substitute or later bar', async () => {
+    const earliest = bar(F + MINUTE_MS, { o: 100.11, h: 100.73, l: 99.41, c: 99.91, v: 551 });
+    const sameTimestampSubstitute = bar(earliest.t, {
+      o: 99.75, h: 102.17, l: 97.63, c: 101.19, v: 552,
+    });
+    const later = bar(F + 2 * MINUTE_MS, { o: 98.21, h: 103.37, l: 96.43, c: 102.29, v: 553 });
+    const result = await scanProtectiveOrdersForward(
+      reader({ bars: [bar(F, { o: 100.01, h: 100.51, l: 99.81, c: 100.21, v: 550 }), earliest, later] }),
+      request(),
+    );
+    expect(result.kind).toBe('first_trigger');
+    if (result.kind !== 'first_trigger') throw new Error('expected first_trigger');
+
+    expect(result.bar).toBe(earliest);
+    expect(result.bar).not.toBe(sameTimestampSubstitute);
+    expect(result.bar).not.toEqual(sameTimestampSubstitute);
+    expect(result.bar).not.toBe(later);
+    expect(result.decision.sourceBarStartUtcMs).toBe(earliest.t);
+  });
+
+  it('narrows trigger evidence to first_trigger only', () => {
+    type FirstTrigger = Extract<ProtectiveResolutionResult, { kind: 'first_trigger' }>;
+    type OtherResults = Exclude<ProtectiveResolutionResult, { kind: 'first_trigger' }>;
+    expectTypeOf<FirstTrigger['decision']>().toEqualTypeOf<ProtectiveTriggerDecision>();
+    expectTypeOf<FirstTrigger['bar']>().toEqualTypeOf<HistoricalBar>();
+    expectTypeOf<Extract<OtherResults, { bar: unknown }>>().toEqualTypeOf<never>();
+  });
+});
+
 describe('availability, read, and canonical-bar failures', () => {
   it('fails unavailable availability and invalid observed days', async () => {
     expect(await scanProtectiveOrdersForward(reader({ availability: { available: false } }), request()))
@@ -376,6 +456,16 @@ describe('resolver-owned manual Exit certification provenance', () => {
       availability: [availability(), availability([utcDayOf(DAY1), utcDayOf(DAY2)])],
     }), request());
     for (const result of [empty, trigger, failed, changed]) expect(result).not.toHaveProperty('certification');
+    for (const result of [empty, failed, changed]) {
+      expect(result).not.toHaveProperty('decision');
+      expect(result).not.toHaveProperty('bar');
+    }
+    expect(trigger).toMatchObject({ kind: 'first_trigger', decision: expect.any(Object), bar: expect.any(Object) });
+
+    const advancing = await scanProtectiveOrdersForward(reader(), request());
+    expect(advancing).toMatchObject({ kind: 'no_trigger', certification: expect.any(Object) });
+    expect(advancing).not.toHaveProperty('decision');
+    expect(advancing).not.toHaveProperty('bar');
   });
 
   it('does not resolve or expose certification before the final availability check completes', async () => {

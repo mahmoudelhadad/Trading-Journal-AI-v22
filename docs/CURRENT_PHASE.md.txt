@@ -4,7 +4,7 @@
 
 ## Phase
 
-B2e-f3 — Replay protective execution and manual Exit arbitration
+Replay Protective Product Reachability
 
 Risk tier:
 
@@ -12,89 +12,88 @@ LOW — documentation-only closure
 
 Status:
 
-EXECUTABLE WORK CLOSED LOCALLY
-DOCUMENTATION CLOSURE COMPLETE LOCALLY
+COMPLETE LOCALLY
 
 Package semantic version remains **1.10.0**.
 
-This records implemented and closed local work only. It does not claim push,
-release, deployment, or tagging.
+This records implemented, independently certified, and manually accepted local
+work only. No version bump, push, release, deployment, or tagging occurred.
 
-## Objective
+## Closure Identity
 
-Reconcile durable project documentation with the completed B2e-f3 source truth:
-automatic protective execution, unified conditional forward arbitration, and
-resolver-certified protected manual Exit arbitration.
+Executable commit:
+`97a58f91b7dd49eb5d75cc0ca65d45d34ef4d98f`
 
-## Delivered B2e-f3 Closure
+Commit subject:
+`feat(replay): add protective order product reachability`
 
-- B2e-f3 executable work is closed locally.
-- Automatic protective trigger resolution is active during forward Replay.
-- Protected manual Exit arbitration is active.
-- Forward movement uses one fresh classification across pending, protective,
-  and order-free paths.
-- The exact canonical `HistoricalBar` that produced `first_trigger` remains the
-  durable trigger evidence passed to repository authority.
+Independent automated Final Closure: **PASS**.
 
-## Writable Schema and Conditional Frontier
+Manual Browser Acceptance: **PASS**.
 
-- Schema v5 is the only writable `BacktestSession` language. V1 through v4
-  remain compatible decode-only languages that become canonical v5 in memory.
-- Compatible reads, idempotent operations, and no-op operations do not rewrite
-  stored data merely for migration.
-- Stale older writers fail closed against v5 where frozen by source.
-- `conditionalOrderFrontierUtcMs` is the sole durable conditional frontier. It
-  is monotonic, not cursor-derived, and may remain ahead of the Replay cursor
-  after rewind; rewind never lowers it.
+## Delivered Product Reachability
 
-## Automatic Protective Execution and Forward Arbitration
+- Chart-native right-click Stop Loss and Take Profit placement, later sibling
+  creation, and one or two simultaneous WORKING protective lines.
+- Protective controls in Quick Trade and the detailed Replay Trading Panel.
+- Exact targeted cancellation, automatic protective triggering, and canonical
+  reconciliation after create, cancel, trigger, and manual Exit.
+- Append-only CREATED / CANCELLED / FILLED lifecycle history and durable
+  protective identity.
+- Historical projection remains distinct from durable-current mutation
+  authority; actionable controls remain rewind-safe.
+- Step, Play, and forward GoTo stop at the applicable protective trigger.
+- Full manual Exit cancels working protection atomically; partial manual Exit
+  preserves still-working protection.
+- Invalid Long/Short placement, duplicate types, and invalid siblings are
+  prevented. Protected Scale-In remains unavailable.
 
-Fresh valid state is classified as follows:
+## Same-Instant Full Exit Remediation
 
-- Flat with a working pending order uses pending resolution.
-- Open with working protection uses protective resolution.
-- A state with no applicable conditional order uses the order-free path.
-- Impossible combinations fail closed.
+Manual acceptance exposed and closed a lower-layer validation defect for a
+position closing at `E`. The lifecycle-aware validator accepts exact
+`CREATED(E)`, `CANCELLED(E)`, full `Exit(E)` history, while `CREATED(E)` that is
+still WORKING at full `Exit(E)` remains invalid.
 
-Step, Play, and forward GoTo cannot skip the earliest applicable conditional
-trigger `T`. When protection triggers, automatic protective resolution applies
-the result as one durable atomic mutation. A `first_trigger` result carries the
-exact canonical `HistoricalBar` that caused the decision; the controller does
-not reread or reconstruct that evidence.
+The closed remediation preserves exact protective lifecycle identity,
+append-only history, FILLED/action integrity, and earlier protection semantics.
+It does not rewrite timestamps, synthesize cancellation, change
+scanner/frontier arithmetic, or change runtime arbitration. The remediated
+same-instant full Exit behavior was manually rechecked successfully.
 
-## Protected Manual Exit Arbitration
+## Acceptance Evidence
 
-Let `E` be the manual Exit decision instant and `F` be the durable
-`conditionalOrderFrontierUtcMs`.
-
-- `E <= F` uses already-certified history without scanning.
-- `E > F` scans exactly `(F, E]`.
-- If a protective trigger `T <= E` exists, market history wins: automatic
-  protective execution occurs and the manual Exit is not written.
-- Otherwise, only an authentic resolver-issued, exact-snapshot-bound stable
-  `no_trigger` capability authorizes the advancing protected manual Exit path.
-- A partial Exit leaves protection working. A full Exit atomically cancels
-  working protection.
-- Semantic contention uses bounded fresh reclassification rather than a
-  revision-only semantic rebase.
+- Manual Browser Acceptance steps 1–16: PASS.
+- Step 17: N/A — trigger/cancel contention cannot be deterministically forced
+  through the normal UI; accepted automated arbitration tests cover it.
+- Steps 18–20: PASS.
+- TypeScript: 0 errors.
+- ESLint: 0 errors and 7 established unrelated warnings.
+- Vitest: 2916 passed across 69 files, 0 failed, 0 skipped.
+- Affected final review: 1516 passed across 14 files, 0 failed, 0 skipped.
+- Production build: PASS, 1061 modules transformed.
+- `git diff --check`: PASS.
 
 ## Preserved Boundaries
 
-- Protected Scale-In remains blocked with `protection_working`; it is not
-  orchestrated.
-- Initial Stop remains non-executable risk metadata.
-- Protective placement, chart, and edit UI remain deferred.
-- Website broker integrations remain read-only import/sync only and never
-  execute or route orders.
-
-## Verification
-
-The accepted B2e-f3 executable lineage and its committed tests are the source of
-truth for this documentation-only closure. Proportional documentation checks
-apply; this checkpoint changes no executable code and does not repeat the
-functional suite or production build.
+- Protective drag/drop, edit, replace, automatic SL/TP bracket creation,
+  `bracketId`, atomic create-both, trailing stops, and terminal
+  protective-history UI are not implemented.
+- Protected Scale-In orchestration remains deferred and unavailable while
+  protection is working.
+- Initial Stop remains non-executable metadata.
+- Account/margin simulation, Replay cloud sync, and release/version work remain
+  separate.
+- Website broker integrations remain strictly read-only import/sync only and
+  never execute or route orders.
 
 ## Next Planned Work
 
-Repository discovery established that no later executable checkpoint is frozen
-by repository evidence. No next phase is asserted or invented here.
+The next high-priority product checkpoint is:
+
+**Replay Protective Drag & Drop / Auto-Bracket UX**
+
+It is next work, not active or completed work. Its draggable SL/TP behavior,
+durable price updates, Long/Short validation, chart/panel synchronization, and
+edit/replace semantics require their own Discovery and architecture gate. No
+visual-only fake dragging or implementation is authorized by this closure.

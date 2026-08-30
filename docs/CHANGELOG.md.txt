@@ -1,3 +1,61 @@
+# Unreleased checkpoint — Replay Protective Product Reachability
+
+Package semantic version remains **1.10.0**. This is completed local,
+unreleased work; it does not claim push, release, deployment, or tagging.
+
+## Summary
+
+- Added chart-native right-click Stop Loss and Take Profit placement, later
+  sibling creation, and one or two simultaneous WORKING protective lines.
+- Added protective controls to Quick Trade and the detailed Replay Trading
+  Panel, including exact targeted cancellation and canonical reconciliation
+  after create, cancel, automatic trigger, and manual Exit.
+- Completed automatic protective triggering across Step, Play, and forward
+  GoTo while preserving historical projection, durable-current mutation
+  authority, and rewind-safe actionable controls.
+- Preserved append-only CREATED / CANCELLED / FILLED lifecycle history and
+  durable protective identity through full and partial manual Exit behavior.
+- Prevented invalid Long/Short placement, duplicate types, invalid siblings,
+  and protected Scale-In while protection is working.
+
+## Same-instant full Exit remediation
+
+Manual acceptance exposed and closed a lower-layer validation defect for a
+position closing at `E`. The lifecycle-aware validator now accepts exact
+`CREATED(E)`, `CANCELLED(E)`, full `Exit(E)` history while still rejecting
+`CREATED(E)` protection that remains WORKING at full `Exit(E)`.
+
+The remediation preserves exact lifecycle identity, append-only history,
+FILLED/action integrity, and earlier protection semantics. It does not rewrite
+timestamps, synthesize cancellation, or change scanner/frontier arithmetic or
+runtime arbitration.
+
+## Acceptance and verification
+
+- Independent Final Closure: PASS.
+- Manual Browser Acceptance: steps 1–16 PASS; step 17 N/A because normal UI
+  interaction cannot deterministically force trigger/cancel contention, which
+  remains covered by accepted automated arbitration tests; steps 18–20 PASS.
+- The same-instant full Exit remediation was manually rechecked successfully.
+- TypeScript: 0 errors. ESLint: 0 errors and 7 established unrelated warnings.
+- Tests: **2916 passing across 69 files**, 0 failed and 0 skipped. Affected final
+  review: **1516 passing across 14 files**, 0 failed and 0 skipped.
+- Production build: passed; **1061 modules transformed**. `git diff --check`:
+  passed.
+
+## Preserved and deferred
+
+- Protective drag/drop, edit, replace, automatic bracket creation, `bracketId`,
+  atomic create-both, trailing stops, and terminal protective-history UI remain
+  deferred.
+- Protected Scale-In remains intentionally unavailable while protection is
+  working; Initial Stop remains non-executable metadata.
+- Account/margin simulation, Replay cloud sync, and release/version work remain
+  separate. Website broker integrations remain read-only import/sync only and
+  never execute or route orders.
+
+---
+
 # Unreleased checkpoint — B2e-f3 Replay Protective Execution and Manual Exit Arbitration
 
 Package semantic version remains **1.10.0**. This is an implemented local,

@@ -1,3 +1,45 @@
+# Unreleased checkpoint — B2e-f3 Replay Protective Execution and Manual Exit Arbitration
+
+Package semantic version remains **1.10.0**. This is an implemented local,
+unreleased checkpoint; it does not claim push, release, deployment, or tagging.
+
+## Summary
+
+- Established schema v5 as the sole writable `BacktestSession` language and a
+  capability fence against stale writers, while v1-v4 remain compatible
+  decode-only languages without rewrite merely for migration.
+- Added durable atomic protective trigger application and activated the
+  resolver-certified protected manual Exit foundation.
+- Preserved the exact canonical `HistoricalBar` that produced `first_trigger`
+  through durable trigger application, without controller reread or
+  reconstruction.
+- Unified forward execution across Flat plus pending, Open plus protection, and
+  order-free states so Step, Play, and forward GoTo cannot skip the earliest
+  applicable conditional trigger.
+
+## Correctness and safety
+
+- For a protected manual Exit at `E`, history through
+  `conditionalOrderFrontierUtcMs` (`F`) is already certified; when `E > F`, only
+  `(F, E]` is scanned. A protective trigger `T <= E` wins over later manual
+  intent, and only a resolver-issued exact-snapshot-bound stable `no_trigger`
+  capability permits the advancing manual Exit.
+- Durable operations preserve stable-command idempotency and recover ambiguous
+  `outcome_unknown` writes. Semantic contention uses bounded fresh
+  reclassification rather than mechanical revision rebasing.
+- Partial protected Exit leaves protection working; full protected Exit
+  atomically cancels working protection.
+
+## Preserved and deferred
+
+- Protected Scale-In remains blocked with `protection_working`.
+- Protective placement, chart, and edit UI remain deferred, and Initial Stop
+  remains non-executable risk metadata.
+- Website broker integrations remain read-only import/sync only and never
+  execute or route orders.
+
+---
+
 # Unreleased checkpoint — B2e-f1 Replay Protective Foundation
 
 Package semantic version remains **1.10.0**. This is an accepted local

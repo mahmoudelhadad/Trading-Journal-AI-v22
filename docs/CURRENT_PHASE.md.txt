@@ -4,76 +4,97 @@
 
 ## Phase
 
-B2e-f1 — Replay protective-order foundation
+B2e-f3 — Replay protective execution and manual Exit arbitration
 
 Risk tier:
 
-HIGH
+LOW — documentation-only closure
 
 Status:
 
-IMPLEMENTATION COMPLETE
-LOCAL ACCEPTANCE COMPLETE
-DOCUMENTATION CHECKPOINT COMPLETE
+EXECUTABLE WORK CLOSED LOCALLY
+DOCUMENTATION CLOSURE COMPLETE LOCALLY
 
-Package semantic version: **1.10.0**.
+Package semantic version remains **1.10.0**.
 
-The B2e-f1 implementation is closed and accepted locally. This status describes
-implementation and local acceptance only; it does not claim Git closure, push,
-deployment, release, or a release tag.
+This records implemented and closed local work only. It does not claim push,
+release, deployment, or tagging.
 
 ## Objective
 
-Establish the durable persistence and validation foundation required for future
-protective stop-loss and take-profit execution without presenting that future
-execution behavior as an available Replay feature.
+Reconcile durable project documentation with the completed B2e-f3 source truth:
+automatic protective execution, unified conditional forward arbitration, and
+resolver-certified protected manual Exit arbitration.
 
-## Delivered Foundation
+## Delivered B2e-f3 Closure
 
-- `BacktestSession` schema v4, with v1, v2, and v3 retained as compatible
-  decode-only legacy languages.
-- No rewrite on read. The first real mutation of legacy state writes the whole
-  envelope as v4; an older writer that encounters v4 fails closed.
-- A separate append-only `protectionEvents` family for `stop_loss` and
-  `take_profit`, tied to `tradeId` and `protectiveOrderId`.
-- Protective CREATED and CANCELLED persistence commands. CREATED stores no
-  quantity, bracket identifier, or mutable status.
-- Protective fill provenance `protective_order_trigger`, constrained to an
-  Exit-All action. Protective FILLED events and their Exit actions must refer to
-  each other bidirectionally.
-- The pending-entry order family remains separate and retains its existing
-  semantics.
-- Canonical v4 replaces `pendingOrderFrontierUtcMs` with the sole conditional-
-  order certification authority, `conditionalOrderFrontierUtcMs`.
+- B2e-f3 executable work is closed locally.
+- Automatic protective trigger resolution is active during forward Replay.
+- Protected manual Exit arbitration is active.
+- Forward movement uses one fresh classification across pending, protective,
+  and order-free paths.
+- The exact canonical `HistoricalBar` that produced `first_trigger` remains the
+  durable trigger evidence passed to repository authority.
+
+## Writable Schema and Conditional Frontier
+
+- Schema v5 is the only writable `BacktestSession` language. V1 through v4
+  remain compatible decode-only languages that become canonical v5 in memory.
+- Compatible reads, idempotent operations, and no-op operations do not rewrite
+  stored data merely for migration.
+- Stale older writers fail closed against v5 where frozen by source.
+- `conditionalOrderFrontierUtcMs` is the sole durable conditional frontier. It
+  is monotonic, not cursor-derived, and may remain ahead of the Replay cursor
+  after rewind; rewind never lowers it.
+
+## Automatic Protective Execution and Forward Arbitration
+
+Fresh valid state is classified as follows:
+
+- Flat with a working pending order uses pending resolution.
+- Open with working protection uses protective resolution.
+- A state with no applicable conditional order uses the order-free path.
+- Impossible combinations fail closed.
+
+Step, Play, and forward GoTo cannot skip the earliest applicable conditional
+trigger `T`. When protection triggers, automatic protective resolution applies
+the result as one durable atomic mutation. A `first_trigger` result carries the
+exact canonical `HistoricalBar` that caused the decision; the controller does
+not reread or reconstruct that evidence.
+
+## Protected Manual Exit Arbitration
+
+Let `E` be the manual Exit decision instant and `F` be the durable
+`conditionalOrderFrontierUtcMs`.
+
+- `E <= F` uses already-certified history without scanning.
+- `E > F` scans exactly `(F, E]`.
+- If a protective trigger `T <= E` exists, market history wins: automatic
+  protective execution occurs and the manual Exit is not written.
+- Otherwise, only an authentic resolver-issued, exact-snapshot-bound stable
+  `no_trigger` capability authorizes the advancing protected manual Exit path.
+- A partial Exit leaves protection working. A full Exit atomically cancels
+  working protection.
+- Semantic contention uses bounded fresh reclassification rather than a
+  revision-only semantic rebase.
+
+## Preserved Boundaries
+
+- Protected Scale-In remains blocked with `protection_working`; it is not
+  orchestrated.
 - Initial Stop remains non-executable risk metadata.
-
-The durable architecture and its rationale are recorded in AD-024.
-
-## Conditional-Order Frontier
-
-`conditionalOrderFrontierUtcMs` certifies canonical conditional-order history
-applicable to pending Entry while Flat, protective Exit while Open, and proven
-intervals in which no executable conditional order existed. It is monotonic,
-may exceed the Replay cursor, is not reduced by rewind, and is not a second
-Replay cursor. Compatible v3 decode maps `pendingOrderFrontierUtcMs` into it.
-
-## Foundation-Only Boundary
-
-B2e-f1 does **not** implement an SL/TP trigger scanner, automatic protective
-execution, runtime same-bar SL/TP policy, OCO execution, manual Exit
-certification, controller/UI Scale-In gating, protective chart lines,
-protective controls, or protective edit/drag behavior. Replay users cannot yet
-place executable SL/TP orders through the product UI.
+- Protective placement, chart, and edit UI remain deferred.
+- Website broker integrations remain read-only import/sync only and never
+  execute or route orders.
 
 ## Verification
 
-The accepted f1 implementation completed its required automated verification
-and build before this documentation checkpoint. This docs-only descendant does
-not alter executable code and therefore does not repeat full runtime acceptance.
+The accepted B2e-f3 executable lineage and its committed tests are the source of
+truth for this documentation-only closure. Proportional documentation checks
+apply; this checkpoint changes no executable code and does not repeat the
+functional suite or production build.
 
 ## Next Planned Work
 
-**B2e-f2 — canonical protective scanner.**
-
-That checkpoint has not begun. Its behavior and implementation remain subject
-to its own approved scope.
+Repository discovery established that no later executable checkpoint is frozen
+by repository evidence. No next phase is asserted or invented here.

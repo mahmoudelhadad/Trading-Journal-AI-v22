@@ -3248,3 +3248,193 @@ AD-023 for canonical historical-market-data identity and reader boundaries.
 - Conditional-order certification becomes bound to a different canonical
   market-data authority or immutable dataset generation.
 - Initial Stop is explicitly redesigned as an executable order.
+
+---
+
+# AD-025
+
+## Title
+
+Replay Protective Execution Uses Schema v5, Canonical Trigger Evidence, and Unified Forward/Manual-Exit Arbitration
+
+---
+
+## Status
+
+Approved
+
+---
+
+## Date
+
+2026-08-29
+
+---
+
+## Context
+
+AD-024 captured the B2e-f1 foundation when schema v4 was writable and the
+protective architecture was foundation-only: automatic protective execution
+was intentionally absent. B2e-f3 changes that durable architecture by adding a
+schema v5 capability fence, durable automatic protective trigger execution,
+canonical trigger-bar evidence ownership, unified pending/protective forward
+arbitration, and resolver-certified protected manual Exit arbitration. Those
+changes require a new consolidated decision record while preserving AD-024 as
+historical truth.
+
+---
+
+## Decision
+
+1. **Schema v5 is the only writable `BacktestSession` language.** V1 through v4
+   decode to canonical v5 in memory. Compatible reads and no-op or idempotent
+   operations do not rewrite data merely for migration. Stale v4 writers fail
+   closed against v5.
+
+2. **`conditionalOrderFrontierUtcMs` is the sole durable conditional
+   frontier.** It is monotonic and not cursor-derived. It may exceed the Replay
+   cursor after rewind, and rewind never lowers it.
+
+3. **Automatic protective trigger resolution is one durable atomic mutation.**
+   When protection triggers at `T`, repository authority owns the Exit-All,
+   the trigger leg's FILLED event, sibling cancellation when present, cursor
+   `T`, frontier `T`, revision, verified write, and recovery.
+
+4. **Forward execution uses one fresh classification.** Flat plus a working
+   pending order resolves pending; Open plus working protection resolves
+   protective; no applicable conditional order uses the order-free path; and
+   impossible combinations fail closed. Step, Play, and forward GoTo cannot
+   skip the earliest applicable trigger `T`.
+
+5. **The resolver owns canonical trigger evidence.** The exact canonical
+   `HistoricalBar` that produced `first_trigger` passes through to durable
+   trigger application. The controller does not reread or reconstruct it.
+
+6. **Protected manual Exit is certified against market history.** Let `E` be
+   the manual Exit decision instant and `F` be the durable
+   `conditionalOrderFrontierUtcMs`. When `E <= F`, already-certified history
+   authorizes the direct certified Exit without scanning. When `E > F`, the
+   resolver scans exactly `(F, E]`. If a protective trigger `T <= E` exists,
+   market history wins: automatic protective execution occurs and the manual
+   Exit is not written. Otherwise, only an authentic resolver-issued,
+   exact-snapshot-bound stable `no_trigger` capability authorizes the advancing
+   protected manual Exit. Partial Exit leaves protection working; full Exit
+   atomically cancels working protection. Semantic contention uses bounded
+   fresh reclassification, never revision-only semantic rebasing.
+
+7. **Protective boundaries remain explicit.** Working protection blocks
+   Scale-In with `protection_working`. Initial Stop remains non-executable risk
+   metadata. Website broker integrations remain read-only import/sync and never
+   execute or route orders. `ProtectiveOrderType` continues to identify
+   `stop_loss` and `take_profit`.
+
+---
+
+## Supersession
+
+AD-025 supersedes only these portions of AD-024:
+
+1. AD-024 Decision clause 1's current writable-schema designation.
+2. AD-024 Decision clause 7's foundation-only execution boundary.
+3. The corresponding AD-024 consequences stating that only v4 is written and
+   that automatic protective trigger execution does not occur.
+
+Every other AD-024 decision remains in force. AD-024 itself remains unchanged
+as historical truth.
+
+---
+
+## Reason
+
+The v5 fence prevents stale writers from overwriting semantics they cannot
+understand. Exact canonical trigger evidence makes execution deterministic and
+avoids controller reconstruction. One no-lookahead conditional arbitration
+path gives market history priority over later manual intent, while atomic,
+idempotent writes and recovery preserve durable outcomes. Resolver-issued
+capability provenance and bounded fresh reclassification protect cross-tab
+semantics instead of merely chasing revisions.
+
+---
+
+## Tradeoff
+
+The design requires more controller/repository coordination, exact capability
+provenance, and bounded reclassification logic. Protected Scale-In remains
+intentionally blocked, and protective placement, chart, and edit UI remain a
+separate deferred concern. These costs preserve deterministic, durable
+conditional execution without weakening semantic safety.
+
+---
+
+## Alternatives Considered
+
+**Keep v4 writable.** Rejected because v4 writers cannot safely represent or
+verify the new durable semantics and could overwrite them.
+
+**Use the Replay cursor as the conditional scan frontier.** Rejected because
+rewind moves the cursor while certified conditional history must remain
+monotonic.
+
+**Have the controller reread or reconstruct the trigger bar.** Rejected because
+it could substitute evidence different from the canonical bar that produced
+`first_trigger`.
+
+**Let manual Exit always win at `E`.** Rejected because a canonical protective
+trigger `T <= E` is earlier market history and must not be overwritten by later
+manual intent.
+
+**Trust a plain boolean or status for `no_trigger`.** Rejected because only an
+opaque resolver-issued, exact-snapshot-bound capability proves the required
+scan and provenance.
+
+**Mechanically revision-rebase stale semantic commands.** Rejected because a
+new revision may represent a changed position, protection set, frontier, or
+command target that requires fresh classification.
+
+**Enable protected Scale-In through a controller workaround.** Rejected because
+it would bypass the durable protection contract; the operation fails with
+`protection_working` until an explicit architecture is approved.
+
+---
+
+## Consequences
+
+- Schema writers must understand v5; older supported data remains readable.
+- The conditional frontier and Replay cursor are intentionally different
+  authorities.
+- Automatic SL/TP execution and protected manual Exit arbitration are active.
+- Step, Play, and forward GoTo stop at the earliest applicable conditional
+  trigger `T`.
+- Partial and full protected Exit differ intentionally: partial Exit leaves
+  protection working, while full Exit cancels it atomically.
+- Protected Scale-In remains unsupported while protection works.
+- Protective placement and edit UI, including chart controls, remain separate
+  concerns.
+- Package and release state are unaffected by this ADR. Package semantic
+  version remains **1.10.0**; AD-025 records architecture only and does not
+  define a release. The local B2e-f3 work is not represented as pushed,
+  deployed, or tagged.
+
+---
+
+## Spec References
+
+B2e-f2 canonical protective scanner; B2e-f3 schema-v5 fencing, atomic
+protective trigger application, certified manual Exit foundation, canonical
+trigger-bar preservation, unified conditional forward orchestration, and
+protected manual Exit arbitration; AD-023 for canonical historical-market-data
+authority; AD-024 for the superseded foundation-era portions and all preserved
+protective-order decisions.
+
+---
+
+## Revisit Only If
+
+- The canonical historical-market-data authority or no-lookahead policy
+  changes.
+- Protective orders cease to mean Exit-All or a genuine bracket lifecycle is
+  approved.
+- Protected Scale-In receives an explicit durable design.
+- The resolver capability can be replaced by an equally provenance-bound,
+  exact-snapshot proof without weakening fail-closed behavior.
+- Conditional-order certification moves to a different durable authority.

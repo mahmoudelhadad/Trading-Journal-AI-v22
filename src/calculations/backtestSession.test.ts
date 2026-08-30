@@ -340,6 +340,61 @@ const exit = (overrides: Partial<Extract<BacktestAction, { kind: 'exit' }>> = {}
   clientCreatedAt: ISO, ...overrides,
 });
 
+const sameInstantExit = (): Extract<BacktestAction, { kind: 'exit' }> => exit({
+  fill: {
+    decisionUtcMs: T0, sourceBarStartUtcMs: T0 - 60_000,
+    sourceBarCloseUtcMs: T0, price: 100, basis: 'revealed_1m_close',
+  },
+});
+
+describe('same-instant terminalized protective lifetime validation', () => {
+  it('preserves and accepts CREATED(E) then CANCELLED(E) before a full Exit(E)', () => {
+    const created = appendProtectiveOrderCreated(openSession(), protection(), progress(), ISO);
+    const cancelled = appendProtectiveOrderCancelled(created, protectionCancel(), progress(), ISO);
+    const after = appendBacktestAction(cancelled, sameInstantExit(), progress(), ISO);
+
+    expect(after.protectionEvents).toEqual([
+      protectiveEvent('stop_loss', 99.75, 100.13),
+      { kind: 'CANCELLED', protectiveOrderId: PROTECTION_ID, eventUtcMs: T0 },
+    ]);
+    expect(projectBacktestSession(after, Number.MAX_SAFE_INTEGER).openAggregate).toBeNull();
+    expect(validateBacktestSession(after)).toBe(true);
+  });
+
+  it('rejects a still-WORKING CREATED(E) lifecycle when the position fully closes at E', () => {
+    const working = appendProtectiveOrderCreated(openSession(), protection(), progress(), ISO);
+    const candidate: BacktestSession = {
+      ...working, revision: working.revision + 1,
+      actions: [...working.actions, sameInstantExit()],
+    };
+
+    expect(validateBacktestSession(candidate)).toBe(false);
+  });
+
+  it('preserves a CREATED/CANCELLED lifecycle strictly before the closing instant', () => {
+    const created = appendProtectiveOrderCreated(openSession(), protection(), progress(), ISO);
+    const cancelled = appendProtectiveOrderCancelled(created, protectionCancel(), progress(), ISO);
+    const after = appendBacktestAction(cancelled, exit(), progress(T0 + 60_000), ISO);
+
+    expect(after.protectionEvents).toEqual(cancelled.protectionEvents);
+    expect(validateBacktestSession(after)).toBe(true);
+  });
+
+  it('does not associate a same-instant terminalized lifecycle with a different trade span', () => {
+    const created = appendProtectiveOrderCreated(openSession(), protection(), progress(), ISO);
+    const cancelled = appendProtectiveOrderCancelled(created, protectionCancel(), progress(), ISO);
+    const candidate: BacktestSession = {
+      ...cancelled,
+      protectionEvents: cancelled.protectionEvents.map((event) => event.kind === 'CREATED'
+        ? { ...event, tradeId: 'a1000000-0000-4000-8000-000000000099' }
+        : event),
+      actions: [...cancelled.actions, sameInstantExit()],
+    };
+
+    expect(validateBacktestSession(candidate)).toBe(false);
+  });
+});
+
 const MANUAL_EXIT_ID = 'a3000000-0000-4000-8000-000000000001';
 const manualReady = (pair = false, frontierUtcMs = T0): BacktestSession => {
   const first = appendProtectiveOrderCreated(openSession(), protection(), progress(), ISO);

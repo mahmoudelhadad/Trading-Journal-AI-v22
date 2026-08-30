@@ -1,21 +1,25 @@
 // @vitest-environment jsdom
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import {
   appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated,
+  appendProtectiveOrderCreated,
   createBacktestSession, projectBacktestSession,
 } from '@calculations/backtestSession.js';
-import { ReplayTradingPanel } from './ReplayTradingPanel.js';
+import { ReplayTradingPanel, type ReplayTradingPanelProps } from './ReplayTradingPanel.js';
 import { useReplayWorkspace } from '@hooks/useReplayWorkspace.js';
 import { parseEntryIntent } from '@calculations/replayWorkspace.js';
 import type { BacktestAction, BacktestSession } from '@apptypes/backtestSession.js';
 import type { ReplaySessionsState } from '@hooks/useReplaySessions.js';
+import type { ProjectedProtectiveOrder } from '@apptypes/protectiveOrder.js';
 
 const SID = '11111111-1111-4111-8111-111111111111';
 const TID = '33333333-3333-4333-8333-333333333333';
 const T0 = 1_700_000_040_000;
 const ISO = '2026-08-14T12:00:00.000Z';
+
+type IsRequiredKey<T, K extends keyof T> = T extends Record<K, T[K]> ? true : false;
 
 const baseSession = () => createBacktestSession({
   sessionId: SID, series: { root: 'NQ', expiryYear: 2026, expiryMonth: 9, timeframe: '1m' },
@@ -64,6 +68,7 @@ function stateFor(session: BacktestSession, overrides: Partial<ReplaySessionsSta
     leaveSession: vi.fn(async () => {}), enter: vi.fn(async () => {}), exit: vi.fn(async () => {}),
     complete: vi.fn(async () => {}), recover: vi.fn(async () => {}),
     placePendingOrder: vi.fn(async () => {}), cancelPendingOrder: vi.fn(async () => {}),
+    createProtectiveOrder: vi.fn(async () => {}), cancelProtectiveOrder: vi.fn(async () => {}),
     replacePendingOrderPrice: vi.fn(async () => {}),
     ...overrides,
   };
@@ -84,21 +89,24 @@ interface Spies {
  * The hook lives in this harness component, so a `rerender` with a new sessions
  * state preserves the workspace text exactly as the mounted page would.
  */
-function ControlledPanel({ sessions, spies }: { sessions: ReplaySessionsState; spies: Spies }) {
+function ControlledPanel({ sessions, spies, protectiveOrders = [] }: {
+  sessions: ReplaySessionsState; spies: Spies; protectiveOrders?: readonly ProjectedProtectiveOrder[];
+}) {
   const workspace = useReplayWorkspace();
   return <ReplayTradingPanel sessions={sessions}
     orderQuantityText={workspace.orderQuantityText}
     onOrderQuantityTextChange={(text) => { spies.quantity?.(text); workspace.setOrderQuantityText(text); }}
     initialStopText={workspace.initialStopText}
-    onInitialStopTextChange={(text) => { spies.stop?.(text); workspace.setInitialStopText(text); }} />;
+    onInitialStopTextChange={(text) => { spies.stop?.(text); workspace.setInitialStopText(text); }}
+    protectiveOrders={protectiveOrders} />;
 }
 
-async function render(sessions: ReplaySessionsState, spies: Spies = {}) {
+async function render(sessions: ReplaySessionsState, spies: Spies = {}, protectiveOrders: readonly ProjectedProtectiveOrder[] = []) {
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
   roots.push({ root, container });
-  await act(async () => { root.render(<ControlledPanel sessions={sessions} spies={spies} />); });
+  await act(async () => { root.render(<ControlledPanel sessions={sessions} spies={spies} protectiveOrders={protectiveOrders} />); });
   return {
     container,
     rerender: async (next: ReplaySessionsState) => {
@@ -115,6 +123,36 @@ afterEach(async () => {
   }
   document.body.innerHTML = '';
   vi.restoreAllMocks();
+});
+
+describe('protective chips in the detailed panel', () => {
+  it('requires protectiveOrders at the component boundary', () => {
+    expectTypeOf<IsRequiredKey<ReplayTradingPanelProps, 'protectiveOrders'>>().toEqualTypeOf<true>();
+  });
+
+  it('renders zero protective chips for an explicit empty array', async () => {
+    const { container } = await render(stateFor(OPEN_LONG), {}, []);
+    expect(container.querySelectorAll('[data-replay-protective-order]')).toHaveLength(0);
+  });
+
+  it('renders targeted cancellation and blocks Scale In without blocking Exit', async () => {
+    const id = 'abababab-1111-4111-8111-111111111111';
+    const progress = { cursorUtcMs: OPEN_LONG.cursorUtcMs, displayTimeframe: OPEN_LONG.displayTimeframe, speed: OPEN_LONG.speed };
+    const protectedOpen = appendProtectiveOrderCreated(OPEN_LONG, {
+      protectiveOrderId: id, tradeId: TID, type: 'take_profit', price: 20001,
+      capturedReferencePrice: 20000,
+    }, progress, ISO);
+    const sessions = stateFor(protectedOpen);
+    const order = { ...protectedOpen.protectionEvents[0], status: 'working' as const } as ProjectedProtectiveOrder;
+    const { container } = await render(sessions, {}, [order]);
+    const chips = container.querySelectorAll('[data-replay-protective-order]');
+    expect(chips).toHaveLength(1);
+    expect(chips[0]?.textContent).toContain('TAKE PROFIT 20001');
+    expect(button(container, 'Scale In Long')!.disabled).toBe(true);
+    expect(button(container, 'Exit All')!.disabled).toBe(false);
+    await click(button(container, 'Cancel Take Profit')!);
+    expect(sessions.cancelProtectiveOrder).toHaveBeenCalledWith(id);
+  });
 });
 
 const buttons = (c: HTMLElement) => Array.from(c.querySelectorAll('button'));

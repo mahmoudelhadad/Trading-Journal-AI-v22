@@ -4,11 +4,14 @@ import {
   canonicalActionEqual, createBacktestSession, projectBacktestSession, sameSessionSeries,
   validateBacktestSession, validateInitialStop,
   workingPendingOrders,
-  type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement, type ProtectiveTrigger,
+  type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
+  type ProtectiveOrderCancellation, type ProtectiveOrderCreation, type ProtectiveTrigger,
 } from '@calculations/backtestSession.js';
 import { workingProtectiveOrders } from '@calculations/protectiveOrder.js';
 import {
-  canCancelPendingOrder, canEditPendingOrderPrice, canPlacePendingOrder, durableWorkingPendingOrder,
+  canCancelPendingOrder, canCancelProtectiveOrder, canEditPendingOrderPrice,
+  canPlacePendingOrder, canPlaceProtectiveOrder,
+  durableWorkingPendingOrder,
   isPendingOrderBlockingMarketAction,
 } from '@calculations/replayWorkspace.js';
 import { findLatestCanonicalClose, scanPendingOrderForward } from '@services/pendingOrderResolver.js';
@@ -25,6 +28,7 @@ import type { HistoricalBar } from '@apptypes/marketData.js';
 import type {
   PendingOrderCreatedEvent, PendingOrderType, ProjectedPendingOrder,
 } from '@apptypes/pendingOrder.js';
+import type { ProtectiveOrderCreatedEvent, ProtectiveOrderType } from '@apptypes/protectiveOrder.js';
 import type { ReplaySnapshot, ReplaySpeed, ReplayTimeframe } from '@apptypes/replay.js';
 import type {
   BacktestAction, BacktestSession, SessionProgress,
@@ -115,6 +119,8 @@ export interface ReplaySessionsState {
    * caller's possibly stale view.
    */
   cancelPendingOrder(): Promise<void>;
+  createProtectiveOrder(type: ProtectiveOrderType, price: number, capturedReferencePrice: number): Promise<void>;
+  cancelProtectiveOrder(intendedProtectiveOrderId: string): Promise<void>;
   /**
    * B2e-e — changes THE working pending order's PRICE, atomically.
    *
@@ -162,6 +168,7 @@ const resultMessage = (code: ReplayFailureCode) => (({
   pending_trigger_mismatch: 'The pending order no longer resolves against the scanned bar.',
   behind_frontier: 'The Replay cursor is behind resolved pending-order history.',
   frontier_unresolved: 'Pending history is not resolved through that instant yet.',
+  invalid_protection: 'Protective order terms are no longer valid.',
 } as Partial<Record<ReplayFailureCode, string>>)[code] ?? code);
 
 export const REPLAY_CHECKPOINT_INTERVAL_MS = 1000;
@@ -1814,6 +1821,299 @@ export function useReplaySessions(
     await reclassify(fresh, 0);
   }, [adopt, commitPendingFill, hardFail, pending, repository, runtime, safetyBlocked, snapshot]);
 
+  /** Place one protective leg through fresh durable classification. */
+  const createProtectiveOrder = useCallback(async (
+    type: ProtectiveOrderType, price: number, capturedReferencePrice: number,
+  ): Promise<void> => {
+    const sessionAtClick = activeRef.current;
+    if (sessionAtClick === null || !canPlaceProtectiveOrder(
+      { pending, safetyBlocked, activeSession: sessionAtClick, projection },
+      snapshot, type, price, capturedReferencePrice,
+    )) return;
+    const capture = runtime.beginProtectiveOrderCommand(sessionAtClick.series);
+    if (!capture.ok) { setError(`Protective order unavailable: ${capture.reason}.`); return; }
+    const progress = { ...capture.progress };
+    const cursorUtcMs = progress.cursorUtcMs;
+    const sessionId = sessionAtClick.sessionId;
+    const capturedSeries = { ...sessionAtClick.series };
+    const protectiveOrderId = crypto.randomUUID();
+    const updatedAt = new Date().toISOString();
+    let targetTradeId: string | null = null;
+    cancelPendingCheckpoint(); setPending(true); setError(null);
+    const generation = ownerGeneration.current;
+    const selection = selectionAuthority.current;
+    const isCurrent = () => generation === ownerGeneration.current
+      && selection === selectionAuthority.current
+      && activeRef.current?.sessionId === sessionId;
+    const abandon = () => {
+      if (generation !== ownerGeneration.current) return;
+      setPending(false); runtime.releaseCanonicalCommand(); runtime.pause();
+    };
+    const settle = (session: BacktestSession) => {
+      adopt(session); setPending(false); runtime.releaseCanonicalCommand(); runtime.pause();
+    };
+    const converge = (session: BacktestSession, message: string) => {
+      adopt(session); setPending(false); setError(message);
+      runtime.releaseCanonicalCommand(); runtime.pause();
+    };
+    const refresh = async (): Promise<BacktestSession | null> => {
+      const listed = await repository.listSessions();
+      if (!isCurrent()) { abandon(); return null; }
+      if (!listed.ok) { setPending(false); hardFail(listed.code); return null; }
+      sessionsRef.current = listed.value; setSessions(listed.value);
+      const found = listed.value.find((item) => item.sessionId === sessionId);
+      if (found === undefined) { setPending(false); hardFail('not_found'); return null; }
+      mutationTail.current = Promise.resolve(true);
+      return found;
+    };
+    const classifyOurCreate = (session: BacktestSession): 'absent' | 'landed' | 'collision' => {
+      const event = session.protectionEvents.find((candidate) => candidate.protectiveOrderId === protectiveOrderId);
+      if (event === undefined) return 'absent';
+      return event.kind === 'CREATED' && targetTradeId !== null
+        && event.tradeId === targetTradeId && event.type === type && event.price === price
+        && event.capturedReferencePrice === capturedReferencePrice && event.eventUtcMs === cursorUtcMs
+        ? 'landed' : 'collision';
+    };
+
+    async function reclassify(session: BacktestSession, attempt: number): Promise<void> {
+      if (!isCurrent()) { abandon(); return; }
+      if (attempt > 2) { converge(session, resultMessage('frontier_unresolved')); return; }
+      if (!sameSessionSeries(session.series, capturedSeries)
+        || !sameSessionSeries(session.series, runtime.getSnapshot().series)) {
+        converge(session, 'The Replay contract changed; no protective order was placed.'); return;
+      }
+      const own = classifyOurCreate(session);
+      if (own === 'landed') { settle(session); return; }
+      if (own === 'collision') { setPending(false); hardFail('id_collision'); return; }
+      if (session.status !== 'active') {
+        converge(session, 'The Replay session is no longer active; no protective order was placed.'); return;
+      }
+      if (cursorUtcMs < session.conditionalOrderFrontierUtcMs) {
+        converge(session, resultMessage('behind_frontier')); return;
+      }
+      const durableOpen = projectBacktestSession(session, Number.MAX_SAFE_INTEGER).openAggregate;
+      const visibleOpen = projectBacktestSession(session, cursorUtcMs).openAggregate;
+      if (durableOpen === null || visibleOpen === null || durableOpen.tradeId !== visibleOpen.tradeId) {
+        converge(session, 'No eligible open position remains; no protective order was placed.'); return;
+      }
+      if (targetTradeId === null) targetTradeId = durableOpen.tradeId;
+      if (durableOpen.tradeId !== targetTradeId) {
+        converge(session, 'The open trade changed; no protective order was placed.'); return;
+      }
+      const gateSnapshot = { ...snapshot, nowUtcMs: cursorUtcMs, canonicalBarrier: null };
+      if (!canPlaceProtectiveOrder(
+        { pending: false, safetyBlocked: false, activeSession: session, projection: visibleOpen === null ? null : { rewound: false } },
+        gateSnapshot, type, price, capturedReferencePrice,
+      )) {
+        converge(session, resultMessage('invalid_protection')); return;
+      }
+      const protection = workingProtectiveOrders(session.protectionEvents);
+      if (protection.length > 0 && cursorUtcMs > session.conditionalOrderFrontierUtcMs) {
+        const openReader = openReaderRef.current;
+        if (openReader === null) { converge(session, resultMessage('frontier_unresolved')); return; }
+        let reader: HistoricalBarReader;
+        try { reader = await openReader(); }
+        catch { converge(session, resultMessage('frontier_unresolved')); return; }
+        if (!isCurrent()) { abandon(); return; }
+        const scan = await scanProtectiveOrdersForward(reader, {
+          session, previousCursorUtcMs: session.conditionalOrderFrontierUtcMs,
+          targetCursorUtcMs: cursorUtcMs,
+        });
+        if (!isCurrent()) { abandon(); return; }
+        if (scan.kind === 'failed') { converge(session, resultMessage('frontier_unresolved')); return; }
+        if (scan.kind === 'first_trigger') {
+          const commit = await commitProtectiveTrigger(
+            session, scan, durableOpen, protection.map((order) => order.protectiveOrderId),
+            { displayTimeframe: progress.displayTimeframe, speed: progress.speed }, isCurrent,
+          );
+          if (commit.kind === 'committed') {
+            converge(commit.session, 'Existing protection triggered before the placement instant; no sibling was created.');
+          } else if (commit.kind === 'reclassify') await reclassify(commit.session, attempt + 1);
+          else if (!isCurrent()) abandon(); else setPending(false);
+          return;
+        }
+        const advanced = await repository.advanceConditionalOrderFrontier(
+          sessionId, session.revision, cursorUtcMs,
+        );
+        if (!isCurrent()) { abandon(); return; }
+        if (!advanced.ok) {
+          if (advanced.code !== 'stale_revision' && advanced.code !== 'outcome_unknown'
+            && advanced.code !== 'invalid_session') { setPending(false); hardFail(advanced.code); return; }
+          const fresh = await refresh(); if (fresh !== null) await reclassify(fresh, attempt + 1);
+          return;
+        }
+        mutationTail.current = Promise.resolve(true);
+        await reclassify(advanced.value, attempt + 1); return;
+      }
+      const creation: ProtectiveOrderCreation = {
+        protectiveOrderId, tradeId: targetTradeId, type, price, capturedReferencePrice,
+      };
+      const operation = repository.createProtectiveOrder(
+        sessionId, session.revision, creation, progress, updatedAt,
+      );
+      mutationTail.current = operation.then((result) => result.ok, () => false);
+      const result = await operation;
+      if (!isCurrent()) { abandon(); return; }
+      if (result.ok) {
+        const landed = classifyOurCreate(result.value);
+        if (landed === 'landed') { settle(result.value); return; }
+        setPending(false); hardFail(landed === 'collision' ? 'id_collision' : 'verification_failed'); return;
+      }
+      const reclassifiable = result.code === 'stale_revision' || result.code === 'outcome_unknown'
+        || result.code === 'frontier_unresolved' || result.code === 'invalid_protection'
+        || result.code === 'behind_frontier';
+      if (!reclassifiable) { setPending(false); hardFail(result.code); return; }
+      const fresh = await refresh(); if (fresh !== null) await reclassify(fresh, attempt + 1);
+    }
+
+    const priorOk = await mutationTail.current;
+    if (!isCurrent()) { abandon(); return; }
+    if (!priorOk) { setPending(false); hardFail('write_failed'); return; }
+    const fresh = await refresh();
+    if (fresh !== null) await reclassify(fresh, 0);
+  }, [adopt, commitProtectiveTrigger, hardFail, pending, projection, repository, runtime, safetyBlocked, snapshot]);
+
+  /** Cancel exactly one protective identity after certifying its history. */
+  const cancelProtectiveOrder = useCallback(async (
+    intendedProtectiveOrderId: string,
+  ): Promise<void> => {
+    const sessionAtClick = activeRef.current;
+    if (sessionAtClick === null || !canCancelProtectiveOrder(
+      { pending, safetyBlocked, activeSession: sessionAtClick, projection },
+      snapshot, intendedProtectiveOrderId,
+    )) return;
+    const capture = runtime.beginProtectiveOrderCommand(sessionAtClick.series);
+    if (!capture.ok) { setError(`Protective order unavailable: ${capture.reason}.`); return; }
+    const progress = { ...capture.progress };
+    const cursorUtcMs = progress.cursorUtcMs;
+    const sessionId = sessionAtClick.sessionId;
+    const capturedSeries = { ...sessionAtClick.series };
+    const updatedAt = new Date().toISOString();
+    cancelPendingCheckpoint(); setPending(true); setError(null);
+    const generation = ownerGeneration.current;
+    const selection = selectionAuthority.current;
+    const isCurrent = () => generation === ownerGeneration.current
+      && selection === selectionAuthority.current
+      && activeRef.current?.sessionId === sessionId;
+    const abandon = () => {
+      if (generation !== ownerGeneration.current) return;
+      setPending(false); runtime.releaseCanonicalCommand(); runtime.pause();
+    };
+    const settle = (session: BacktestSession) => {
+      adopt(session); setPending(false); runtime.releaseCanonicalCommand(); runtime.pause();
+    };
+    const converge = (session: BacktestSession, message: string) => {
+      adopt(session); setPending(false); setError(message);
+      runtime.releaseCanonicalCommand(); runtime.pause();
+    };
+    const refresh = async (): Promise<BacktestSession | null> => {
+      const listed = await repository.listSessions();
+      if (!isCurrent()) { abandon(); return null; }
+      if (!listed.ok) { setPending(false); hardFail(listed.code); return null; }
+      sessionsRef.current = listed.value; setSessions(listed.value);
+      mutationTail.current = Promise.resolve(true);
+      const found = listed.value.find((item) => item.sessionId === sessionId);
+      if (found === undefined) { setPending(false); hardFail('not_found'); return null; }
+      return found;
+    };
+
+    async function reclassify(session: BacktestSession, attempt: number): Promise<void> {
+      if (!isCurrent()) { abandon(); return; }
+      if (attempt > 2) { converge(session, resultMessage('frontier_unresolved')); return; }
+      if (!sameSessionSeries(session.series, capturedSeries)
+        || !sameSessionSeries(session.series, runtime.getSnapshot().series)) {
+        converge(session, 'The Replay contract changed; nothing was cancelled.'); return;
+      }
+      const created = session.protectionEvents.find(
+        (event): event is ProtectiveOrderCreatedEvent => event.kind === 'CREATED'
+          && event.protectiveOrderId === intendedProtectiveOrderId);
+      const terminal = session.protectionEvents.find((event) => event.kind !== 'CREATED'
+        && event.protectiveOrderId === intendedProtectiveOrderId);
+      if (created === undefined) {
+        converge(session, 'The intended protective leg no longer exists; nothing was cancelled.'); return;
+      }
+      if (terminal !== undefined) {
+        if (terminal.kind === 'CANCELLED' && terminal.eventUtcMs === cursorUtcMs) settle(session);
+        else converge(session, terminal.kind === 'FILLED'
+          ? 'The intended protective leg triggered before cancellation; no cancellation was recorded.'
+          : 'The intended protective leg is already cancelled; no duplicate cancellation was recorded.');
+        return;
+      }
+      if (session.status !== 'active') {
+        converge(session, 'The Replay session is no longer active; nothing was cancelled.'); return;
+      }
+      const open = projectBacktestSession(session, Number.MAX_SAFE_INTEGER).openAggregate;
+      const protection = workingProtectiveOrders(session.protectionEvents);
+      if (open === null || created.tradeId !== open.tradeId
+        || !protection.some((order) => order.protectiveOrderId === intendedProtectiveOrderId)) {
+        converge(session, 'The intended protective leg is no longer working; nothing was cancelled.'); return;
+      }
+      if (cursorUtcMs > session.conditionalOrderFrontierUtcMs) {
+        const openReader = openReaderRef.current;
+        if (openReader === null) { converge(session, resultMessage('frontier_unresolved')); return; }
+        let reader: HistoricalBarReader;
+        try { reader = await openReader(); }
+        catch { converge(session, resultMessage('frontier_unresolved')); return; }
+        if (!isCurrent()) { abandon(); return; }
+        const scan = await scanProtectiveOrdersForward(reader, {
+          session, previousCursorUtcMs: session.conditionalOrderFrontierUtcMs,
+          targetCursorUtcMs: cursorUtcMs,
+        });
+        if (!isCurrent()) { abandon(); return; }
+        if (scan.kind === 'failed') { converge(session, resultMessage('frontier_unresolved')); return; }
+        if (scan.kind === 'first_trigger') {
+          const commit = await commitProtectiveTrigger(
+            session, scan, open, protection.map((order) => order.protectiveOrderId),
+            { displayTimeframe: progress.displayTimeframe, speed: progress.speed }, isCurrent,
+          );
+          if (commit.kind === 'committed') {
+            converge(commit.session, 'Protection triggered before cancellation; no cancellation was recorded.');
+          } else if (commit.kind === 'reclassify') await reclassify(commit.session, attempt + 1);
+          else if (!isCurrent()) abandon(); else setPending(false);
+          return;
+        }
+        const advanced = await repository.advanceConditionalOrderFrontier(sessionId, session.revision, cursorUtcMs);
+        if (!isCurrent()) { abandon(); return; }
+        if (!advanced.ok) {
+          if (advanced.code !== 'stale_revision' && advanced.code !== 'outcome_unknown'
+            && advanced.code !== 'invalid_session') { setPending(false); hardFail(advanced.code); return; }
+          const fresh = await refresh(); if (fresh !== null) await reclassify(fresh, attempt + 1);
+          return;
+        }
+        mutationTail.current = Promise.resolve(true);
+        await reclassify(advanced.value, attempt + 1); return;
+      }
+      const cancellation: ProtectiveOrderCancellation = {
+        protectiveOrderId: intendedProtectiveOrderId, tradeId: created.tradeId,
+      };
+      const operation = repository.cancelProtectiveOrder(
+        sessionId, session.revision, cancellation, progress, updatedAt,
+      );
+      mutationTail.current = operation.then((result) => result.ok, () => false);
+      const result = await operation;
+      if (!isCurrent()) { abandon(); return; }
+      if (result.ok) {
+        const outcome = result.value.protectionEvents.find((event) => event.kind !== 'CREATED'
+          && event.protectiveOrderId === intendedProtectiveOrderId);
+        if (outcome?.kind === 'CANCELLED') { settle(result.value); return; }
+        if (outcome?.kind === 'FILLED') {
+          converge(result.value, 'Protection triggered before cancellation; no cancellation was recorded.'); return;
+        }
+        setPending(false); hardFail('verification_failed'); return;
+      }
+      const reclassifiable = result.code === 'stale_revision' || result.code === 'outcome_unknown'
+        || result.code === 'frontier_unresolved' || result.code === 'invalid_protection';
+      if (!reclassifiable) { setPending(false); hardFail(result.code); return; }
+      const fresh = await refresh(); if (fresh !== null) await reclassify(fresh, attempt + 1);
+    }
+
+    const priorOk = await mutationTail.current;
+    if (!isCurrent()) { abandon(); return; }
+    if (!priorOk) { setPending(false); hardFail('write_failed'); return; }
+    const fresh = await refresh();
+    if (fresh !== null) await reclassify(fresh, 0);
+  }, [adopt, commitProtectiveTrigger, hardFail, pending, projection, repository, runtime, safetyBlocked, snapshot]);
+
   /**
    * B2e-e — CHANGE the working pending order's PRICE.
    *
@@ -2278,5 +2578,6 @@ export function useReplaySessions(
 
   return { sessions, activeSession, projection, hydrated, pending, safetyBlocked, error,
     createCurrentSession, selectSession, leaveSession, enter, exit, complete,
-    placePendingOrder, cancelPendingOrder, replacePendingOrderPrice, recover };
+    placePendingOrder, cancelPendingOrder, replacePendingOrderPrice,
+    createProtectiveOrder, cancelProtectiveOrder, recover };
 }

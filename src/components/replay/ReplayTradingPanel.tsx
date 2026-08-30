@@ -3,10 +3,12 @@ import { Button } from '@components/ui/Button.js';
 import { Input } from '@components/ui/Input.js';
 import { Select } from '@components/ui/Select.js';
 import {
-  isPendingOrderBlockingMarketAction, isTradingMutationDisabled, parseEntryIntent, parseOrderQuantity,
+  isPendingOrderBlockingMarketAction, isProtectiveOrderBlockingScaleIn,
+  isTradingMutationDisabled, parseEntryIntent, parseOrderQuantity,
 } from '@calculations/replayWorkspace.js';
 import { COLORS as C } from '@constants/lists.js';
 import type { PendingOrderType } from '@apptypes/pendingOrder.js';
+import type { ProjectedProtectiveOrder, ProtectiveOrderType } from '@apptypes/protectiveOrder.js';
 import type { ReplaySessionsState } from '@hooks/useReplaySessions.js';
 
 function money(value: number): string { return value.toLocaleString(undefined, { style: 'currency', currency: 'USD' }); }
@@ -47,6 +49,18 @@ export function submitReplayCancelPendingOrderIntent(sessions: ReplaySessionsSta
   return sessions.cancelPendingOrder();
 }
 
+export function submitReplayProtectiveOrderIntent(
+  sessions: ReplaySessionsState, type: ProtectiveOrderType, price: number, capturedReferencePrice: number,
+): Promise<void> {
+  return sessions.createProtectiveOrder(type, price, capturedReferencePrice);
+}
+
+export function submitReplayCancelProtectiveOrderIntent(
+  sessions: ReplaySessionsState, protectiveOrderId: string,
+): Promise<void> {
+  return sessions.cancelProtectiveOrder(protectiveOrderId);
+}
+
 /** The single Exit-All call site. `remainingQuantity` is the verified aggregate. */
 export function submitReplayExitAllIntent(
   sessions: ReplaySessionsState,
@@ -71,10 +85,12 @@ export interface ReplayTradingPanelProps {
    */
   initialStopText: string;
   onInitialStopTextChange: (text: string) => void;
+  protectiveOrders: readonly ProjectedProtectiveOrder[];
 }
 
 export function ReplayTradingPanel({
   sessions, orderQuantityText, onOrderQuantityTextChange, initialStopText, onInitialStopTextChange,
+  protectiveOrders,
 }: ReplayTradingPanelProps) {
   // Partial-exit quantity stays panel-local: reducing a position is a different
   // intention from opening or adding to one.
@@ -96,6 +112,7 @@ export function ReplayTradingPanel({
    * repository would refuse.
    */
   const pendingBlocks = isPendingOrderBlockingMarketAction(active);
+  const protectionBlocksScaleIn = isProtectiveOrderBlockingScaleIn(active);
 
   // One parsed Order Quantity now serves both the initial Entry and Scale In,
   // through the one shared parsing authority. Accepted and rejected inputs are
@@ -158,7 +175,7 @@ export function ReplayTradingPanel({
           </dl>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'end' }}>
             <label style={{ color: C.dim, fontSize: 10 }}>Scale quantity<Input type="number" min={1} step={1} width={110} value={orderQuantityText} onChange={onOrderQuantityTextChange} disabled={mutationDisabled} /></label>
-            <Button variant={open.side === 'long' ? 'success' : 'danger'} disabled={mutationDisabled || pendingBlocks || orderQuantity === null}
+            <Button variant={open.side === 'long' ? 'success' : 'danger'} disabled={mutationDisabled || pendingBlocks || protectionBlocksScaleIn || orderQuantity === null}
               onClick={() => {
                 // The controller independently inherits the immutable stop; the
                 // third argument only satisfies the existing entry signature, and
@@ -173,6 +190,16 @@ export function ReplayTradingPanel({
               onClick={() => void submitReplayExitAllIntent(sessions, open.remainingQuantity)}>Exit All</Button>
             <Button disabled onClick={() => void sessions.complete()}>Complete Session</Button>
           </div>
+          {protectiveOrders.length > 0 && <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+            {protectiveOrders.map((order) => <div key={order.protectiveOrderId} data-replay-protective-order=""
+              style={{ display: 'flex', alignItems: 'center', gap: 6, border: `1px solid ${C.border}`, borderRadius: 6, padding: '2px 6px' }}>
+              <span>{order.type === 'stop_loss' ? 'STOP LOSS' : 'TAKE PROFIT'} {String(order.price)}</span>
+              <Button size="sm" disabled={mutationDisabled}
+                onClick={() => void submitReplayCancelProtectiveOrderIntent(sessions, order.protectiveOrderId)}>
+                {order.type === 'stop_loss' ? 'Cancel Stop Loss' : 'Cancel Take Profit'}
+              </Button>
+            </div>)}
+          </div>}
         </>}
 
       <div style={{ color: C.text, fontSize: 11 }}>

@@ -8,7 +8,7 @@ import {
 import { formatReplayChartTime } from '@calculations/displayTime.js';
 import { roundPriceToTick } from '@calculations/replayWorkspace.js';
 import type {
-  MarkerClass, OverlayLine, PendingOrderLine, ReplayOverlay,
+  MarkerClass, OverlayLine, PendingOrderLine, ProtectiveOrderLine, ReplayOverlay,
 } from '@calculations/replayOverlay.js';
 import {
   resolveReplayCandleAppearance, type ReplayCandleAppearance,
@@ -438,6 +438,8 @@ export interface ReplayChartProps {
    * longer state prices at all.
    */
   pendingLine?: PendingOrderLine | null;
+  /** Cursor-gated, non-draggable working protective levels. */
+  protectiveLines?: readonly ProtectiveOrderLine[];
   /**
    * B2e-e — whether the drawn pending line may be DRAGGED to a new price.
    *
@@ -579,8 +581,28 @@ function reconcilePendingLine(
   return existing;
 }
 
+function reconcileProtectiveLines(
+  series: ISeriesApi<'Candlestick'>,
+  existing: Map<string, IPriceLine>,
+  desired: readonly ProtectiveOrderLine[],
+): void {
+  const wanted = new Set(desired.map((line) => line.protectiveOrderId));
+  for (const [id, line] of existing) {
+    if (!wanted.has(id)) { series.removePriceLine(line); existing.delete(id); }
+  }
+  for (const item of desired) {
+    const color = item.type === 'stop_loss' ? PALETTE.short : PALETTE.long;
+    const line = existing.get(item.protectiveOrderId);
+    if (line === undefined) {
+      existing.set(item.protectiveOrderId, series.createPriceLine({
+        ...PENDING_STYLE, title: item.title, color, price: item.price,
+      }));
+    } else line.applyOptions({ price: item.price, title: item.title, color });
+  }
+}
+
 export function ReplayChart({
-  bars, overlay, pendingLine = null, onContextRequest, selectBarActive = false, onSelectBar, fillHeight = false,
+  bars, overlay, pendingLine = null, protectiveLines = [], onContextRequest, selectBarActive = false, onSelectBar, fillHeight = false,
   onRightScaleWidthChange, appearance = RELEASED_APPEARANCE,
   scaleDisplay = RELEASED_SCALE_DISPLAY, autoScaleRef, seriesTitle = '',
   canvas = RELEASED_CANVAS, priceFormat,
@@ -602,6 +624,7 @@ export function ReplayChart({
    * handler always reads the current three without re-subscribing.
    */
   const pendingLineRef = useRef<{ line: IPriceLine; orderId: string } | null>(null);
+  const protectiveLinesRef = useRef<Map<string, IPriceLine>>(new Map());
   /*
    * B2e-e — the drag's transient state and its four LATEST-CONSUMER inputs.
    *
@@ -818,6 +841,7 @@ export function ReplayChart({
   useEffect(() => {
     const container = containerRef.current;
     if (container === null) return;
+    const protectiveLineInstances = protectiveLinesRef.current;
     const chart: IChartApi = createChart(container, {
       height: NORMAL_CHART_HEIGHT,
       // UX-5C-a — the SAME resolved object the update effect applies, so first
@@ -1194,6 +1218,8 @@ export function ReplayChart({
       if (basisLineRef.current !== null) { series.removePriceLine(basisLineRef.current); basisLineRef.current = null; }
       if (stopLineRef.current !== null) { series.removePriceLine(stopLineRef.current); stopLineRef.current = null; }
       if (pendingLineRef.current !== null) { series.removePriceLine(pendingLineRef.current.line); pendingLineRef.current = null; }
+      for (const line of protectiveLineInstances.values()) series.removePriceLine(line);
+      protectiveLineInstances.clear();
       if (highLineRef.current !== null) { series.removePriceLine(highLineRef.current); highLineRef.current = null; }
       if (lowLineRef.current !== null) { series.removePriceLine(lowLineRef.current); lowLineRef.current = null; }
       reconcileExtremesRef.current = null;
@@ -1259,6 +1285,12 @@ export function ReplayChart({
     if (series === null) return;
     pendingLineRef.current = reconcilePendingLine(series, pendingLineRef.current, pendingLine);
   }, [pendingLine]);
+
+  useEffect(() => {
+    const series = seriesRef.current;
+    if (series === null) return;
+    reconcileProtectiveLines(series, protectiveLinesRef.current, protectiveLines);
+  }, [protectiveLines]);
 
   return <div ref={containerRef}
     style={fillHeight ? { width: '100%', height: '100%' } : { width: '100%', minHeight: NORMAL_CHART_HEIGHT }}

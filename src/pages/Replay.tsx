@@ -9,7 +9,7 @@ import { ReplayContextMenu } from '@components/replay/ReplayContextMenu.js';
 import { ReplayToolbar } from '@components/replay/ReplayToolbar.js';
 import { ReplaySecondaryControls } from '@components/replay/ReplaySecondaryControls.js';
 import {
-  deriveReplayOverlay, derivePendingOrderLine, resolveOverlayEligibility,
+  deriveReplayOverlay, derivePendingOrderLine, deriveProtectiveOrderLines, resolveOverlayEligibility,
 } from '@calculations/replayOverlay.js';
 import { resolveReplayCandleAppearance } from '@calculations/replayAppearance.js';
 import {
@@ -20,7 +20,8 @@ import {
   resolveReplayStatusOhlc, resolveReplayStatusOhlcVisible,
 } from '@calculations/replayStatusLine.js';
 import {
-  canCancelPendingOrder, canEditPendingOrderPrice, canPlacePendingOrder, chipPendingOrder,
+  canCancelPendingOrder, canEditPendingOrderPrice, canPlacePendingOrder, canPlaceProtectiveOrder,
+  chipPendingOrder, chipProtectiveOrders,
   isStepBackEnabled, lastRevealedClose, roundPriceToTick, selectBarTargetCursor, tickDecimals,
 } from '@calculations/replayWorkspace.js';
 import { useReplayWorkspace, type ResolvedNavTransition } from '@hooks/useReplayWorkspace.js';
@@ -188,6 +189,12 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
     [sessions.activeSession, snapshot.nowUtcMs]);
   const pendingPlacementEnabled = canPlacePendingOrder(sessions, snapshot);
   const pendingCancelEnabled = canCancelPendingOrder(sessions, snapshot);
+  const protectiveLines = useMemo(
+    () => deriveProtectiveOrderLines(eligibility, sessions.activeSession, snapshot.nowUtcMs),
+    [eligibility, sessions.activeSession, snapshot.nowUtcMs]);
+  const protectiveChips = useMemo(
+    () => eligibility.eligible ? chipProtectiveOrders(sessions.activeSession, snapshot.nowUtcMs) : [],
+    [eligibility.eligible, sessions.activeSession, snapshot.nowUtcMs]);
   /*
    * B2e-e — the PRICE-EDIT authority, and the fourth distinct question.
    *
@@ -394,6 +401,11 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
   const pendingPlacementPrice = contextRequest === null || contextRequest.price === null
     ? null
     : roundPriceToTick(contextRequest.price, getFuturesInstrument(snapshot.series.root).tickSize);
+  const protectivePlacementTypes = pendingPlacementPrice === null || advisoryClose === null
+    ? []
+    : (['stop_loss', 'take_profit'] as const).filter((type) => canPlaceProtectiveOrder(
+      sessions, snapshot, type, pendingPlacementPrice, advisoryClose,
+    ));
   const useClickedPriceAsStop = (price: number) => {
     const normalized = roundPriceToTick(price, getFuturesInstrument(snapshot.series.root).tickSize);
     // FORM TEXT ONLY — no action, no repository write, no runtime fill.
@@ -646,6 +658,7 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
         <div ref={chartRegionRef} data-replay-chart-region=""
           style={focusMode ? FOCUS_CHART_REGION : NORMAL_CHART_REGION}>
           <ReplayChart bars={snapshot.bars} overlay={overlay} pendingLine={pendingLine}
+            protectiveLines={protectiveLines}
             onContextRequest={workspace.openContextRequest}
             selectBarActive={workspace.selectBarActive} onSelectBar={selectRenderedBar} fillHeight={focusMode}
             onRightScaleWidthChange={setRightScaleWidthPx} appearance={appearance}
@@ -659,7 +672,8 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
             onOrderQuantityTextChange={workspace.setOrderQuantityText}
             initialStopText={workspace.initialStopText}
             lastRevealedClose={advisoryClose}
-            pendingOrder={pendingChip} cancelEnabled={pendingCancelEnabled} />
+            pendingOrder={pendingChip} cancelEnabled={pendingCancelEnabled}
+            protectiveOrders={protectiveChips} />
           {/* UX-3 — the FINAL home of the Replay time.
 
               It belongs to this wrapper and not to the page, the viewport or the
@@ -723,7 +737,8 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
         orderQuantityText={workspace.orderQuantityText}
         onOrderQuantityTextChange={workspace.setOrderQuantityText}
         initialStopText={workspace.initialStopText}
-        onInitialStopTextChange={workspace.setInitialStopText} /></Card>} />
+        onInitialStopTextChange={workspace.setInitialStopText}
+        protectiveOrders={protectiveChips} /></Card>} />
     {/* The released transport lives here now — exactly one instance of each
         control, with its released handler.
 
@@ -781,6 +796,7 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
       orderQuantityText={workspace.orderQuantityText} initialStopText={workspace.initialStopText}
       priceText={contextPriceText} onUseAsInitialStop={useClickedPriceAsStop}
       placementPrice={pendingPlacementPrice} placementEnabled={pendingPlacementEnabled}
+      protectivePlacementTypes={protectivePlacementTypes} capturedReferencePrice={advisoryClose}
       onGoToBar={goToClickedBar} onClose={closeContextRequest} />}
   </div>;
 }

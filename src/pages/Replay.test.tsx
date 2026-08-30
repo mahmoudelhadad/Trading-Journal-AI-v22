@@ -28,7 +28,10 @@ import type { ReplayPriceScaleMode } from '@calculations/replayScaleDisplay.js';
 import { getFuturesInstrument } from '@constants/futuresInstruments.js';
 import type { ReplaySnapshot } from '@apptypes/replay.js';
 import {
-  advanceConditionalOrderFrontier, appendPendingOrderCreated, createBacktestSession, projectBacktestSession,
+  advanceConditionalOrderFrontier, appendBacktestAction, appendCertifiedManualExit,
+  appendPendingOrderCreated, appendProtectiveOrderCancelled, appendProtectiveOrderCreated,
+  appendProtectiveTrigger, createBacktestSession, projectBacktestSession,
+  resolveProtectiveTriggerDecision,
 } from '@calculations/backtestSession.js';
 import type { BacktestSession } from '@apptypes/backtestSession.js';
 import type { ReplaySessionsState } from '@hooks/useReplaySessions.js';
@@ -180,6 +183,7 @@ function sessionsOf(overrides: Partial<ReplaySessionsState> = {}): ReplaySession
     leaveSession: vi.fn(async () => {}), enter: vi.fn(async () => {}), exit: vi.fn(async () => {}),
     complete: vi.fn(async () => {}), recover: vi.fn(async () => {}),
     placePendingOrder: vi.fn(async () => {}), cancelPendingOrder: vi.fn(async () => {}),
+    createProtectiveOrder: vi.fn(async () => {}), cancelProtectiveOrder: vi.fn(async () => {}),
     replacePendingOrderPrice: vi.fn(async () => {}),
     ...overrides,
   };
@@ -2999,6 +3003,135 @@ describe('ReplayPage — B2e-d pending-order composition', () => {
       .map((item) => item.textContent?.trim() ?? '');
     expect(labels.some((label) => /Limit @|Stop @/.test(label))).toBe(false);
     expect(labels).toContain('Copy Price');
+  });
+});
+
+describe('ReplayPage protective composition', () => {
+  const SID = 'abababab-1111-4111-8111-111111111111';
+  const TID = 'bcbcbcbc-2222-4222-8222-222222222222';
+  const SL = 'cdcdcdcd-3333-4333-8333-333333333333';
+  const TP = 'dededede-4444-4444-8444-444444444444';
+  const ENTRY = 'efefefef-5555-4555-8555-555555555555';
+  const EXIT = 'fafafafa-6666-4666-8666-666666666666';
+  const ISO = '2016-03-01T00:00:00.000Z';
+  const series = { root: 'NQ' as const, expiryYear: 2016, expiryMonth: 3, timeframe: '1m' as const };
+  const progressAt = (cursorUtcMs: number) => ({ cursorUtcMs, displayTimeframe: '1m' as const, speed: 1 as const });
+  const opened = () => appendBacktestAction(
+    createBacktestSession({ sessionId: SID, series, progress: progressAt(T0), createdAt: ISO }), {
+      actionVersion: 1, actionId: ENTRY, tradeId: TID, sessionId: SID, sequence: 1,
+      kind: 'entry', side: 'long', quantity: 2, initialStopPrice: null,
+      fill: { decisionUtcMs: T0, sourceBarStartUtcMs: T0 - MINUTE, sourceBarCloseUtcMs: T0,
+        price: 100, basis: 'revealed_1m_close' }, clientCreatedAt: ISO,
+    }, progressAt(T0), ISO);
+  const protect = (types: readonly ('stop_loss' | 'take_profit')[]) => types.reduce(
+    (session, type) => appendProtectiveOrderCreated(session, {
+      protectiveOrderId: type === 'stop_loss' ? SL : TP, tradeId: TID, type,
+      price: type === 'stop_loss' ? 99 : 101, capturedReferencePrice: 100,
+    }, progressAt(T0), ISO), opened());
+  const stateAt = (session: BacktestSession, cursorUtcMs = session.cursorUtcMs) => sessionsOf({
+    sessions: [session], activeSession: session, projection: projectBacktestSession(session, cursorUtcMs),
+  });
+  const detailedPanel = (container: HTMLElement) =>
+    container.querySelector<HTMLElement>('[aria-label="Replay trading panel"]')!;
+  const detailedChips = (container: HTMLElement) =>
+    detailedPanel(container).querySelectorAll('[data-replay-protective-order]');
+
+  it.each([
+    ['SL', 'stop_loss', 'STOP LOSS 99', 'Cancel Stop Loss'],
+    ['TP', 'take_profit', 'TAKE PROFIT 101', 'Cancel Take Profit'],
+  ] as const)('passes one canonical %s chip into the detailed panel', async (
+    _label, type, presentation, cancelLabel,
+  ) => {
+    const session = protect([type]);
+    const { container } = await render({
+      snapshot: snapshotOf({ nowUtcMs: T0, series }), sessions: stateAt(session),
+    });
+    expect(detailedChips(container)).toHaveLength(1);
+    expect(detailedPanel(container).textContent).toContain(presentation);
+    expect(detailedPanel(container).textContent).toContain(cancelLabel);
+  });
+
+  it('passes both canonical legs into the detailed panel independently', async () => {
+    const session = protect(['stop_loss', 'take_profit']);
+    const { container } = await render({
+      snapshot: snapshotOf({ nowUtcMs: T0, series }), sessions: stateAt(session),
+    });
+    expect(detailedChips(container)).toHaveLength(2);
+    expect(detailedPanel(container).textContent).toContain('STOP LOSS 99');
+    expect(detailedPanel(container).textContent).toContain('TAKE PROFIT 101');
+  });
+
+  it('cancels the exact detailed-panel protective identity through the existing page seam', async () => {
+    const session = protect(['stop_loss', 'take_profit']);
+    const cancelProtectiveOrder = vi.fn(async () => {});
+    const { container } = await render({
+      snapshot: snapshotOf({ nowUtcMs: T0, series }),
+      sessions: { ...stateAt(session, T0), cancelProtectiveOrder },
+    });
+    const takeProfitCancel = Array.from(detailedPanel(container).querySelectorAll('button'))
+      .find((candidate) => candidate.textContent?.trim() === 'Cancel Take Profit')!;
+    await click(takeProfitCancel);
+    expect(cancelProtectiveOrder).toHaveBeenCalledWith(TP);
+    expect(cancelProtectiveOrder).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['cancel', 'trigger', 'full Exit'] as const)(
+    'removes detailed protection after the canonical %s rerender', async (terminal) => {
+      const before = protect(['stop_loss']);
+      const view = await render({
+        snapshot: snapshotOf({ nowUtcMs: T0, series }), sessions: stateAt(before),
+      });
+      expect(detailedChips(view.container)).toHaveLength(1);
+
+      let after: BacktestSession;
+      let cursorUtcMs = T0;
+      if (terminal === 'cancel') {
+        after = appendProtectiveOrderCancelled(before,
+          { protectiveOrderId: SL, tradeId: TID }, progressAt(T0), ISO);
+      } else if (terminal === 'trigger') {
+        const triggerBar = bar(T0, 100);
+        triggerBar.l = 98;
+        const decision = resolveProtectiveTriggerDecision(before, triggerBar)!;
+        cursorUtcMs = T0 + MINUTE;
+        after = appendProtectiveTrigger(before, {
+          protectiveOrderId: SL, expectedTradeId: TID, expectedSide: 'long',
+          expectedRemainingQuantity: 2, expectedSiblingProtectiveOrderId: null,
+          bar: triggerBar, decision, actionId: EXIT, clientCreatedAt: ISO,
+          displayTimeframe: '1m', speed: 1,
+        }, ISO);
+      } else {
+        cursorUtcMs = T0 + MINUTE;
+        after = appendCertifiedManualExit(before, {
+          actionId: EXIT, expectedTradeId: TID, expectedSide: 'long', expectedRemainingQuantity: 2,
+          exitQuantity: 2, decisionUtcMs: cursorUtcMs,
+          fill: { decisionUtcMs: cursorUtcMs, sourceBarStartUtcMs: T0,
+            sourceBarCloseUtcMs: cursorUtcMs, price: 100, basis: 'revealed_1m_close' },
+          clientCreatedAt: ISO, displayTimeframe: '1m', speed: 1,
+          expectedProtectionEventCount: before.protectionEvents.length,
+          expectedWorkingProtectiveOrderIds: [SL],
+        }, ISO);
+      }
+      await view.rerender({
+        snapshot: snapshotOf({ nowUtcMs: cursorUtcMs, series }), sessions: stateAt(after, cursorUtcMs),
+      });
+      expect(detailedChips(view.container)).toHaveLength(0);
+    });
+
+  it('withholds an actionable detailed chip for cursor-visible but no-longer-current protection', async () => {
+    const working = protect(['stop_loss']);
+    const later = T0 + MINUTE;
+    const historical = appendProtectiveOrderCancelled(
+      advanceConditionalOrderFrontier(working, later),
+      { protectiveOrderId: SL, tradeId: TID }, progressAt(later), '2016-03-01T00:01:00.000Z');
+    const { container } = await render({
+      snapshot: snapshotOf({ nowUtcMs: T0, series }), sessions: stateAt(historical, T0),
+    });
+    const protectiveLines = chartMocks.series.createPriceLine.mock.calls
+      .map((call) => call[0] as { title?: string; price?: number })
+      .filter((line) => line.title?.startsWith('STOP LOSS'));
+    expect(protectiveLines).toEqual([expect.objectContaining({ title: 'STOP LOSS 99', price: 99 })]);
+    expect(detailedChips(container)).toHaveLength(0);
+    expect(detailedPanel(container).textContent).not.toContain('Cancel Stop Loss');
   });
 });
 

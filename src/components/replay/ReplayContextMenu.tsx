@@ -1,12 +1,15 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import {
-  isPendingOrderBlockingMarketAction, isTradingMutationDisabled, parseEntryIntent, parseOrderQuantity,
+  isPendingOrderBlockingMarketAction, isProtectiveOrderBlockingScaleIn,
+  isTradingMutationDisabled, parseEntryIntent, parseOrderQuantity,
 } from '@calculations/replayWorkspace.js';
 import {
   submitReplayEntryIntent, submitReplayExitAllIntent, submitReplayPendingOrderIntent,
+  submitReplayProtectiveOrderIntent,
 } from './ReplayTradingPanel.js';
 import { COLORS as C } from '@constants/lists.js';
 import type { PendingOrderType } from '@apptypes/pendingOrder.js';
+import type { ProtectiveOrderType } from '@apptypes/protectiveOrder.js';
 import type { ReplayWorkspaceContextRequest } from '@hooks/useReplayWorkspace.js';
 import type { ReplaySessionsState } from '@hooks/useReplaySessions.js';
 
@@ -67,6 +70,8 @@ export interface ReplayContextMenuProps {
    * component restates none of it.
    */
   placementEnabled: boolean;
+  protectivePlacementTypes?: readonly ProtectiveOrderType[];
+  capturedReferencePrice?: number | null;
   /** Navigates through the released runtime Go-To authority. */
   onGoToBar: (barStartUtcMs: number) => void;
   onClose: () => void;
@@ -97,7 +102,8 @@ const PENDING_ITEMS: ReadonlyArray<readonly [PendingOrderType, string]> = [
 
 export function ReplayContextMenu({
   request, sessions, orderQuantityText, initialStopText, priceText,
-  placementPrice, placementEnabled, onUseAsInitialStop, onGoToBar, onClose,
+  placementPrice, placementEnabled, protectivePlacementTypes = [], capturedReferencePrice = null,
+  onUseAsInitialStop, onGoToBar, onClose,
 }: ReplayContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
   const [position, setPosition] = useState({ left: request.clientX, top: request.clientY });
@@ -140,6 +146,7 @@ export function ReplayContextMenu({
   // B2e-d — a working pending order withholds MARKET entries only. Exit is
   // untouched, exactly as in the detailed panel.
   const pendingBlocks = isPendingOrderBlockingMarketAction(sessions.activeSession);
+  const protectionBlocksScaleIn = isProtectiveOrderBlockingScaleIn(sessions.activeSession);
 
   const run = (action: () => void) => { action(); onClose(); };
 
@@ -162,6 +169,20 @@ export function ReplayContextMenu({
   };
 
   const items: Array<{ key: string; label: string; onSelect: () => void }> = [];
+
+  if (placementPrice !== null && capturedReferencePrice !== null) {
+    for (const type of protectivePlacementTypes) {
+      const label = type === 'stop_loss' ? 'Place Stop Loss' : 'Place Take Profit';
+      items.push({
+        key: `protective-${type}`, label: `${label} @ ${String(placementPrice)}`,
+        onSelect: () => run(() => {
+          void submitReplayProtectiveOrderIntent(
+            sessions, type, placementPrice, capturedReferencePrice,
+          );
+        }),
+      });
+    }
+  }
 
   /*
    * B2e-d — the four explicit placement commands.
@@ -198,12 +219,12 @@ export function ReplayContextMenu({
         }),
       });
     } else {
-      items.push({
-        key: 'scale', label: open.side === 'long' ? 'Scale In Long' : 'Scale In Short',
-        onSelect: () => run(() => {
-          if (scaleQuantity !== null) void submitReplayEntryIntent(sessions, open.side, scaleQuantity, open.initialStopPrice);
-        }),
-      });
+      if (!protectionBlocksScaleIn) items.push({
+          key: 'scale', label: open.side === 'long' ? 'Scale In Long' : 'Scale In Short',
+          onSelect: () => run(() => {
+            if (scaleQuantity !== null) void submitReplayEntryIntent(sessions, open.side, scaleQuantity, open.initialStopPrice);
+          }),
+        });
       items.push({
         key: 'exit-all', label: 'Exit All at Market',
         onSelect: () => run(() => { void submitReplayExitAllIntent(sessions, open.remainingQuantity); }),

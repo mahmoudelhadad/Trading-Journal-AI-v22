@@ -260,6 +260,9 @@ class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderC
   protectiveTriggerRawCommands: ProtectiveTrigger[] = [];
   protectiveTriggerQueue: Array<Promise<BacktestProtectiveTriggerResult>> = [];
   protectiveTriggerHook: ((command: ProtectiveTrigger) => void) | undefined = undefined;
+  protectiveCreateCalls: Array<{ creation: ProtectiveOrderCreation; progress: SessionProgress }> = [];
+  protectiveCreateQueue: BacktestProtectiveOrderResult[] = [];
+  protectiveCancelCalls: Array<{ cancellation: ProtectiveOrderCancellation; progress: SessionProgress }> = [];
   certifiedExitCalls: Array<{ sessionId: string; expectedRevision: number; command: CertifiedManualExitRequest }> = [];
   certifiedExitRawCommands: CertifiedManualExitRequest[] = [];
   certifiedExitQueue: Array<Promise<BacktestCertifiedManualExitResult>> = [];
@@ -460,17 +463,37 @@ class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderC
   }
 
   async createProtectiveOrder(
-    _sessionId: string, _expectedRevision: number, _creation: ProtectiveOrderCreation,
-    _progress: SessionProgress, _updatedAt: string,
+    sessionId: string, expectedRevision: number, creation: ProtectiveOrderCreation,
+    progress: SessionProgress, updatedAt: string,
   ): Promise<BacktestProtectiveOrderResult> {
-    return { ok: false, code: 'invalid_protection', message: 'not exercised by this hook' };
+    this.protectiveCreateCalls.push({ creation: clone(creation), progress: clone(progress) });
+    const queued = this.protectiveCreateQueue.shift(); if (queued !== undefined) return queued;
+    const current = this.sessions.find((item) => item.sessionId === sessionId)!;
+    const existing = current.protectionEvents.find((event) => event.protectiveOrderId === creation.protectiveOrderId);
+    if (existing !== undefined) return existing.kind === 'CREATED'
+      && existing.tradeId === creation.tradeId && existing.type === creation.type
+      && existing.price === creation.price && existing.capturedReferencePrice === creation.capturedReferencePrice
+      && existing.eventUtcMs === progress.cursorUtcMs
+      ? { ok: true, value: clone(current), idempotent: true }
+      : { ok: false, code: 'id_collision', message: 'id_collision' };
+    if (current.revision !== expectedRevision) return { ok: false, code: 'stale_revision', message: 'stale_revision' };
+    try {
+      const next = appendProtectiveOrderCreated(current, creation, progress, updatedAt);
+      this.replace(next); return { ok: true, value: clone(next) };
+    } catch { return { ok: false, code: 'invalid_protection', message: 'invalid_protection' }; }
   }
 
   async cancelProtectiveOrder(
-    _sessionId: string, _expectedRevision: number, _cancellation: ProtectiveOrderCancellation,
-    _progress: SessionProgress, _updatedAt: string,
+    sessionId: string, expectedRevision: number, cancellation: ProtectiveOrderCancellation,
+    progress: SessionProgress, updatedAt: string,
   ): Promise<BacktestProtectiveOrderResult> {
-    return { ok: false, code: 'invalid_protection', message: 'not exercised by this hook' };
+    this.protectiveCancelCalls.push({ cancellation: clone(cancellation), progress: clone(progress) });
+    const current = this.sessions.find((item) => item.sessionId === sessionId)!;
+    if (current.revision !== expectedRevision) return { ok: false, code: 'stale_revision', message: 'stale_revision' };
+    try {
+      const next = appendProtectiveOrderCancelled(current, cancellation, progress, updatedAt);
+      this.replace(next); return { ok: true, value: clone(next) };
+    } catch { return { ok: false, code: 'invalid_protection', message: 'invalid_protection' }; }
   }
 
   async resolveProtectiveTrigger(
@@ -563,6 +586,7 @@ class RuntimeStub {
     this.pendingCaptures += 1; this.snapshot = { ...this.snapshot, canonicalBarrier: 'action', playState: 'paused' };
     return { ok: true as const, progress: captureReplayProgress(this.snapshot) };
   });
+  beginProtectiveOrderCommand = this.beginPendingOrderCommand;
   beginCompletionCommand = vi.fn(() => {
     if (this.snapshot.canonicalBarrier !== null) return { ok: false as const, reason: 'command_pending' as const };
     this.completionCaptures += 1; this.snapshot = { ...this.snapshot, canonicalBarrier: 'completion' };
@@ -5836,6 +5860,149 @@ describe('B2e-e replacePendingOrderPrice', () => {
     expect(h.repository.replaceCalls).toHaveLength(1);            // no retry either
     expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
     expect(h.runtime.getSnapshot().playState).toBe('paused');
+    await h.unmount();
+  });
+});
+
+describe('protective product create/cancel API', () => {
+  it('fully exits after the product-reachable same-cursor protective create/cancel sequence', async () => {
+    const h = await mountController([openSession()]);
+    await act(async () => { await h.state().selectSession(SID); });
+    await h.setSnapshot({ bars: [{ t: T0 - 60_000, o: 100, h: 101, l: 99, c: 100, v: 1 }] });
+
+    await act(async () => { await h.state().createProtectiveOrder('stop_loss', 99, 100); });
+    const firstStopId = h.repository.protectiveCreateCalls[0].creation.protectiveOrderId;
+    await act(async () => { await h.state().cancelProtectiveOrder(firstStopId); });
+    await act(async () => { await h.state().createProtectiveOrder('take_profit', 101, 100); });
+    const takeId = h.repository.protectiveCreateCalls[1].creation.protectiveOrderId;
+    await act(async () => { await h.state().createProtectiveOrder('stop_loss', 99, 100); });
+    const siblingStopId = h.repository.protectiveCreateCalls[2].creation.protectiveOrderId;
+    await act(async () => { await h.state().cancelProtectiveOrder(takeId); });
+    await act(async () => { await h.state().cancelProtectiveOrder(siblingStopId); });
+    await act(async () => { await h.state().exit(1); });
+
+    const durable = h.repository.sessions[0];
+    expect(h.repository.appendCalls).toHaveLength(1);
+    expect(h.repository.appendCalls[0]).toMatchObject({
+      action: { kind: 'exit', quantity: 1 }, progress: { cursorUtcMs: T0 },
+    });
+    expect(projectBacktestSession(durable, Number.MAX_SAFE_INTEGER).openAggregate).toBeNull();
+    expect(workingProtectiveOrders(durable.protectionEvents)).toEqual([]);
+    expect(durable.protectionEvents).toEqual([
+      expect.objectContaining({ kind: 'CREATED', protectiveOrderId: firstStopId, eventUtcMs: T0 }),
+      { kind: 'CANCELLED', protectiveOrderId: firstStopId, eventUtcMs: T0 },
+      expect.objectContaining({ kind: 'CREATED', protectiveOrderId: takeId, eventUtcMs: T0 }),
+      expect.objectContaining({ kind: 'CREATED', protectiveOrderId: siblingStopId, eventUtcMs: T0 }),
+      { kind: 'CANCELLED', protectiveOrderId: takeId, eventUtcMs: T0 },
+      { kind: 'CANCELLED', protectiveOrderId: siblingStopId, eventUtcMs: T0 },
+    ]);
+    expect(validateBacktestSession(durable)).toBe(true);
+    expect(h.state()).toMatchObject({ error: null, safetyBlocked: false, pending: false });
+    await h.unmount();
+  });
+
+  it('captures exact type, price and advisory Q, then cancels the exact durable id', async () => {
+    const h = await mountController([openSession()]);
+    await act(async () => { await h.state().selectSession(SID); });
+    await h.setSnapshot({ bars: [{ t: T0 - 60_000, o: 100, h: 101, l: 99, c: 100, v: 1 }] });
+    await act(async () => { await h.state().createProtectiveOrder('stop_loss', 99, 100); });
+    expect(h.repository.protectiveCreateCalls).toHaveLength(1);
+    expect(h.repository.protectiveCreateCalls[0]).toMatchObject({
+      creation: { tradeId: TID, type: 'stop_loss', price: 99, capturedReferencePrice: 100 },
+      progress: { cursorUtcMs: T0 },
+    });
+    const id = h.repository.protectiveCreateCalls[0].creation.protectiveOrderId;
+    expect(workingProtectiveOrders(h.state().activeSession!.protectionEvents)
+      .map((order) => order.protectiveOrderId)).toEqual([id]);
+    await act(async () => { await h.state().cancelProtectiveOrder(id); });
+    expect(h.repository.protectiveCancelCalls).toEqual([
+      expect.objectContaining({ cancellation: { protectiveOrderId: id, tradeId: TID } }),
+    ]);
+    expect(workingProtectiveOrders(h.state().activeSession!.protectionEvents)).toEqual([]);
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    await h.unmount();
+  });
+
+  it('reuses one identity after an ambiguous create and performs one real application', async () => {
+    const repository = new RepositoryStub([openSession()]);
+    repository.protectiveCreateQueue.push({ ok: false, code: 'outcome_unknown', message: 'outcome_unknown' });
+    const h = await mountController([openSession()], repository);
+    await act(async () => { await h.state().selectSession(SID); });
+    await h.setSnapshot({ bars: [{ t: T0 - 60_000, o: 100, h: 101, l: 99, c: 100, v: 1 }] });
+    await act(async () => { await h.state().createProtectiveOrder('take_profit', 101, 100); });
+    expect(repository.protectiveCreateCalls).toHaveLength(2);
+    expect(repository.protectiveCreateCalls[1].creation.protectiveOrderId)
+      .toBe(repository.protectiveCreateCalls[0].creation.protectiveOrderId);
+    expect(workingProtectiveOrders(h.state().activeSession!.protectionEvents)).toHaveLength(1);
+    await h.unmount();
+  });
+
+  it('never reports protective creation success after a definite repository rejection', async () => {
+    const repository = new RepositoryStub([openSession()]);
+    repository.protectiveCreateQueue.push({ ok: false, code: 'write_failed', message: 'write_failed' });
+    const h = await mountController([openSession()], repository);
+    await act(async () => { await h.state().selectSession(SID); });
+    await h.setSnapshot({ bars: [{ t: T0 - 60_000, o: 100, h: 101, l: 99, c: 100, v: 1 }] });
+    await act(async () => { await h.state().createProtectiveOrder('stop_loss', 99, 100); });
+    expect(repository.protectiveCreateCalls).toHaveLength(1);
+    expect(workingProtectiveOrders(h.state().activeSession!.protectionEvents)).toEqual([]);
+    expect(h.state()).toMatchObject({ pending: false, safetyBlocked: true, error: 'Replay sessions could not be written.' });
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBe('action');
+    await h.unmount();
+  });
+
+  it('never redirects targeted cancellation to the sibling', async () => {
+    const stored = protectedSession('long', ['stop_loss', 'take_profit']);
+    const h = await mountController([stored]);
+    await act(async () => { await h.state().selectSession(SID); });
+    await h.setSnapshot({ bars: [{ t: T0 - 60_000, o: 100, h: 101, l: 99, c: 100, v: 1 }] });
+    await act(async () => { await h.state().cancelProtectiveOrder(STOP_ID); });
+    expect(h.repository.protectiveCancelCalls[0].cancellation.protectiveOrderId).toBe(STOP_ID);
+    expect(workingProtectiveOrders(h.state().activeSession!.protectionEvents)
+      .map((order) => order.protectiveOrderId)).toEqual([TAKE_ID]);
+    await h.unmount();
+  });
+
+  it('lets a trigger in (F,K] win over targeted cancellation', async () => {
+    const stored = protectedSession('long', ['stop_loss']);
+    const reader = barReader([protectiveTriggerBar('long', 'stop_loss', false, T0)]);
+    const h = await mountController([stored], new RepositoryStub([stored]), async () => reader);
+    await act(async () => { await h.state().selectSession(SID); });
+    await h.setSnapshot({ nowUtcMs: T0 + 60_000, bars: [protectiveTriggerBar('long', 'stop_loss', false, T0)] });
+    await act(async () => { await h.state().cancelProtectiveOrder(STOP_ID); });
+    expect(h.repository.protectiveCancelCalls).toHaveLength(0);
+    expect(h.state().activeSession!.protectionEvents.filter((event) => event.kind === 'FILLED')).toHaveLength(1);
+    expect(projectBacktestSession(h.state().activeSession!, Number.MAX_SAFE_INTEGER).openAggregate).toBeNull();
+    await h.unmount();
+  });
+
+  it('certifies (F,K] before creating a sibling and preserves the frozen terms', async () => {
+    const stored = protectedSession('long', ['stop_loss']);
+    const quiet = { t: T0, o: 100, h: 100.5, l: 99.5, c: 100, v: 1 };
+    const reader = barReader([quiet]);
+    const h = await mountController([stored], new RepositoryStub([stored]), async () => reader);
+    await act(async () => { await h.state().selectSession(SID); });
+    await h.setSnapshot({ nowUtcMs: T0 + 60_000, bars: [quiet] });
+    await act(async () => { await h.state().createProtectiveOrder('take_profit', 101, 100); });
+    expect(h.repository.frontierCalls[0]).toMatchObject({ targetUtcMs: T0 + 60_000 });
+    expect(h.repository.protectiveCreateCalls).toHaveLength(1);
+    expect(h.repository.protectiveCreateCalls[0].creation).toMatchObject({
+      type: 'take_profit', price: 101, capturedReferencePrice: 100, tradeId: TID,
+    });
+    expect(workingProtectiveOrders(h.state().activeSession!.protectionEvents)).toHaveLength(2);
+    await h.unmount();
+  });
+
+  it('lets a trigger in (F,K] win over sibling creation', async () => {
+    const stored = protectedSession('long', ['stop_loss']);
+    const trigger = protectiveTriggerBar('long', 'stop_loss', false, T0);
+    const reader = barReader([trigger]);
+    const h = await mountController([stored], new RepositoryStub([stored]), async () => reader);
+    await act(async () => { await h.state().selectSession(SID); });
+    await h.setSnapshot({ nowUtcMs: T0 + 60_000, bars: [trigger] });
+    await act(async () => { await h.state().createProtectiveOrder('take_profit', 101, 100); });
+    expect(h.repository.protectiveCreateCalls).toHaveLength(0);
+    expect(h.state().activeSession!.protectionEvents.filter((event) => event.kind === 'FILLED')).toHaveLength(1);
     await h.unmount();
   });
 });

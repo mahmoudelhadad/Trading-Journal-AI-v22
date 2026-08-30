@@ -16,9 +16,11 @@
 import { REPLAY_TIMEFRAME_MS } from './htfDerivation.js';
 import { projectBacktestSession, sameSessionSeries, workingPendingOrders } from './backtestSession.js';
 import { workingPendingOrdersAt } from './pendingOrder.js';
+import { projectProtectiveOrdersAt, workingProtectiveOrders } from './protectiveOrder.js';
 import { MINUTE_MS, type HistoricalBar } from '@apptypes/marketData.js';
 import type { BacktestSession } from '@apptypes/backtestSession.js';
 import type { ProjectedPendingOrder } from '@apptypes/pendingOrder.js';
+import type { ProjectedProtectiveOrder, ProtectiveOrderType } from '@apptypes/protectiveOrder.js';
 import type { ReplaySnapshot, ReplayTimeframe } from '@apptypes/replay.js';
 
 /**
@@ -588,4 +590,77 @@ export function canEditPendingOrderPrice(
  */
 export function isPendingOrderBlockingMarketAction(session: BacktestSession | null): boolean {
   return hasDurableWorkingPendingOrder(session);
+}
+
+// ─── Protective-order product gates ────────────────────────────────────
+
+export function visibleWorkingProtectiveOrders(
+  session: Pick<BacktestSession, 'protectionEvents'> | null,
+  cursorUtcMs: number,
+): readonly ProjectedProtectiveOrder[] {
+  if (session === null) return [];
+  const projected = projectProtectiveOrdersAt(session.protectionEvents, cursorUtcMs);
+  return projected.ok ? projected.working : [];
+}
+
+/** Cursor-visible protection intersected with full-history mutation authority. */
+export function chipProtectiveOrders(
+  session: Pick<BacktestSession, 'protectionEvents'> | null,
+  cursorUtcMs: number,
+): readonly ProjectedProtectiveOrder[] {
+  if (session === null) return [];
+  const durableIds = new Set(workingProtectiveOrders(session.protectionEvents)
+    .map((order) => order.protectiveOrderId));
+  return visibleWorkingProtectiveOrders(session, cursorUtcMs)
+    .filter((order) => durableIds.has(order.protectiveOrderId));
+}
+
+function protectiveCommandReady(state: PendingOrderGateState, snapshot: ReplaySnapshot): boolean {
+  if (!pendingCommandReady(state, snapshot) || snapshot.bars.length === 0) return false;
+  const session = state.activeSession!;
+  if (snapshot.nowUtcMs < session.conditionalOrderFrontierUtcMs) return false;
+  return projectBacktestSession(session, snapshot.nowUtcMs).openAggregate !== null;
+}
+
+/** Frozen Long/Short, strict-reference and sibling-ordering placement rule. */
+export function canPlaceProtectiveOrder(
+  state: PendingOrderGateState,
+  snapshot: ReplaySnapshot,
+  type: ProtectiveOrderType,
+  price: number,
+  capturedReferencePrice: number | null,
+): boolean {
+  if (!protectiveCommandReady(state, snapshot)
+    || !Number.isFinite(price) || price <= 0
+    || capturedReferencePrice === null || !Number.isFinite(capturedReferencePrice)
+    || capturedReferencePrice <= 0) return false;
+  const session = state.activeSession!;
+  const open = projectBacktestSession(session, snapshot.nowUtcMs).openAggregate;
+  if (open === null) return false;
+  const working = workingProtectiveOrders(session.protectionEvents);
+  if (working.some((order) => order.type === type)) return false;
+  const referenceValid = open.side === 'long'
+    ? (type === 'stop_loss' ? price < capturedReferencePrice : price > capturedReferencePrice)
+    : (type === 'stop_loss' ? price > capturedReferencePrice : price < capturedReferencePrice);
+  if (!referenceValid) return false;
+  const sibling = working.find((order) => order.type !== type);
+  if (sibling === undefined) return true;
+  return open.side === 'long'
+    ? (type === 'stop_loss' ? price < sibling.price : sibling.price < price)
+    : (type === 'stop_loss' ? sibling.price < price : price < sibling.price);
+}
+
+export function canCancelProtectiveOrder(
+  state: PendingOrderGateState,
+  snapshot: ReplaySnapshot,
+  intendedProtectiveOrderId: string,
+): boolean {
+  return snapshot.bars.length > 0 && pendingCommandReady(state, snapshot)
+    && chipProtectiveOrders(state.activeSession, snapshot.nowUtcMs)
+      .some((order) => order.protectiveOrderId === intendedProtectiveOrderId);
+}
+
+/** Full-history Scale-In fence; protection is never auto-cancelled by Entry. */
+export function isProtectiveOrderBlockingScaleIn(session: BacktestSession | null): boolean {
+  return session !== null && workingProtectiveOrders(session.protectionEvents).length > 0;
 }

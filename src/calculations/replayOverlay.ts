@@ -22,11 +22,13 @@
 import { sameSessionSeries } from './backtestSession.js';
 import { pendingOrderSide } from './pendingOrder.js';
 import { visibleWorkingPendingOrder } from './replayWorkspace.js';
+import { visibleWorkingProtectiveOrders } from './replayWorkspace.js';
 import { REPLAY_TIMEFRAME_MS } from './htfDerivation.js';
 import type {
   BacktestAction, BacktestSession, BacktestSessionProjection,
 } from '@apptypes/backtestSession.js';
 import type { PendingOrderSide, PendingOrderType } from '@apptypes/pendingOrder.js';
+import type { ProtectiveOrderType } from '@apptypes/protectiveOrder.js';
 import type { ReplaySnapshot, ReplayTimeframe } from '@apptypes/replay.js';
 
 /** Semantic marker classes. Side is carried in the class, not a separate field. */
@@ -260,4 +262,30 @@ export function derivePendingOrderLine(
     quantity: order.quantity,
     title: `${PENDING_TYPE_LABEL[order.type]} ${String(order.price)}`,
   };
+}
+
+export interface ProtectiveOrderLine {
+  protectiveOrderId: string;
+  type: ProtectiveOrderType;
+  price: number;
+  title: string;
+}
+
+const PROTECTIVE_LABEL: Record<ProtectiveOrderType, string> = {
+  stop_loss: 'STOP LOSS', take_profit: 'TAKE PROFIT',
+};
+
+/** Cursor-gated working protection; terminal history has no dedicated overlay. */
+export function deriveProtectiveOrderLines(
+  eligibility: OverlayEligibility,
+  session: BacktestSession | null,
+  cursorUtcMs: number,
+): readonly ProtectiveOrderLine[] {
+  if (!eligibility.eligible || session === null) return [];
+  return visibleWorkingProtectiveOrders(session, cursorUtcMs).map((order) => ({
+    protectiveOrderId: order.protectiveOrderId,
+    type: order.type,
+    price: order.price,
+    title: `${PROTECTIVE_LABEL[order.type]} ${String(order.price)}`,
+  }));
 }

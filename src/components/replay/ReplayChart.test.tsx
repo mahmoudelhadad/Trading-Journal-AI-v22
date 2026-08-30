@@ -24,7 +24,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ReplayChart, type ReplayChartContextRequest, type ReplayChartProps } from './ReplayChart.js';
 import {
-  EMPTY_OVERLAY, type MarkerClass, type OverlayMarker, type PendingOrderLine, type ReplayOverlay,
+  EMPTY_OVERLAY, type MarkerClass, type OverlayMarker, type PendingOrderLine,
+  type ProtectiveOrderLine, type ReplayOverlay,
 } from '@calculations/replayOverlay.js';
 import { resolveReplayScaleDisplay } from '@calculations/replayScaleDisplay.js';
 import type { HistoricalBar } from '@apptypes/marketData.js';
@@ -1851,6 +1852,28 @@ describe('ReplayChart — B2e-d working pending-order line', () => {
     }
     expect(chartMocks.subscribeCrosshairMove).not.toHaveBeenCalled();
     expect(chartMocks.series).not.toHaveProperty('attachPrimitive');
+  });
+});
+
+describe('ReplayChart protective lines', () => {
+  const line = (protectiveOrderId: string, type: ProtectiveOrderLine['type'], price: number): ProtectiveOrderLine => ({
+    protectiveOrderId, type, price,
+    title: `${type === 'stop_loss' ? 'STOP LOSS' : 'TAKE PROFIT'} ${String(price)}`,
+  });
+
+  it('renders zero, one, or two native non-draggable lines with risk/reward colours', async () => {
+    const view = await render({ protectiveLines: [] });
+    expect(chartMocks.createPriceLine).not.toHaveBeenCalled();
+    await view.rerender({ protectiveLines: [line('sl', 'stop_loss', 99), line('tp', 'take_profit', 102)] });
+    expect(chartMocks.createPriceLine.mock.calls.map((call) => call[0])).toEqual(expect.arrayContaining([
+      expect.objectContaining({ title: 'STOP LOSS 99', price: 99, color: SHORT }),
+      expect.objectContaining({ title: 'TAKE PROFIT 102', price: 102, color: LONG }),
+    ]));
+    for (const call of chartMocks.createPriceLine.mock.calls) {
+      expect(call[0]).not.toHaveProperty('draggable');
+    }
+    await view.rerender({ protectiveLines: [line('tp', 'take_profit', 102)] });
+    expect(chartMocks.removePriceLine).toHaveBeenCalledTimes(1);
   });
 });
 

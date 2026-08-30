@@ -12,13 +12,14 @@
  */
 import { describe, expect, it } from 'vitest';
 import {
-  appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated,
+  appendBacktestAction, appendPendingOrderCancelled, appendPendingOrderCreated, appendProtectiveOrderCreated,
   createBacktestSession, projectBacktestSession,
   sameSessionSeries, validateExecutionFill,
 } from './backtestSession.js';
 import { REPLAY_TIMEFRAME_MS, deriveReplayBars } from './htfDerivation.js';
 import {
-  EMPTY_OVERLAY, derivePendingOrderLine, deriveReplayOverlay, markerAnchorUtcMs, resolveOverlayEligibility,
+  EMPTY_OVERLAY, derivePendingOrderLine, deriveProtectiveOrderLines, deriveReplayOverlay,
+  markerAnchorUtcMs, resolveOverlayEligibility,
   type OverlayEligibility,
 } from './replayOverlay.js';
 import type { PendingOrderType } from '@apptypes/pendingOrder.js';
@@ -160,6 +161,28 @@ describe('replayOverlay input contract — execution marker anchor', () => {
     expect(validateExecutionFill({ ...valid, sourceBarCloseUtcMs: valid.sourceBarStartUtcMs + 30_000 })).toBe(false);
     expect(validateExecutionFill({ ...valid, decisionUtcMs: valid.sourceBarCloseUtcMs - 1 })).toBe(false);
     expect(validateExecutionFill({ ...valid, decisionUtcMs: valid.sourceBarCloseUtcMs + MINUTE_MS })).toBe(false);
+  });
+});
+
+describe('working protective-order lines', () => {
+  it('uses CREATED prices and cursor-gated identities for one or two non-terminal lines', () => {
+    const open = build([{ kind: 'entry', quantity: 1, price: 100, sourceMinute: 0 }]);
+    const at = open.cursorUtcMs;
+    const progress = { cursorUtcMs: at, displayTimeframe: '1m' as const, speed: 1 as const };
+    const stop = appendProtectiveOrderCreated(open, {
+      protectiveOrderId: 'aaaaaaaa-1111-4111-8111-111111111111', tradeId: TID,
+      type: 'stop_loss', price: 99, capturedReferencePrice: 100,
+    }, progress, ISO);
+    const both = appendProtectiveOrderCreated(stop, {
+      protectiveOrderId: 'bbbbbbbb-2222-4222-8222-222222222222', tradeId: TID,
+      type: 'take_profit', price: 102, capturedReferencePrice: 100,
+    }, progress, ISO);
+    expect(deriveProtectiveOrderLines(ELIGIBLE, both, at)).toEqual([
+      { protectiveOrderId: 'aaaaaaaa-1111-4111-8111-111111111111', type: 'stop_loss', price: 99, title: 'STOP LOSS 99' },
+      { protectiveOrderId: 'bbbbbbbb-2222-4222-8222-222222222222', type: 'take_profit', price: 102, title: 'TAKE PROFIT 102' },
+    ]);
+    expect(deriveProtectiveOrderLines(INELIGIBLE, both, at)).toEqual([]);
+    expect(deriveProtectiveOrderLines(ELIGIBLE, both, at - 1)).toEqual([]);
   });
 });
 

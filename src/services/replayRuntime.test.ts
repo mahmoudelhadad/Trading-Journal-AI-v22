@@ -2347,3 +2347,24 @@ describe('B2e-d beginPendingOrderCommand', () => {
     expect(h.runtime.beginPendingOrderCommand(SERIES)).toEqual({ ok: false, reason: 'not_ready' });
   });
 });
+
+describe('protective no-fill command seam', () => {
+  it('uses the existing action barrier, freezes progress, and mints no fill', async () => {
+    const availability = {
+      available: true as const, observedFirstUtcMs: T0 - DAY_MS, observedLastUtcMs: T0 + DAY_MS,
+      observedDays: ['2016-02-29', '2016-03-01', '2016-03-02'],
+    };
+    const h = harness({
+      getLocalAvailability: vi.fn(async () => availability),
+      readBars: vi.fn(async () => ok([bar(T0)])),
+    });
+    h.runtime.attach(); await flush(); await h.runtime.resumeSession(SERIES, T0 + 60_000);
+    const capture = h.runtime.beginProtectiveOrderCommand(SERIES);
+    expect(capture).toEqual({ ok: true, progress: { cursorUtcMs: T0 + 60_000, displayTimeframe: '1m', speed: 1 } });
+    expect(capture).not.toHaveProperty('fill');
+    expect(h.runtime.getSnapshot()).toMatchObject({ canonicalBarrier: 'action', playState: 'paused' });
+    expect(h.runtime.beginPendingOrderCommand(SERIES)).toEqual({ ok: false, reason: 'command_pending' });
+    h.runtime.releaseCanonicalCommand();
+    expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+  });
+});

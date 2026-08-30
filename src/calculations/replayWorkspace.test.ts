@@ -28,14 +28,17 @@ import {
   isTradingMutationDisabled, lastRevealedClose, parseEntryIntent, parseInitialStop,
   parseOrderQuantity, pushNavState, redoNav, roundPriceToTick, selectBarTargetCursor, tickDecimals,
   undoNav,
-  canCancelPendingOrder, canEditPendingOrderPrice, canPlacePendingOrder, chipPendingOrder,
+  canCancelPendingOrder, canCancelProtectiveOrder, canEditPendingOrderPrice, canPlacePendingOrder,
+  canPlaceProtectiveOrder, chipPendingOrder, chipProtectiveOrders,
   durableWorkingPendingOrder,
   hasDurableWorkingPendingOrder, isPendingOrderBlockingMarketAction, visibleWorkingPendingOrder,
+  visibleWorkingProtectiveOrders,
   type NavHistory, type TradingMutationState, type WorkspaceNavState,
 } from './replayWorkspace.js';
 import {
   advanceConditionalOrderFrontier, appendBacktestAction, appendPendingOrderCancelled,
-  appendPendingOrderCreated, createBacktestSession,
+  appendPendingOrderCreated, appendProtectiveOrderCancelled, appendProtectiveOrderCreated,
+  createBacktestSession,
 } from './backtestSession.js';
 import type { BacktestSession } from '@apptypes/backtestSession.js';
 import type { PendingOrderType } from '@apptypes/pendingOrder.js';
@@ -157,6 +160,81 @@ describe('replayWorkspace — workspace navigation history', () => {
     expect(JSON.stringify(history)).toBe(before);
     expect(EMPTY_NAV_HISTORY.undo).toHaveLength(0);
     expect(EMPTY_NAV_HISTORY.redo).toHaveLength(0);
+  });
+});
+
+describe('protective placement and chip authority', () => {
+  const SID = 'aaaaaaaa-1111-4111-8111-111111111111';
+  const TID = 'bbbbbbbb-2222-4222-8222-222222222222';
+  const SL = 'cccccccc-3333-4333-8333-333333333333';
+  const SERIES = { root: 'NQ' as const, expiryYear: 2016, expiryMonth: 3, timeframe: '1m' as const };
+  const progress = { cursorUtcMs: T0, displayTimeframe: '1m' as const, speed: 1 as const };
+  const opened = appendBacktestAction(createBacktestSession({ sessionId: SID, series: SERIES, progress, createdAt: '2016-03-01T00:00:00.000Z' }), {
+    actionVersion: 1, actionId: 'dddddddd-4444-4444-8444-444444444444', tradeId: TID,
+    sessionId: SID, sequence: 1, kind: 'entry', side: 'long', quantity: 1, initialStopPrice: null,
+    fill: { decisionUtcMs: T0, sourceBarStartUtcMs: T0 - MINUTE_MS, sourceBarCloseUtcMs: T0, price: 100, basis: 'revealed_1m_close' },
+    clientCreatedAt: '2016-03-01T00:00:00.000Z',
+  }, progress, '2016-03-01T00:00:00.000Z');
+  const snapshot: ReplaySnapshot = {
+    series: SERIES, nowUtcMs: T0, speed: 1, timeframe: '1m', playState: 'paused', bars: [bar(T0 - MINUTE_MS, 100)],
+    availability: { available: true }, coverageStartUtcMs: null, coverageEndUtcMs: null,
+    loading: false, importing: false, error: null, canonicalBarrier: null,
+  };
+  const gate = (activeSession: BacktestSession) => ({ pending: false, safetyBlocked: false, activeSession, projection: { rewound: false } });
+
+  it('pins strict Long inequalities, duplicate omission, and sibling ordering', () => {
+    expect(canPlaceProtectiveOrder(gate(opened), snapshot, 'stop_loss', 99, 100)).toBe(true);
+    expect(canPlaceProtectiveOrder(gate(opened), snapshot, 'stop_loss', 100, 100)).toBe(false);
+    expect(canPlaceProtectiveOrder(gate(opened), snapshot, 'take_profit', 101, 100)).toBe(true);
+    const withStop = appendProtectiveOrderCreated(opened,
+      { protectiveOrderId: SL, tradeId: TID, type: 'stop_loss', price: 99, capturedReferencePrice: 100 }, progress,
+      '2016-03-01T00:00:00.000Z');
+    expect(canPlaceProtectiveOrder(gate(withStop), snapshot, 'stop_loss', 98, 100)).toBe(false);
+    expect(canPlaceProtectiveOrder(gate(withStop), snapshot, 'take_profit', 98.5, 100)).toBe(false);
+    expect(canPlaceProtectiveOrder(gate(withStop), snapshot, 'take_profit', 98.5, 90)).toBe(false);
+    expect(canPlaceProtectiveOrder(gate(withStop), snapshot, 'take_profit', 101, 100)).toBe(true);
+  });
+
+  it('refuses Flat, equality, a cursor behind F, and every unsettled readiness state', () => {
+    const flat = createBacktestSession({ sessionId: SID, series: SERIES, progress, createdAt: '2016-03-01T00:00:00.000Z' });
+    expect(canPlaceProtectiveOrder(gate(flat), snapshot, 'stop_loss', 99, 100)).toBe(false);
+    const advanced = advanceConditionalOrderFrontier(opened, T0 + MINUTE_MS);
+    expect(canPlaceProtectiveOrder(gate(advanced), snapshot, 'stop_loss', 99, 100)).toBe(false);
+    for (const patch of [{ loading: true }, { importing: true }, { error: 'x' }, { bars: [] }]) {
+      expect(canPlaceProtectiveOrder(gate(opened), { ...snapshot, ...patch }, 'stop_loss', 99, 100)).toBe(false);
+    }
+  });
+
+  it('pins strict Short inequalities in both directions', () => {
+    const flat = createBacktestSession({ sessionId: SID, series: SERIES, progress, createdAt: '2016-03-01T00:00:00.000Z' });
+    const short = appendBacktestAction(flat, {
+      actionVersion: 1, actionId: 'eeeeeeee-5555-4555-8555-555555555555', tradeId: TID,
+      sessionId: SID, sequence: 1, kind: 'entry', side: 'short', quantity: 1, initialStopPrice: null,
+      fill: { decisionUtcMs: T0, sourceBarStartUtcMs: T0 - MINUTE_MS, sourceBarCloseUtcMs: T0, price: 100, basis: 'revealed_1m_close' },
+      clientCreatedAt: '2016-03-01T00:00:00.000Z',
+    }, progress, '2016-03-01T00:00:00.000Z');
+    expect(canPlaceProtectiveOrder(gate(short), snapshot, 'stop_loss', 101, 100)).toBe(true);
+    expect(canPlaceProtectiveOrder(gate(short), snapshot, 'stop_loss', 99, 100)).toBe(false);
+    expect(canPlaceProtectiveOrder(gate(short), snapshot, 'take_profit', 99, 100)).toBe(true);
+    expect(canPlaceProtectiveOrder(gate(short), snapshot, 'take_profit', 101, 100)).toBe(false);
+  });
+
+  it('intersects historical visibility with durable-current cancellation identity', () => {
+    const working = appendProtectiveOrderCreated(opened,
+      { protectiveOrderId: SL, tradeId: TID, type: 'stop_loss', price: 99, capturedReferencePrice: 100 }, progress,
+      '2016-03-01T00:00:00.000Z');
+    expect(chipProtectiveOrders(working, T0).map((order) => order.protectiveOrderId)).toEqual([SL]);
+    expect(canCancelProtectiveOrder(gate(working), snapshot, SL)).toBe(true);
+    const cancelled = appendProtectiveOrderCancelled(working,
+      { protectiveOrderId: SL, tradeId: TID }, progress, '2016-03-01T00:00:00.000Z');
+    expect(chipProtectiveOrders(cancelled, T0)).toEqual([]);
+    expect(canCancelProtectiveOrder(gate(cancelled), snapshot, SL)).toBe(false);
+    const laterProgress = { ...progress, cursorUtcMs: T0 + MINUTE_MS };
+    const historical = appendProtectiveOrderCancelled(
+      advanceConditionalOrderFrontier(working, laterProgress.cursorUtcMs),
+      { protectiveOrderId: SL, tradeId: TID }, laterProgress, '2016-03-01T00:01:00.000Z');
+    expect(visibleWorkingProtectiveOrders(historical, T0)).toHaveLength(1);
+    expect(chipProtectiveOrders(historical, T0)).toEqual([]);
   });
 });
 

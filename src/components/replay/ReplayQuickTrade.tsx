@@ -2,14 +2,17 @@ import type { CSSProperties } from 'react';
 import { Button } from '@components/ui/Button.js';
 import { Input } from '@components/ui/Input.js';
 import {
-  isPendingOrderBlockingMarketAction, isTradingMutationDisabled, parseEntryIntent, parseOrderQuantity,
+  isPendingOrderBlockingMarketAction, isProtectiveOrderBlockingScaleIn,
+  isTradingMutationDisabled, parseEntryIntent, parseOrderQuantity,
 } from '@calculations/replayWorkspace.js';
 import { pendingOrderSide } from '@calculations/pendingOrder.js';
 import {
-  submitReplayCancelPendingOrderIntent, submitReplayEntryIntent, submitReplayExitAllIntent,
+  submitReplayCancelPendingOrderIntent, submitReplayCancelProtectiveOrderIntent,
+  submitReplayEntryIntent, submitReplayExitAllIntent,
 } from './ReplayTradingPanel.js';
 import { COLORS as C } from '@constants/lists.js';
 import type { ProjectedPendingOrder } from '@apptypes/pendingOrder.js';
+import type { ProjectedProtectiveOrder } from '@apptypes/protectiveOrder.js';
 import type { ReplaySessionsState } from '@hooks/useReplaySessions.js';
 
 /**
@@ -63,6 +66,7 @@ export interface ReplayQuickTradeProps {
    * being exactly that case.
    */
   cancelEnabled?: boolean;
+  protectiveOrders?: readonly ProjectedProtectiveOrder[];
 }
 
 /** Frozen chip presentation. Side comes from the type; it is never a second truth. */
@@ -85,13 +89,14 @@ const BOX: CSSProperties = {
 
 export function ReplayQuickTrade({
   sessions, orderQuantityText, onOrderQuantityTextChange, initialStopText, lastRevealedClose,
-  pendingOrder = null, cancelEnabled = false,
+  pendingOrder = null, cancelEnabled = false, protectiveOrders = [],
 }: ReplayQuickTradeProps) {
   const open = sessions.projection?.openAggregate ?? null;
   const mutationDisabled = isTradingMutationDisabled(sessions);
   // FULL-HISTORY authority: an order the cursor cannot see still withholds a
   // Market entry, because the repository would refuse one and safety-block.
   const pendingBlocks = isPendingOrderBlockingMarketAction(sessions.activeSession);
+  const protectionBlocksScaleIn = isProtectiveOrderBlockingScaleIn(sessions.activeSession);
   const entryIntent = parseEntryIntent(orderQuantityText, initialStopText);
   const scaleQuantity = parseOrderQuantity(orderQuantityText);
 
@@ -108,7 +113,7 @@ export function ReplayQuickTrade({
       </>
       : <>
         <Button size="sm" variant={open.side === 'long' ? 'success' : 'danger'}
-          disabled={mutationDisabled || pendingBlocks || scaleQuantity === null}
+          disabled={mutationDisabled || pendingBlocks || protectionBlocksScaleIn || scaleQuantity === null}
           onClick={() => {
             // The episode's stop is immutable and inherited from the aggregate —
             // never from the shared workspace stop text.
@@ -126,6 +131,18 @@ export function ReplayQuickTrade({
       <Button size="sm" disabled={!cancelEnabled}
         onClick={() => void submitReplayCancelPendingOrderIntent(sessions)}>Cancel Order</Button>
     </div>}
+
+    {protectiveOrders.map((order) => <div key={order.protectiveOrderId} style={CHIP}
+      data-replay-protective-order="">
+      <span style={{ color: order.type === 'stop_loss' ? C.red : C.green, fontSize: 10 }}>
+        {order.type === 'stop_loss' ? 'STOP LOSS' : 'TAKE PROFIT'}
+      </span>
+      <span style={{ color: C.text, fontSize: 10 }}>{String(order.price)}</span>
+      <Button size="sm" disabled={mutationDisabled}
+        onClick={() => void submitReplayCancelProtectiveOrderIntent(sessions, order.protectiveOrderId)}>
+        {order.type === 'stop_loss' ? 'Cancel Stop Loss' : 'Cancel Take Profit'}
+      </Button>
+    </div>)}
 
     <span style={{ color: C.dim, fontSize: 10 }}>
       Last revealed close · {lastRevealedClose === null ? '—' : String(lastRevealedClose)}

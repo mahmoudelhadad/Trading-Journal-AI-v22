@@ -125,6 +125,8 @@ export interface ReplayRuntime {
    * `releaseCanonicalCommand` is what clears it.
    */
   beginPendingOrderCommand(series: BacktestSessionSeries): ReplayCanonicalCaptureResult;
+  /** Protective create/cancel command using the existing no-fill action barrier. */
+  beginProtectiveOrderCommand(series: BacktestSessionSeries): ReplayCanonicalCaptureResult;
   releaseCanonicalCommand(): void;
   setSessionSafetyBlock(blocked: boolean): void;
   setSessionMutationBlocked(blocked: boolean): void;
@@ -933,6 +935,7 @@ export function createReplayRuntime(deps: ReplayRuntimeDependencies): ReplayRunt
     },
     beginCompletionCommand(series) { return beginCanonical('completion', series, false); },
     beginPendingOrderCommand(series) { return beginCanonical('action', series, false); },
+    beginProtectiveOrderCommand(series) { return beginCanonical('action', series, false); },
     /**
      * Releases only the MANUAL canonical commands this method has always
      * owned. The runtime's own `'pending_fill'` forward-resolution barrier is

@@ -22,6 +22,7 @@ import { getFuturesInstrument } from '@constants/futuresInstruments.js';
 import type { BacktestAction, BacktestSession } from '@apptypes/backtestSession.js';
 import type { ReplaySessionsState } from '@hooks/useReplaySessions.js';
 import type { PendingOrderType } from '@apptypes/pendingOrder.js';
+import type { ProtectiveOrderType } from '@apptypes/protectiveOrder.js';
 import type { ReplayWorkspaceContextRequest } from '@hooks/useReplayWorkspace.js';
 
 const SID = '11111111-1111-4111-8111-111111111111';
@@ -78,6 +79,7 @@ function stateFor(session: BacktestSession | null, overrides: Partial<ReplaySess
     leaveSession: vi.fn(async () => {}), enter: vi.fn(async () => {}), exit: vi.fn(async () => {}),
     complete: vi.fn(async () => {}), recover: vi.fn(async () => {}),
     placePendingOrder: vi.fn(async () => {}), cancelPendingOrder: vi.fn(async () => {}),
+    createProtectiveOrder: vi.fn(async () => {}), cancelProtectiveOrder: vi.fn(async () => {}),
     replacePendingOrderPrice: vi.fn(async () => {}),
     ...overrides,
   };
@@ -93,6 +95,8 @@ interface MenuOptions {
   priceText?: string | null;
   placementPrice?: number | null;
   placementEnabled?: boolean;
+  protectivePlacementTypes?: readonly ProtectiveOrderType[];
+  capturedReferencePrice?: number | null;
   onUseAsInitialStop?: (price: number) => void;
   onGoToBar?: (barStartUtcMs: number) => void;
   onClose?: () => void;
@@ -102,6 +106,7 @@ async function render(options: MenuOptions = {}) {
   const {
     sessions = stateFor(FLAT), quantity = '1', stop = '', priceText = '20000.25',
     placementPrice = null, placementEnabled = false,
+    protectivePlacementTypes = [], capturedReferencePrice = null,
     onUseAsInitialStop = () => {}, onGoToBar = () => {}, onClose = () => {},
   } = options;
   const request: ReplayWorkspaceContextRequest = {
@@ -115,6 +120,7 @@ async function render(options: MenuOptions = {}) {
     root.render(<ReplayContextMenu request={request} sessions={sessions}
       orderQuantityText={quantity} initialStopText={stop} priceText={priceText}
       placementPrice={placementPrice} placementEnabled={placementEnabled}
+      protectivePlacementTypes={protectivePlacementTypes} capturedReferencePrice={capturedReferencePrice}
       onUseAsInitialStop={onUseAsInitialStop} onGoToBar={onGoToBar} onClose={onClose} />);
   });
   return { container };
@@ -123,6 +129,19 @@ async function render(options: MenuOptions = {}) {
 beforeEach(() => {
   Object.defineProperty(window, 'innerWidth', { value: 1024, configurable: true });
   Object.defineProperty(window, 'innerHeight', { value: 768, configurable: true });
+});
+
+describe('protective placement menu', () => {
+  it('forwards exact type, normalized clicked price, and frozen advisory Q', async () => {
+    const sessions = stateFor(OPEN_LONG);
+    const { container } = await render({
+      sessions, placementPrice: 19999.75, protectivePlacementTypes: ['stop_loss'],
+      capturedReferencePrice: 20000,
+    });
+    await click(item(container, 'Place Stop Loss @ 19999.75')!);
+    expect(sessions.createProtectiveOrder).toHaveBeenCalledWith('stop_loss', 19999.75, 20000);
+    expect(item(container, 'Place Take Profit @ 19999.75')).toBeUndefined();
+  });
 });
 
 afterEach(async () => {

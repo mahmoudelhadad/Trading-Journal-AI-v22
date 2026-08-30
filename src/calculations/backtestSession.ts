@@ -828,27 +828,26 @@ function validateSessionProtectionEvents(s: BacktestSession, positionSpans: Posi
   for (const event of s.protectionEvents) {
     if (event.kind === 'CREATED') {
       if (!isTickAligned(event.price, tickSize)) return false;
-      const position = positionSpans.find((span) => span.tradeId === event.tradeId
-        && span.fromUtcMs <= event.eventUtcMs && event.eventUtcMs < span.toUtcMs);
-      if (position === undefined) return false;
-      const truthful = position.side === 'long'
-        ? event.type === 'stop_loss' ? event.price < event.capturedReferencePrice : event.price > event.capturedReferencePrice
-        : event.type === 'stop_loss' ? event.price > event.capturedReferencePrice : event.price < event.capturedReferencePrice;
-      if (!truthful) return false;
       created.set(event.protectiveOrderId, event);
     } else {
       terminal.set(event.protectiveOrderId, event);
     }
   }
 
-  const lifetimes = [...created.values()].map((origin) => {
+  const lifetimes: Array<{ origin: ProtectiveOrderCreatedEvent } & Span & { trade: PositionSpan }> = [];
+  for (const origin of created.values()) {
     const end = terminal.get(origin.protectiveOrderId)?.eventUtcMs ?? Infinity;
     const trade = positionSpans.find((span) => span.tradeId === origin.tradeId
-      && span.fromUtcMs <= origin.eventUtcMs && origin.eventUtcMs < span.toUtcMs);
-    return { origin, fromUtcMs: origin.eventUtcMs, toUtcMs: end, trade };
-  });
-  if (lifetimes.some((lifetime) => lifetime.trade === undefined
-    || lifetime.toUtcMs > lifetime.trade.toUtcMs)) return false;
+      && span.fromUtcMs <= origin.eventUtcMs
+      && ((origin.eventUtcMs < span.toUtcMs && end <= span.toUtcMs)
+        || (origin.eventUtcMs === span.toUtcMs && end === span.toUtcMs)));
+    if (trade === undefined) return false;
+    const truthful = trade.side === 'long'
+      ? origin.type === 'stop_loss' ? origin.price < origin.capturedReferencePrice : origin.price > origin.capturedReferencePrice
+      : origin.type === 'stop_loss' ? origin.price > origin.capturedReferencePrice : origin.price < origin.capturedReferencePrice;
+    if (!truthful) return false;
+    lifetimes.push({ origin, fromUtcMs: origin.eventUtcMs, toUtcMs: end, trade });
+  }
   for (let leftIndex = 0; leftIndex < lifetimes.length; leftIndex += 1) {
     for (let rightIndex = leftIndex + 1; rightIndex < lifetimes.length; rightIndex += 1) {
       const left = lifetimes[leftIndex];
@@ -857,8 +856,7 @@ function validateSessionProtectionEvents(s: BacktestSession, positionSpans: Posi
       if (left.origin.type === right.origin.type) return false;
       const stop = left.origin.type === 'stop_loss' ? left.origin : right.origin;
       const take = left.origin.type === 'take_profit' ? left.origin : right.origin;
-      const side = left.trade?.side;
-      if (side === undefined || !protectiveSiblingPricesOrdered(side, stop.price, take.price)) return false;
+      if (!protectiveSiblingPricesOrdered(left.trade.side, stop.price, take.price)) return false;
     }
   }
 

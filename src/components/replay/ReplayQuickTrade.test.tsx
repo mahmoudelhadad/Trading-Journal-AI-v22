@@ -14,13 +14,15 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  appendBacktestAction, appendPendingOrderCreated, createBacktestSession, projectBacktestSession,
+  appendBacktestAction, appendPendingOrderCreated, appendProtectiveOrderCreated,
+  createBacktestSession, projectBacktestSession,
 } from '@calculations/backtestSession.js';
 import { ReplayQuickTrade } from './ReplayQuickTrade.js';
 import { ReplayContextMenu } from './ReplayContextMenu.js';
 import { ReplayTradingPanel } from './ReplayTradingPanel.js';
 import type { BacktestAction, BacktestSession } from '@apptypes/backtestSession.js';
 import type { ProjectedPendingOrder } from '@apptypes/pendingOrder.js';
+import type { ProjectedProtectiveOrder } from '@apptypes/protectiveOrder.js';
 import type { ReplaySessionsState } from '@hooks/useReplaySessions.js';
 
 const SID = '11111111-1111-4111-8111-111111111111';
@@ -70,6 +72,7 @@ function stateFor(session: BacktestSession | null, overrides: Partial<ReplaySess
     leaveSession: vi.fn(async () => {}), enter: vi.fn(async () => {}), exit: vi.fn(async () => {}),
     complete: vi.fn(async () => {}), recover: vi.fn(async () => {}),
     placePendingOrder: vi.fn(async () => {}), cancelPendingOrder: vi.fn(async () => {}),
+    createProtectiveOrder: vi.fn(async () => {}), cancelProtectiveOrder: vi.fn(async () => {}),
     replacePendingOrderPrice: vi.fn(async () => {}),
     ...overrides,
   };
@@ -85,11 +88,12 @@ interface QuickProps {
   close?: number | null;
   pendingOrder?: ProjectedPendingOrder | null;
   cancelEnabled?: boolean;
+  protectiveOrders?: readonly ProjectedProtectiveOrder[];
 }
 
 async function render({
   sessions, quantity = '1', stop = '', onQuantity = () => {}, close = 21042.75,
-  pendingOrder = null, cancelEnabled = false,
+  pendingOrder = null, cancelEnabled = false, protectiveOrders = [],
 }: QuickProps) {
   const container = document.createElement('div');
   document.body.appendChild(container);
@@ -98,7 +102,7 @@ async function render({
   await act(async () => {
     root.render(<ReplayQuickTrade sessions={sessions} orderQuantityText={quantity}
       onOrderQuantityTextChange={onQuantity} initialStopText={stop} lastRevealedClose={close}
-      pendingOrder={pendingOrder} cancelEnabled={cancelEnabled} />);
+      pendingOrder={pendingOrder} cancelEnabled={cancelEnabled} protectiveOrders={protectiveOrders} />);
   });
   return { container };
 }
@@ -111,6 +115,26 @@ afterEach(async () => {
   }
   document.body.innerHTML = '';
   vi.restoreAllMocks();
+});
+
+describe('protective chips', () => {
+  it('shows absolute price, targets exact cancellation, and keeps protected Scale In blocked', async () => {
+    const id = 'abababab-1111-4111-8111-111111111111';
+    const progress = { cursorUtcMs: OPEN_LONG.cursorUtcMs, displayTimeframe: OPEN_LONG.displayTimeframe, speed: OPEN_LONG.speed };
+    const protectedOpen = appendProtectiveOrderCreated(OPEN_LONG, {
+      protectiveOrderId: id, tradeId: TID, type: 'stop_loss', price: 19999,
+      capturedReferencePrice: 20000,
+    }, progress, ISO);
+    const sessions = stateFor(protectedOpen);
+    const order = { ...protectedOpen.protectionEvents[0], status: 'working' as const } as ProjectedProtectiveOrder;
+    const { container } = await render({ sessions, protectiveOrders: [order] });
+    expect(container.textContent).toContain('STOP LOSS');
+    expect(container.textContent).toContain('19999');
+    expect(button(container, 'SCALE IN LONG')!.disabled).toBe(true);
+    expect(button(container, 'EXIT ALL')!.disabled).toBe(false);
+    await click(button(container, 'Cancel Stop Loss')!);
+    expect(sessions.cancelProtectiveOrder).toHaveBeenCalledWith(id);
+  });
 });
 
 const button = (c: HTMLElement, text: string) =>
@@ -272,7 +296,8 @@ describe('Replay trading surfaces — cross-surface argument consistency', () =>
     roots.push({ root, container });
     await act(async () => {
       root.render(<ReplayTradingPanel sessions={sessions} orderQuantityText={quantity}
-        onOrderQuantityTextChange={() => {}} initialStopText={stop} onInitialStopTextChange={() => {}} />);
+        onOrderQuantityTextChange={() => {}} initialStopText={stop} onInitialStopTextChange={() => {}}
+        protectiveOrders={[]} />);
     });
     return container;
   }

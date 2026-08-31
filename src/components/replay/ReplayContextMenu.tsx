@@ -1,10 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import {
   isPendingOrderBlockingMarketAction, isProtectiveOrderBlockingScaleIn,
-  isTradingMutationDisabled, parseEntryIntent, parseOrderQuantity,
+  isTradingMutationDisabled, parseAutoBracketTicks, parseEntryIntent, parseOrderQuantity,
 } from '@calculations/replayWorkspace.js';
 import {
-  submitReplayEntryIntent, submitReplayExitAllIntent, submitReplayPendingOrderIntent,
+  submitReplayEntryIntent, submitReplayExitAllIntent, submitReplayPendingOrderIntent, submitReplayProtectedEntryIntent,
   submitReplayProtectiveOrderIntent,
 } from './ReplayTradingPanel.js';
 import { COLORS as C } from '@constants/lists.js';
@@ -50,6 +50,9 @@ export interface ReplayContextMenuProps {
   /** Shared workspace order text — the same values the other surfaces submit. */
   orderQuantityText: string;
   initialStopText: string;
+  autoBracketEnabled?: boolean;
+  stopLossTicksText?: string;
+  takeProfitTicksText?: string;
   /**
    * Presentation text for the TICK-NORMALIZED price — the value that will
    * actually be written into the Initial Stop field, and therefore the value its
@@ -102,6 +105,7 @@ const PENDING_ITEMS: ReadonlyArray<readonly [PendingOrderType, string]> = [
 
 export function ReplayContextMenu({
   request, sessions, orderQuantityText, initialStopText, priceText,
+  autoBracketEnabled = false, stopLossTicksText = '', takeProfitTicksText = '',
   placementPrice, placementEnabled, protectivePlacementTypes = [], capturedReferencePrice = null,
   onUseAsInitialStop, onGoToBar, onClose,
 }: ReplayContextMenuProps) {
@@ -142,6 +146,7 @@ export function ReplayContextMenu({
   const open = sessions.projection?.openAggregate ?? null;
   const mutationDisabled = isTradingMutationDisabled(sessions);
   const entryIntent = parseEntryIntent(orderQuantityText, initialStopText);
+  const bracketTicks = parseAutoBracketTicks(stopLossTicksText, takeProfitTicksText);
   const scaleQuantity = parseOrderQuantity(orderQuantityText);
   // B2e-d — a working pending order withholds MARKET entries only. Exit is
   // untouched, exactly as in the detailed panel.
@@ -205,20 +210,28 @@ export function ReplayContextMenu({
   }
 
   if (!mutationDisabled && !pendingBlocks) {
-    if (open === null) {
+    if (open === null && (!autoBracketEnabled || bracketTicks !== null)) {
       items.push({
         key: 'buy', label: 'Buy Market',
         onSelect: () => run(() => {
-          if (entryIntent !== null) void submitReplayEntryIntent(sessions, 'long', entryIntent.quantity, entryIntent.initialStopPrice);
+          if (entryIntent !== null) {
+            if (autoBracketEnabled && bracketTicks !== null) void submitReplayProtectedEntryIntent(sessions, 'long',
+              entryIntent.quantity, entryIntent.initialStopPrice, bracketTicks.stopLossTicks, bracketTicks.takeProfitTicks);
+            else void submitReplayEntryIntent(sessions, 'long', entryIntent.quantity, entryIntent.initialStopPrice);
+          }
         }),
       });
       items.push({
         key: 'sell', label: 'Sell Market',
         onSelect: () => run(() => {
-          if (entryIntent !== null) void submitReplayEntryIntent(sessions, 'short', entryIntent.quantity, entryIntent.initialStopPrice);
+          if (entryIntent !== null) {
+            if (autoBracketEnabled && bracketTicks !== null) void submitReplayProtectedEntryIntent(sessions, 'short',
+              entryIntent.quantity, entryIntent.initialStopPrice, bracketTicks.stopLossTicks, bracketTicks.takeProfitTicks);
+            else void submitReplayEntryIntent(sessions, 'short', entryIntent.quantity, entryIntent.initialStopPrice);
+          }
         }),
       });
-    } else {
+    } else if (open !== null) {
       if (!protectionBlocksScaleIn) items.push({
           key: 'scale', label: open.side === 'long' ? 'Scale In Long' : 'Scale In Short',
           onSelect: () => run(() => {
@@ -237,7 +250,7 @@ export function ReplayContextMenu({
   if (request.price !== null && priceText !== null && sessions.activeSession !== null && open === null) {
     const price = request.price;
     items.push({
-      key: 'use-stop', label: `Use ${priceText} as Initial Stop`,
+      key: 'use-stop', label: `Use ${priceText} as Risk Stop Anchor`,
       onSelect: () => run(() => onUseAsInitialStop(price)),
     });
   }

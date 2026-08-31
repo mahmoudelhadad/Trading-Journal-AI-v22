@@ -1,18 +1,18 @@
 import type { UserStorageScope } from './storageNamespace.js';
 import {
-  advanceConditionalOrderFrontier, appendBacktestAction, appendCertifiedManualExit,
+  advanceConditionalOrderFrontier, appendBacktestAction, appendCertifiedManualExit, appendMarketEntryWithProtection,
   appendPendingOrderCancelled, appendPendingOrderCreated,
   appendPendingOrderFill, appendPendingOrderReplaced, buildPendingFillEntryAction, canonicalActionEqual,
   appendProtectiveOrderCancelled, appendProtectiveOrderCreated, appendProtectiveOrderReplaced, appendProtectiveTrigger,
-  buildCertifiedManualExitAction, buildProtectiveTriggerExitAction,
+  buildCertifiedManualExitAction, buildMarketEntryWithProtectionAction, buildProtectiveTriggerExitAction,
   canonicalProtectiveDecisionEqual, isUuid, projectBacktestSession,
-  resolvePendingFillDecision, resolveProtectiveTriggerDecision,
+  deriveMarketEntryProtectionPrices, resolvePendingFillDecision, resolveProtectiveTriggerDecision, sameSessionSeries,
   upgradeLegacyBacktestSession, upgradeLegacyBacktestSessionV2,
   upgradeLegacyBacktestSessionV3, upgradeLegacyBacktestSessionV4,
   validateBacktestAction, validateBacktestSession,
   validateLegacyBacktestSessionV1, validateLegacyBacktestSessionV2,
   validateLegacyBacktestSessionV3, validateLegacyBacktestSessionV4, workingPendingOrders,
-  type CertifiedManualExit, type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
+  type CertifiedManualExit, type MarketEntryWithProtection, type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
   type ProtectiveOrderCancellation, type ProtectiveOrderCreation, type ProtectiveOrderReplacement, type ProtectiveTrigger,
 } from '@calculations/backtestSession.js';
 import { workingProtectiveOrders } from '@calculations/protectiveOrder.js';
@@ -155,6 +155,12 @@ export type BacktestCertifiedManualExitFailureCode = BacktestRepositoryFailureCo
 export type BacktestCertifiedManualExitResult = { ok: true; value: BacktestSession; idempotent?: boolean }
   | { ok: false; code: BacktestCertifiedManualExitFailureCode; message: string };
 
+export type BacktestProtectedEntryFailureCode = BacktestRepositoryFailureCode
+  | 'invalid_protection' | 'invalid_order' | 'behind_frontier' | 'position_open';
+
+export type BacktestProtectedEntryResult = { ok: true; value: BacktestSession; idempotent?: boolean }
+  | { ok: false; code: BacktestProtectedEntryFailureCode; message: string };
+
 export type CertifiedManualExitRequest = CertifiedManualExit & {
   certification?: ManualExitNoTriggerCertification | null;
 };
@@ -233,6 +239,13 @@ export interface BacktestCertifiedManualExitCommands {
   ): Promise<BacktestCertifiedManualExitResult>;
 }
 
+export interface BacktestProtectedEntryCommands {
+  enterMarketWithProtection(
+    sessionId: string, expectedRevision: number, expectedSeries: BacktestSession['series'],
+    command: MarketEntryWithProtection, updatedAt: string,
+  ): Promise<BacktestProtectedEntryResult>;
+}
+
 export interface BacktestRepositoryDependencies {
   runExclusive?: <T>(name: string, task: () => Promise<T>) => Promise<T>;
 }
@@ -258,6 +271,12 @@ function failCancel(code: BacktestPendingCancelFailureCode, message: string = co
 function failProtection(
   code: BacktestProtectiveOrderFailureCode, message: string = code,
 ): BacktestProtectiveOrderResult {
+  return { ok: false, code, message };
+}
+
+function failProtectedEntry(
+  code: BacktestProtectedEntryFailureCode, message: string = code,
+): BacktestProtectedEntryResult {
   return { ok: false, code, message };
 }
 
@@ -358,7 +377,7 @@ export function createBacktestSessionRepository(
   scope: UserStorageScope,
   dependencies: BacktestRepositoryDependencies = {},
 ): BacktestSessionRepository & BacktestPendingOrderCommands & BacktestProtectiveOrderCommands
-  & BacktestCertifiedManualExitCommands {
+  & BacktestCertifiedManualExitCommands & BacktestProtectedEntryCommands {
   const runExclusive = dependencies.runExclusive ?? (async <T>(_name: string, task: () => Promise<T>): Promise<T> => {
     if (!navigator.locks?.request) throw new Error('lock_unavailable');
     return navigator.locks.request(BACKTEST_SESSIONS_LOCK_NAME, { mode: 'exclusive' }, task);
@@ -428,6 +447,13 @@ export function createBacktestSessionRepository(
     catch { return failCertifiedManualExit('lock_unavailable', 'Exclusive Replay-session storage is unavailable.'); }
   }
 
+  async function lockedProtectedEntry(
+    task: () => Promise<BacktestProtectedEntryResult>,
+  ): Promise<BacktestProtectedEntryResult> {
+    try { return await runExclusive(BACKTEST_SESSIONS_LOCK_NAME, task); }
+    catch { return failProtectedEntry('lock_unavailable', 'Exclusive Replay-session storage is unavailable.'); }
+  }
+
   function verifiedWrite(envelope: BacktestSessionsEnvelope): BacktestRepositoryResult<BacktestSessionsEnvelope> {
     const serialized = JSON.stringify(envelope);
     try { scope.setRaw(BACKTEST_SESSIONS_STORAGE_KEY, serialized); }
@@ -465,7 +491,7 @@ export function createBacktestSessionRepository(
   }
 
   const repository: BacktestSessionRepository & BacktestPendingOrderCommands & BacktestProtectiveOrderCommands
-    & BacktestCertifiedManualExitCommands = {
+    & BacktestCertifiedManualExitCommands & BacktestProtectedEntryCommands = {
     async listSessions(): Promise<BacktestRepositoryResult<BacktestSession[]>> {
       const read = readExisting();
       if (!read.ok) return read;
@@ -521,6 +547,95 @@ export function createBacktestSessionRepository(
         const write = verifiedWrite(nextEnvelope);
         return write.ok ? { ok: true, value: cloneSession(write.value.sessions[sessionId]) }
           : failAction(write.code, write.message);
+      });
+    },
+
+    enterMarketWithProtection(
+      sessionId: string, expectedRevision: number, expectedSeries: BacktestSession['series'],
+      command: MarketEntryWithProtection, updatedAt: string,
+    ): Promise<BacktestProtectedEntryResult> {
+      return lockedProtectedEntry(async () => {
+        const read = readExisting();
+        if (!read.ok) return failProtectedEntry(read.code, read.message);
+        const envelope = read.value;
+        if (envelope === null || envelope.sessions[sessionId] === undefined) {
+          return failProtectedEntry('not_found');
+        }
+        const persisted = envelope.sessions[sessionId];
+        if (!sameSessionSeries(persisted.series, expectedSeries)) return failProtectedEntry('invalid_session');
+        if (!isUuid(command.actionId) || !isUuid(command.tradeId)
+          || !isUuid(command.stopLossProtectiveOrderId) || !isUuid(command.takeProfitProtectiveOrderId)) {
+          return failProtectedEntry('invalid_action');
+        }
+
+        // Collective recovery/collision classification precedes revision checks.
+        const storedAction = persisted.actions.find((action) => action.actionId === command.actionId);
+        const tradeActions = persisted.actions.filter((action) => action.tradeId === command.tradeId);
+        const slIndex = persisted.protectionEvents.findIndex((event) => event.kind === 'CREATED'
+          && event.protectiveOrderId === command.stopLossProtectiveOrderId);
+        const tpIndex = persisted.protectionEvents.findIndex((event) => event.kind === 'CREATED'
+          && event.protectiveOrderId === command.takeProfitProtectiveOrderId);
+        const slReuse = persisted.protectionEvents.some(
+          (event) => event.protectiveOrderId === command.stopLossProtectiveOrderId);
+        const tpReuse = persisted.protectionEvents.some(
+          (event) => event.protectiveOrderId === command.takeProfitProtectiveOrderId);
+        const anyReuse = storedAction !== undefined || tradeActions.length > 0 || slReuse || tpReuse;
+        if (anyReuse) {
+          let exact = false;
+          try {
+            const prices = deriveMarketEntryProtectionPrices(
+              persisted.series.root, command.side, command.fill.price,
+              command.stopLossTicks, command.takeProfitTicks,
+            );
+            const expectedAction = storedAction === undefined ? null
+              : buildMarketEntryWithProtectionAction(sessionId, storedAction.sequence, command);
+            const sl = slIndex < 0 ? undefined : persisted.protectionEvents[slIndex];
+            const tp = tpIndex < 0 ? undefined : persisted.protectionEvents[tpIndex];
+            exact = storedAction !== undefined && expectedAction !== null
+              && canonicalActionEqual(storedAction, expectedAction)
+              && tradeActions.every((action) => action === storedAction || action.kind === 'exit')
+              && slIndex >= 0 && tpIndex === slIndex + 1
+              && sl?.kind === 'CREATED' && sl.tradeId === command.tradeId && sl.type === 'stop_loss'
+              && sl.eventUtcMs === command.fill.decisionUtcMs && sl.price === prices.stopLossPrice
+              && sl.capturedReferencePrice === command.fill.price
+              && tp?.kind === 'CREATED' && tp.tradeId === command.tradeId && tp.type === 'take_profit'
+              && tp.eventUtcMs === command.fill.decisionUtcMs && tp.price === prices.takeProfitPrice
+              && tp.capturedReferencePrice === command.fill.price
+              && persisted.conditionalOrderFrontierUtcMs >= command.fill.decisionUtcMs;
+          } catch { exact = false; }
+          return exact
+            ? { ok: true, value: cloneSession(persisted), idempotent: true }
+            : failProtectedEntry('id_collision');
+        }
+        if (persisted.revision !== expectedRevision) return failProtectedEntry('stale_revision');
+        if (persisted.status !== 'active' || !validateBacktestSession(persisted)) {
+          return failProtectedEntry('invalid_session');
+        }
+        const open = projectBacktestSession(persisted, Number.MAX_SAFE_INTEGER).openAggregate;
+        if (open !== null) return failProtectedEntry('position_open');
+        if (workingPendingOrders(persisted).length > 0) return failProtectedEntry('invalid_order');
+        // A valid Flat session cannot own working protection. Asking explicitly
+        // keeps the K>F direct-fold proof tied to authoritative classifiers.
+        if (workingProtectiveOrders(persisted.protectionEvents).length > 0) {
+          return failProtectedEntry('invalid_protection');
+        }
+        if (command.fill.decisionUtcMs < persisted.conditionalOrderFrontierUtcMs) {
+          return failProtectedEntry('behind_frontier');
+        }
+        let next: BacktestSession;
+        try { next = appendMarketEntryWithProtection(persisted, command, updatedAt); }
+        catch (error) {
+          const message = error instanceof Error ? error.message : '';
+          if (message === 'behind_frontier') return failProtectedEntry('behind_frontier');
+          if (message === 'position_open') return failProtectedEntry('position_open');
+          if (message === 'invalid_protection') return failProtectedEntry('invalid_protection');
+          if (message === 'invalid_transition') return failProtectedEntry('invalid_order');
+          return failProtectedEntry(message === 'invalid_session' ? 'invalid_session' : 'invalid_action');
+        }
+        const nextEnvelope = { ...envelope, sessions: { ...envelope.sessions, [sessionId]: next } };
+        const write = verifiedWrite(nextEnvelope);
+        return write.ok ? { ok: true, value: cloneSession(write.value.sessions[sessionId]) }
+          : failProtectedEntry(write.code, write.message);
       });
     },
 

@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useUserStorage } from '@contexts/UserStorageContext.js';
 import {
-  canonicalActionEqual, createBacktestSession, projectBacktestSession, sameSessionSeries,
+  canonicalActionEqual, createBacktestSession, deriveMarketEntryProtectionPrices, projectBacktestSession, sameSessionSeries,
   validateBacktestSession, validateInitialStop,
   workingPendingOrders,
-  type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
+  type MarketEntryWithProtection, type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
   type ProtectiveOrderCancellation, type ProtectiveOrderCreation, type ProtectiveOrderReplacement, type ProtectiveTrigger,
 } from '@calculations/backtestSession.js';
 import { workingProtectiveOrders } from '@calculations/protectiveOrder.js';
@@ -17,7 +17,7 @@ import {
 import { findLatestCanonicalClose, scanPendingOrderForward } from '@services/pendingOrderResolver.js';
 import { scanProtectiveOrdersForward } from '@services/protectiveOrderResolver.js';
 import {
-  createBacktestSessionRepository, type BacktestCertifiedManualExitCommands,
+  createBacktestSessionRepository, type BacktestCertifiedManualExitCommands, type BacktestProtectedEntryCommands,
   type BacktestPendingFillFailureCode, type BacktestProtectiveOrderCommands,
   type BacktestProtectiveTriggerFailureCode,
   type BacktestPendingOrderCommands, type BacktestSessionRepository, type CertifiedManualExitRequest,
@@ -97,6 +97,10 @@ export interface ReplaySessionsState {
    * episode's stop contract is immutable and inherited from the first Entry.
    */
   enter(side: 'long' | 'short', quantity: number, initialStopPrice: number | null): Promise<void>;
+  enterWithProtection(
+    side: 'long' | 'short', quantity: number, initialStopPrice: number | null,
+    stopLossTicks: number, takeProfitTicks: number,
+  ): Promise<void>;
   /**
    * Exits `quantity` contracts. Omitting it means "exit all": the remaining
    * quantity verified at intent-capture time is frozen into the candidate and
@@ -148,7 +152,7 @@ export interface ReplaySessionsState {
  */
 type ReplayFailureCode =
   | BacktestPendingFillFailureCode | BacktestProtectiveTriggerFailureCode | 'behind_frontier' | 'frontier_unresolved'
-  | 'protective_certification_required' | 'protection_working';
+  | 'protective_certification_required' | 'protection_working' | 'position_open';
 
 const resultMessage = (code: ReplayFailureCode) => (({
   stale_revision: 'This session changed in another tab. Reload the session before continuing.',
@@ -344,7 +348,7 @@ export interface ReplaySessionsDependencies {
    * B2e-c3 exposes no place or cancel command.
    */
   repository?: BacktestSessionRepository & BacktestPendingOrderCommands & BacktestProtectiveOrderCommands
-    & BacktestCertifiedManualExitCommands;
+    & BacktestCertifiedManualExitCommands & BacktestProtectedEntryCommands;
   /** The composition's memoized canonical reader. Absent means no scan is possible. */
   openReader?: () => Promise<HistoricalBarReader>;
 }
@@ -1471,6 +1475,124 @@ export function useReplaySessions(
 
   const enter = useCallback((side: 'long' | 'short', quantity: number, initialStopPrice: number | null) => execute({ kind: 'entry', side, quantity, initialStopPrice }), [execute]);
   const exit = useCallback((quantity?: number) => execute({ kind: 'exit', quantity }), [execute]);
+
+  const enterWithProtection = useCallback(async (
+    side: 'long' | 'short', quantity: number, initialStopPrice: number | null,
+    stopLossTicks: number, takeProfitTicks: number,
+  ): Promise<void> => {
+    const sessionAtClick = activeRef.current;
+    if (sessionAtClick === null || sessionAtClick.status !== 'active' || pending || safetyBlocked) return;
+    const atClick = projectBacktestSession(sessionAtClick, snapshot.nowUtcMs);
+    if (atClick.rewound || atClick.openAggregate !== null
+      || isPendingOrderBlockingMarketAction(sessionAtClick)
+      || !Number.isSafeInteger(quantity) || quantity < 1
+      || !Number.isSafeInteger(stopLossTicks) || stopLossTicks < 1
+      || !Number.isSafeInteger(takeProfitTicks) || takeProfitTicks < 1) return;
+    const capture = runtime.beginExecutionCommand(sessionAtClick.series);
+    if (!capture.ok) { setError(`Execution unavailable: ${capture.reason}.`); return; }
+    const fill = { ...capture.fill };
+    const progress = { ...capture.progress };
+    if (fill.basis !== 'revealed_1m_close'
+      || !validateInitialStop(sessionAtClick.series.root, side, fill.price, initialStopPrice)) {
+      runtime.releaseCanonicalCommand(); runtime.pause();
+      setError('Protected entry terms are invalid for the captured market fill.'); return;
+    }
+    try {
+      deriveMarketEntryProtectionPrices(
+        sessionAtClick.series.root, side, fill.price, stopLossTicks, takeProfitTicks,
+      );
+    } catch {
+      runtime.releaseCanonicalCommand(); runtime.pause();
+      setError('The captured market fill must be exactly tick-aligned for Auto-Bracket.'); return;
+    }
+    cancelPendingCheckpoint(); setPending(true); setError(null);
+    const generation = ownerGeneration.current;
+    const selection = selectionAuthority.current;
+    const sessionId = sessionAtClick.sessionId;
+    const capturedSeries = { ...sessionAtClick.series };
+    const isCurrent = () => generation === ownerGeneration.current
+      && selection === selectionAuthority.current
+      && activeRef.current?.sessionId === sessionId;
+    const abandon = () => {
+      if (generation !== ownerGeneration.current) return;
+      setPending(false); runtime.releaseCanonicalCommand(); runtime.pause();
+    };
+    const settle = (session: BacktestSession, message: string | null = null) => {
+      adopt(session); setPending(false); setError(message);
+      runtime.releaseCanonicalCommand(); runtime.pause();
+    };
+    const priorOk = await mutationTail.current;
+    if (!isCurrent()) { abandon(); return; }
+    if (!priorOk) { setPending(false); hardFail('write_failed'); return; }
+
+    const readFresh = async (): Promise<BacktestSession | null> => {
+      const listed = await repository.listSessions();
+      if (!isCurrent()) { abandon(); return null; }
+      if (!listed.ok) { setPending(false); hardFail(listed.code); return null; }
+      sessionsRef.current = listed.value; setSessions(listed.value);
+      const found = listed.value.find((item) => item.sessionId === sessionId);
+      if (found === undefined) { setPending(false); hardFail('not_found'); return null; }
+      return found;
+    };
+    const eligible = (session: BacktestSession): string | null => {
+      if (!validateBacktestSession(session) || session.status !== 'active'
+        || !sameSessionSeries(session.series, capturedSeries)) return 'The Replay session is no longer eligible.';
+      if (projectBacktestSession(session, Number.MAX_SAFE_INTEGER).openAggregate !== null) {
+        return 'Another entry won; the saved open position was reloaded.';
+      }
+      if (workingPendingOrders(session).length > 0) return 'Cancel the working pending order before entering at market.';
+      if (workingProtectiveOrders(session.protectionEvents).length > 0) return 'Stored protection is inconsistent with a Flat session.';
+      if (fill.decisionUtcMs < session.conditionalOrderFrontierUtcMs) {
+        return 'The captured entry instant is behind resolved conditional-order history.';
+      }
+      return null;
+    };
+
+    let fresh = await readFresh();
+    if (fresh === null) return;
+    const firstRejection = eligible(fresh);
+    if (firstRejection !== null) { settle(fresh, firstRejection); return; }
+
+    // Eligibility is now fresh. Every identity and immutable timestamp is minted
+    // exactly once and retained through every recovery/reclassification attempt.
+    const clientCreatedAt = new Date().toISOString();
+    const command: MarketEntryWithProtection = {
+      actionId: crypto.randomUUID(), tradeId: crypto.randomUUID(),
+      stopLossProtectiveOrderId: crypto.randomUUID(), takeProfitProtectiveOrderId: crypto.randomUUID(),
+      side, quantity, initialStopPrice, fill, clientCreatedAt,
+      displayTimeframe: progress.displayTimeframe, speed: progress.speed,
+      stopLossTicks, takeProfitTicks,
+    };
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const operation = repository.enterMarketWithProtection(
+        sessionId, fresh.revision, capturedSeries, command, clientCreatedAt,
+      );
+      mutationTail.current = operation.then((result) => result.ok, () => false);
+      const result = await operation;
+      if (!isCurrent()) { abandon(); return; }
+      if (result.ok) { mutationTail.current = Promise.resolve(true); settle(result.value); return; }
+      // An ambiguous result is retried immediately as the SAME immutable
+      // command and SAME expected revision. Repository recovery runs before its
+      // stale-revision check, so a landed write is recognized exactly; a write
+      // that never landed gets one real attempt. No identity is reminted.
+      if (result.code === 'outcome_unknown' && attempt === 0) {
+        mutationTail.current = Promise.resolve(true);
+        continue;
+      }
+      const reclassifiable = result.code === 'stale_revision' || result.code === 'outcome_unknown'
+        || result.code === 'position_open' || result.code === 'invalid_order'
+        || result.code === 'behind_frontier';
+      if (!reclassifiable) { setPending(false); hardFail(result.code); return; }
+      const refreshed = await readFresh();
+      if (refreshed === null) return;
+      const rejection = eligible(refreshed);
+      if (rejection !== null) { mutationTail.current = Promise.resolve(true); settle(refreshed, rejection); return; }
+      fresh = refreshed;
+    }
+    settle(fresh, 'The protected entry could not be confirmed; the latest saved state was reloaded.');
+    mutationTail.current = Promise.resolve(true);
+  }, [adopt, hardFail, pending, repository, runtime, safetyBlocked, snapshot.nowUtcMs]);
 
 
   /**
@@ -2812,7 +2934,7 @@ export function useReplaySessions(
   }, [adopt, hardFail, repository, runtime]);
 
   return { sessions, activeSession, projection, hydrated, pending, safetyBlocked, error,
-    createCurrentSession, selectSession, leaveSession, enter, exit, complete,
+    createCurrentSession, selectSession, leaveSession, enter, enterWithProtection, exit, complete,
     placePendingOrder, cancelPendingOrder, replacePendingOrderPrice,
     createProtectiveOrder, cancelProtectiveOrder, replaceProtectiveOrderPrice, recover };
 }

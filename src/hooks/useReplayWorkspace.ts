@@ -71,6 +71,12 @@ export interface ReplayWorkspaceState {
   /** Shared Initial Stop text — used only while FLAT. */
   initialStopText: string;
   setInitialStopText: (text: string) => void;
+  autoBracketEnabled: boolean;
+  setAutoBracketEnabled: (enabled: boolean) => void;
+  stopLossTicksText: string;
+  setStopLossTicksText: (text: string) => void;
+  takeProfitTicksText: string;
+  setTakeProfitTicksText: (text: string) => void;
   /** Open right-click request, or null when no context menu is showing. */
   contextRequest: ReplayWorkspaceContextRequest | null;
   openContextRequest: (request: ReplayWorkspaceContextRequest) => void;
@@ -153,6 +159,9 @@ export function useReplayWorkspace(): ReplayWorkspaceState {
   // Released panel defaults: quantity '1', stop blank (blank means "no stop").
   const [orderQuantityText, setOrderQuantityText] = useState('1');
   const [initialStopText, setInitialStopText] = useState('');
+  const [autoBracketEnabled, setAutoBracketEnabled] = useState(false);
+  const [stopLossTicksText, setStopLossTicksText] = useState('');
+  const [takeProfitTicksText, setTakeProfitTicksText] = useState('');
   // Transient: a right-click is never persisted and clears with the workspace.
   const [contextRequest, setContextRequest] = useState<ReplayWorkspaceContextRequest | null>(null);
   const openContextRequest = useCallback((request: ReplayWorkspaceContextRequest) => {
@@ -218,6 +227,8 @@ export function useReplayWorkspace(): ReplayWorkspaceState {
   // the value simply lives as long as the mounted workspace.
   return {
     orderQuantityText, setOrderQuantityText, initialStopText, setInitialStopText,
+    autoBracketEnabled, setAutoBracketEnabled,
+    stopLossTicksText, setStopLossTicksText, takeProfitTicksText, setTakeProfitTicksText,
     contextRequest, openContextRequest, closeContextRequest,
     selectBarActive, toggleSelectBar, closeSelectBar,
     focusMode, toggleFocusMode, closeFocusMode,

@@ -306,6 +306,20 @@ export function parseOrderQuantity(text: string): number | null {
   return Number.isSafeInteger(value) && value > 0 ? value : null;
 }
 
+export function parseAutoBracketTicks(
+  stopLossTicksText: string, takeProfitTicksText: string,
+): { stopLossTicks: number; takeProfitTicks: number } | null {
+  const parse = (text: string): number | null => {
+    if (!/^[0-9]+$/.test(text)) return null;
+    const value = Number(text);
+    return Number.isSafeInteger(value) && value > 0 ? value : null;
+  };
+  const stopLossTicks = parse(stopLossTicksText);
+  const takeProfitTicks = parse(takeProfitTicksText);
+  return stopLossTicks === null || takeProfitTicks === null
+    ? null : { stopLossTicks, takeProfitTicks };
+}
+
 export type ParsedInitialStop = { ok: true; price: number | null } | { ok: false };
 
 /**

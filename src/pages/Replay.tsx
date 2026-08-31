@@ -688,6 +688,9 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
             orderQuantityText={workspace.orderQuantityText}
             onOrderQuantityTextChange={workspace.setOrderQuantityText}
             initialStopText={workspace.initialStopText}
+            autoBracketEnabled={workspace.autoBracketEnabled}
+            stopLossTicksText={workspace.stopLossTicksText}
+            takeProfitTicksText={workspace.takeProfitTicksText}
             lastRevealedClose={advisoryClose}
             pendingOrder={pendingChip} cancelEnabled={pendingCancelEnabled}
             protectiveOrders={protectiveChips} />
@@ -755,6 +758,12 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
         onOrderQuantityTextChange={workspace.setOrderQuantityText}
         initialStopText={workspace.initialStopText}
         onInitialStopTextChange={workspace.setInitialStopText}
+        autoBracketEnabled={workspace.autoBracketEnabled}
+        onAutoBracketEnabledChange={workspace.setAutoBracketEnabled}
+        stopLossTicksText={workspace.stopLossTicksText}
+        onStopLossTicksTextChange={workspace.setStopLossTicksText}
+        takeProfitTicksText={workspace.takeProfitTicksText}
+        onTakeProfitTicksTextChange={workspace.setTakeProfitTicksText}
         protectiveOrders={protectiveChips} /></Card>} />
     {/* The released transport lives here now — exactly one instance of each
         control, with its released handler.
@@ -811,6 +820,9 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
       settings={settings} onUpdateSettings={onUpdateSettings} />
     {contextRequest !== null && <ReplayContextMenu request={contextRequest} sessions={sessions}
       orderQuantityText={workspace.orderQuantityText} initialStopText={workspace.initialStopText}
+      autoBracketEnabled={workspace.autoBracketEnabled}
+      stopLossTicksText={workspace.stopLossTicksText}
+      takeProfitTicksText={workspace.takeProfitTicksText}
       priceText={contextPriceText} onUseAsInitialStop={useClickedPriceAsStop}
       placementPrice={pendingPlacementPrice} placementEnabled={pendingPlacementEnabled}
       protectivePlacementTypes={protectivePlacementTypes} capturedReferencePrice={advisoryClose}

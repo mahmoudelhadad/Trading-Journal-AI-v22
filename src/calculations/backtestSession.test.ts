@@ -1,13 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
-  advanceConditionalOrderFrontier, appendBacktestAction, appendCertifiedManualExit,
+  advanceConditionalOrderFrontier, appendBacktestAction, appendCertifiedManualExit, appendMarketEntryWithProtection,
   appendPendingOrderCancelled, appendPendingOrderCreated,
   appendPendingOrderFill, appendPendingOrderReplaced, appendProtectiveOrderCancelled,
   appendProtectiveOrderCreated, appendProtectiveOrderReplaced, appendProtectiveTrigger, calculateClosedTrade, canonicalActionEqual,
-  createBacktestSession, projectBacktestSession,
+  createBacktestSession, projectBacktestSession, resolveProtectiveTriggerDecision,
   upgradeLegacyBacktestSession, upgradeLegacyBacktestSessionV2, validateBacktestAction, validateBacktestSession,
   validateExecutionFill, validateLegacyBacktestSessionV1, validateLegacyBacktestSessionV2, workingPendingOrders,
-  type CertifiedManualExit, type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
+  type CertifiedManualExit, type MarketEntryWithProtection, type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
   type ProtectiveOrderCancellation, type ProtectiveOrderCreation, type ProtectiveOrderReplacement, type ProtectiveTrigger,
 } from './backtestSession.js';
 import type { BacktestAction, BacktestEntryAction, BacktestSession } from '@apptypes/backtestSession.js';
@@ -25,6 +25,148 @@ const progress = (cursorUtcMs = T0) => ({ cursorUtcMs, displayTimeframe: '1m' as
 const session = () => createBacktestSession({
   sessionId: SESSION_ID, series: { root: 'NQ', expiryYear: 2026, expiryMonth: 9, timeframe: '1m' },
   progress: progress(), createdAt: ISO,
+});
+
+const bracketCommand = (overrides: Partial<MarketEntryWithProtection> = {}): MarketEntryWithProtection => ({
+  actionId: ENTRY_ID, tradeId: TRADE_ID,
+  stopLossProtectiveOrderId: '55000000-0000-4000-8000-000000000001',
+  takeProfitProtectiveOrderId: '55000000-0000-4000-8000-000000000002',
+  side: 'long', quantity: 2, initialStopPrice: 99,
+  fill: { decisionUtcMs: T0, sourceBarStartUtcMs: T0 - 60_000, sourceBarCloseUtcMs: T0,
+    price: 100, basis: 'revealed_1m_close' },
+  clientCreatedAt: ISO, displayTimeframe: '5m', speed: 2,
+  stopLossTicks: 4, takeProfitTicks: 8, ...overrides,
+});
+
+describe('Auto-Bracket atomic domain transform', () => {
+  it('appends one ordinary Entry and adjacent SL then TP CREATED events in one revision', () => {
+    const before = session();
+    const after = appendMarketEntryWithProtection(before, bracketCommand(), ISO);
+    expect(after.revision).toBe(before.revision + 1);
+    expect(after.actions).toHaveLength(1);
+    expect(after.actions[0]).toMatchObject({ kind: 'entry', actionId: ENTRY_ID, tradeId: TRADE_ID,
+      side: 'long', quantity: 2, initialStopPrice: 99, fill: { price: 100 } });
+    expect(after.protectionEvents).toEqual([
+      { kind: 'CREATED', protectiveOrderId: '55000000-0000-4000-8000-000000000001', tradeId: TRADE_ID,
+        eventUtcMs: T0, type: 'stop_loss', price: 99, capturedReferencePrice: 100 },
+      { kind: 'CREATED', protectiveOrderId: '55000000-0000-4000-8000-000000000002', tradeId: TRADE_ID,
+        eventUtcMs: T0, type: 'take_profit', price: 102, capturedReferencePrice: 100 },
+    ]);
+    expect(after.conditionalOrderFrontierUtcMs).toBe(T0);
+  });
+
+  it('rejects an off-tick captured fill without exposing a partial result', () => {
+    expect(() => appendMarketEntryWithProtection(session(), bracketCommand({
+      fill: { ...bracketCommand().fill, price: 100.1 },
+    }), ISO)).toThrow('invalid_action');
+  });
+
+  it('derives the exact mirrored Short bracket from the captured fill', () => {
+    const after = appendMarketEntryWithProtection(session(), bracketCommand({
+      side: 'short', initialStopPrice: 101,
+    }), ISO);
+    expect(after.protectionEvents.map((event) => event.kind === 'CREATED' && event.price))
+      .toEqual([101, 98]);
+  });
+
+  it('keeps the optional Risk Stop Anchor advisory and derives executable SL only from ticks', () => {
+    const after = appendMarketEntryWithProtection(session(), bracketCommand({ initialStopPrice: 98.5 }), ISO);
+    expect(after.actions[0]).toMatchObject({ initialStopPrice: 98.5 });
+    expect(after.protectionEvents[0]).toMatchObject({ type: 'stop_loss', price: 99 });
+  });
+
+  it.each(['NQ', 'ES'] as const)('uses canonical %s tick metadata without advisory prices', (root) => {
+    const before = createBacktestSession({
+      sessionId: SESSION_ID, series: { root, expiryYear: 2026, expiryMonth: 9, timeframe: '1m' },
+      progress: progress(), createdAt: ISO,
+    });
+    const after = appendMarketEntryWithProtection(before, bracketCommand({
+      fill: { ...bracketCommand().fill, price: 5000.25 }, initialStopPrice: null,
+      stopLossTicks: 3, takeProfitTicks: 5,
+    }), ISO);
+    expect(after.protectionEvents.map((event) => event.kind === 'CREATED' && event.price))
+      .toEqual([4999.5, 5001.5]);
+  });
+
+  it('makes Entry and both legs invisible before E and visible together at E', () => {
+    const after = appendMarketEntryWithProtection(session(), bracketCommand(), ISO);
+    expect(projectBacktestSession(after, T0 - 1).openAggregate).toBeNull();
+    expect(projectBacktestSession(after, T0).openAggregate).toMatchObject({ tradeId: TRADE_ID, remainingQuantity: 2 });
+    expect(workingProtectiveOrders(after.protectionEvents)).toHaveLength(2);
+  });
+
+  it('does not allow either CREATED-at-E leg to trigger at E', () => {
+    const after = appendMarketEntryWithProtection(session(), bracketCommand(), ISO);
+    expect(resolveProtectiveTriggerDecision(after, {
+      t: T0 - 60_000, o: 100, h: 103, l: 98, c: 100, v: 1,
+    })).toBeNull();
+  });
+
+  it('rejects invalid/missing legs, K < F, pending work, and non-Flat state atomically', () => {
+    for (const bad of [
+      bracketCommand({ stopLossTicks: 0 }), bracketCommand({ takeProfitTicks: -1 }),
+      bracketCommand({ stopLossTicks: undefined as never }), bracketCommand({ takeProfitTicks: undefined as never }),
+    ]) expect(() => appendMarketEntryWithProtection(session(), bad, ISO)).toThrow('invalid_action');
+
+    expect(() => appendMarketEntryWithProtection(
+      { ...session(), conditionalOrderFrontierUtcMs: T0 + 1 }, bracketCommand(), ISO,
+    )).toThrow('behind_frontier');
+    const pending = appendPendingOrderCreated(session(), {
+      orderId: '56000000-0000-4000-8000-000000000001', type: 'buy_limit', price: 99, quantity: 1,
+    }, progress(), ISO);
+    expect(() => appendMarketEntryWithProtection(pending, bracketCommand(), ISO)).toThrow('invalid_transition');
+    const open = appendBacktestAction(session(), entry(), progress(), ISO);
+    expect(() => appendMarketEntryWithProtection(open, bracketCommand(), ISO)).toThrow('position_open');
+  });
+
+  it('direct-folds K > F only on valid Flat no-conditional state', () => {
+    const K = T0 + 60_000;
+    const after = appendMarketEntryWithProtection(session(), bracketCommand({
+      fill: { ...bracketCommand().fill, decisionUtcMs: K, sourceBarStartUtcMs: T0, sourceBarCloseUtcMs: K },
+    }), ISO);
+    expect(after.conditionalOrderFrontierUtcMs).toBe(K);
+  });
+
+  it('feeds bracket-created legs unchanged into drag replacement and independent cancellation', () => {
+    const bracket = appendMarketEntryWithProtection(session(), bracketCommand(), ISO);
+    const moved = appendProtectiveOrderReplaced(bracket, {
+      protectiveOrderId: bracketCommand().stopLossProtectiveOrderId,
+      newProtectiveOrderId: '55000000-0000-4000-8000-000000000003',
+      price: 98.75, capturedReferencePrice: 100,
+    }, progress(), ISO);
+    expect(workingProtectiveOrders(moved.protectionEvents).map((order) => [order.type, order.price]))
+      .toEqual([['take_profit', 102], ['stop_loss', 98.75]]);
+    const cancelled = appendProtectiveOrderCancelled(moved, {
+      protectiveOrderId: bracketCommand().takeProfitProtectiveOrderId, tradeId: TRADE_ID,
+    }, progress(), ISO);
+    expect(workingProtectiveOrders(cancelled.protectionEvents)).toMatchObject([
+      { type: 'stop_loss', price: 98.75 },
+    ]);
+  });
+
+  it('lets a later SL trigger cancel the ordinary bracket sibling', () => {
+    const bracket = appendMarketEntryWithProtection(session(), bracketCommand(), ISO);
+    const bar = { t: T0, o: 100, h: 100.5, l: 98, c: 99, v: 1 };
+    const decision = resolveProtectiveTriggerDecision(bracket, bar)!;
+    const after = appendProtectiveTrigger(bracket, {
+      protectiveOrderId: bracketCommand().stopLossProtectiveOrderId,
+      expectedTradeId: TRADE_ID, expectedSide: 'long', expectedRemainingQuantity: 2,
+      expectedSiblingProtectiveOrderId: bracketCommand().takeProfitProtectiveOrderId,
+      bar, decision, actionId: '55000000-0000-4000-8000-000000000004', clientCreatedAt: ISO,
+      displayTimeframe: '1m', speed: 1,
+    }, ISO);
+    expect(after.protectionEvents.slice(-2).map((event) => event.kind)).toEqual(['FILLED', 'CANCELLED']);
+    expect(projectBacktestSession(after, Number.MAX_SAFE_INTEGER).openAggregate).toBeNull();
+  });
+
+  it('preserves bracket protection on Partial Exit and cancels both legs on Full Exit', () => {
+    const bracket = appendMarketEntryWithProtection(session(), bracketCommand(), ISO);
+    const partial = appendCertifiedManualExit(bracket, manualExit(bracket, T0, 1), ISO);
+    expect(workingProtectiveOrders(partial.protectionEvents)).toHaveLength(2);
+    const full = appendCertifiedManualExit(bracket, manualExit(bracket, T0, 2), ISO);
+    expect(workingProtectiveOrders(full.protectionEvents)).toHaveLength(0);
+    expect(full.protectionEvents.slice(-2).map((event) => event.kind)).toEqual(['CANCELLED', 'CANCELLED']);
+  });
 });
 
 const AUTO_EXIT_ID = 'a1000000-0000-4000-8000-000000000003';

@@ -76,7 +76,8 @@ function stateFor(session: BacktestSession | null, overrides: Partial<ReplaySess
     projection: session === null ? null : projectBacktestSession(session, Number.MAX_SAFE_INTEGER),
     hydrated: true, pending: false, safetyBlocked: false, error: null,
     createCurrentSession: vi.fn(async () => {}), selectSession: vi.fn(async () => {}),
-    leaveSession: vi.fn(async () => {}), enter: vi.fn(async () => {}), exit: vi.fn(async () => {}),
+    leaveSession: vi.fn(async () => {}), enter: vi.fn(async () => {}),
+    enterWithProtection: vi.fn(async () => {}), exit: vi.fn(async () => {}),
     complete: vi.fn(async () => {}), recover: vi.fn(async () => {}),
     placePendingOrder: vi.fn(async () => {}), cancelPendingOrder: vi.fn(async () => {}),
     createProtectiveOrder: vi.fn(async () => {}), cancelProtectiveOrder: vi.fn(async () => {}),
@@ -97,6 +98,9 @@ interface MenuOptions {
   placementEnabled?: boolean;
   protectivePlacementTypes?: readonly ProtectiveOrderType[];
   capturedReferencePrice?: number | null;
+  autoBracketEnabled?: boolean;
+  stopLossTicksText?: string;
+  takeProfitTicksText?: string;
   onUseAsInitialStop?: (price: number) => void;
   onGoToBar?: (barStartUtcMs: number) => void;
   onClose?: () => void;
@@ -107,6 +111,7 @@ async function render(options: MenuOptions = {}) {
     sessions = stateFor(FLAT), quantity = '1', stop = '', priceText = '20000.25',
     placementPrice = null, placementEnabled = false,
     protectivePlacementTypes = [], capturedReferencePrice = null,
+    autoBracketEnabled = false, stopLossTicksText = '', takeProfitTicksText = '',
     onUseAsInitialStop = () => {}, onGoToBar = () => {}, onClose = () => {},
   } = options;
   const request: ReplayWorkspaceContextRequest = {
@@ -119,12 +124,29 @@ async function render(options: MenuOptions = {}) {
   await act(async () => {
     root.render(<ReplayContextMenu request={request} sessions={sessions}
       orderQuantityText={quantity} initialStopText={stop} priceText={priceText}
+      autoBracketEnabled={autoBracketEnabled} stopLossTicksText={stopLossTicksText}
+      takeProfitTicksText={takeProfitTicksText}
       placementPrice={placementPrice} placementEnabled={placementEnabled}
       protectivePlacementTypes={protectivePlacementTypes} capturedReferencePrice={capturedReferencePrice}
       onUseAsInitialStop={onUseAsInitialStop} onGoToBar={onGoToBar} onClose={onClose} />);
   });
   return { container };
 }
+
+describe('Auto-Bracket context-menu consumption', () => {
+  it('omits Flat Market entries for incomplete config and uses captured-fill controller seam when valid', async () => {
+    const sessions = stateFor(FLAT);
+    const invalid = await render({ sessions, autoBracketEnabled: true, stopLossTicksText: '4' });
+    expect(item(invalid.container, 'Buy Market')).toBeUndefined();
+    expect(item(invalid.container, 'Sell Market')).toBeUndefined();
+    const valid = await render({ sessions, quantity: '2', stop: '19995', autoBracketEnabled: true,
+      stopLossTicksText: '4', takeProfitTicksText: '8', request: { price: 12345.67 } });
+    await click(item(valid.container, 'Sell Market')!);
+    expect(sessions.enterWithProtection).toHaveBeenCalledWith('short', 2, 19995, 4, 8);
+    expect(sessions.enterWithProtection).not.toHaveBeenCalledWith(expect.anything(), expect.anything(), 12345.67,
+      expect.anything(), expect.anything());
+  });
+});
 
 beforeEach(() => {
   Object.defineProperty(window, 'innerWidth', { value: 1024, configurable: true });
@@ -167,7 +189,7 @@ describe('ReplayContextMenu — item matrix', () => {
   it('offers both market entries while flat', async () => {
     const { container } = await render({ sessions: stateFor(FLAT) });
     expect(labels(container)).toEqual([
-      'Buy Market', 'Sell Market', 'Use 20000.25 as Initial Stop', 'Copy Price', 'Go To This Bar', 'Cancel',
+      'Buy Market', 'Sell Market', 'Use 20000.25 as Risk Stop Anchor', 'Copy Price', 'Go To This Bar', 'Cancel',
     ]);
   });
 
@@ -207,7 +229,7 @@ describe('ReplayContextMenu — item matrix', () => {
   it('omits the coordinate utilities when the chart resolved no price or no bar', async () => {
     const noPrice = await render({ request: { price: null }, priceText: null });
     expect(labels(noPrice.container)).not.toContain('Copy Price');
-    expect(labels(noPrice.container).some((label) => label.includes('as Initial Stop'))).toBe(false);
+    expect(labels(noPrice.container).some((label) => label.includes('as Risk Stop Anchor'))).toBe(false);
     expect(labels(noPrice.container)).toContain('Go To This Bar');
 
     const noBar = await render({ request: { barStartUtcMs: null } });
@@ -217,13 +239,13 @@ describe('ReplayContextMenu — item matrix', () => {
 
   it('offers the stop-writing item only for a flat session', async () => {
     const flat = await render({ sessions: stateFor(FLAT) });
-    expect(labels(flat.container)).toContain('Use 20000.25 as Initial Stop');
+    expect(labels(flat.container)).toContain('Use 20000.25 as Risk Stop Anchor');
 
     const open = await render({ sessions: stateFor(OPEN_LONG) });
-    expect(labels(open.container).some((label) => label.includes('as Initial Stop'))).toBe(false);
+    expect(labels(open.container).some((label) => label.includes('as Risk Stop Anchor'))).toBe(false);
 
     const none = await render({ sessions: stateFor(null) });
-    expect(labels(none.container).some((label) => label.includes('as Initial Stop'))).toBe(false);
+    expect(labels(none.container).some((label) => label.includes('as Risk Stop Anchor'))).toBe(false);
   });
 
   /*
@@ -302,7 +324,7 @@ describe('ReplayContextMenu — coordinate utilities', () => {
     const onUseAsInitialStop = vi.fn();
     const sessions = stateFor(FLAT);
     const { container } = await render({ sessions, onUseAsInitialStop, request: { price: 20000.25 } });
-    await click(item(container, 'Use 20000.25 as Initial Stop')!);
+    await click(item(container, 'Use 20000.25 as Risk Stop Anchor')!);
     expect(onUseAsInitialStop).toHaveBeenCalledWith(20000.25);
     expect(sessions.enter).not.toHaveBeenCalled();
     expect(sessions.exit).not.toHaveBeenCalled();
@@ -338,7 +360,7 @@ describe('ReplayContextMenu — coordinate utilities', () => {
     expect(writeText).toHaveBeenCalledWith('21042.63');
     expect(writeText).not.toHaveBeenCalledWith('21042.75');
 
-    await click(item(container, `Use ${String(NORMALIZED)} as Initial Stop`)!);
+    await click(item(container, `Use ${String(NORMALIZED)} as Risk Stop Anchor`)!);
     expect(stopField).toBe('21042.75');
   });
 

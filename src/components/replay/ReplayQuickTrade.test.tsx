@@ -69,7 +69,8 @@ function stateFor(session: BacktestSession | null, overrides: Partial<ReplaySess
     projection: session === null ? null : projectBacktestSession(session, Number.MAX_SAFE_INTEGER),
     hydrated: true, pending: false, safetyBlocked: false, error: null,
     createCurrentSession: vi.fn(async () => {}), selectSession: vi.fn(async () => {}),
-    leaveSession: vi.fn(async () => {}), enter: vi.fn(async () => {}), exit: vi.fn(async () => {}),
+    leaveSession: vi.fn(async () => {}), enter: vi.fn(async () => {}),
+    enterWithProtection: vi.fn(async () => {}), exit: vi.fn(async () => {}),
     complete: vi.fn(async () => {}), recover: vi.fn(async () => {}),
     placePendingOrder: vi.fn(async () => {}), cancelPendingOrder: vi.fn(async () => {}),
     createProtectiveOrder: vi.fn(async () => {}), cancelProtectiveOrder: vi.fn(async () => {}),
@@ -89,11 +90,15 @@ interface QuickProps {
   pendingOrder?: ProjectedPendingOrder | null;
   cancelEnabled?: boolean;
   protectiveOrders?: readonly ProjectedProtectiveOrder[];
+  autoBracketEnabled?: boolean;
+  stopLossTicksText?: string;
+  takeProfitTicksText?: string;
 }
 
 async function render({
   sessions, quantity = '1', stop = '', onQuantity = () => {}, close = 21042.75,
   pendingOrder = null, cancelEnabled = false, protectiveOrders = [],
+  autoBracketEnabled = false, stopLossTicksText = '', takeProfitTicksText = '',
 }: QuickProps) {
   const container = document.createElement('div');
   document.body.appendChild(container);
@@ -102,10 +107,26 @@ async function render({
   await act(async () => {
     root.render(<ReplayQuickTrade sessions={sessions} orderQuantityText={quantity}
       onOrderQuantityTextChange={onQuantity} initialStopText={stop} lastRevealedClose={close}
+      autoBracketEnabled={autoBracketEnabled} stopLossTicksText={stopLossTicksText}
+      takeProfitTicksText={takeProfitTicksText}
       pendingOrder={pendingOrder} cancelEnabled={cancelEnabled} protectiveOrders={protectiveOrders} />);
   });
   return { container };
 }
+
+describe('Auto-Bracket Quick Trade consumption', () => {
+  it('disables both Flat Market buttons for incomplete config and uses the protected seam when valid', async () => {
+    const sessions = stateFor(FLAT);
+    const invalid = await render({ sessions, autoBracketEnabled: true, stopLossTicksText: '4' });
+    expect(button(invalid.container, 'BUY MARKET')?.disabled).toBe(true);
+    expect(button(invalid.container, 'SELL MARKET')?.disabled).toBe(true);
+    const valid = await render({ sessions, quantity: '2', stop: '19995', autoBracketEnabled: true,
+      stopLossTicksText: '4', takeProfitTicksText: '8' });
+    await click(button(valid.container, 'BUY MARKET')!);
+    expect(sessions.enterWithProtection).toHaveBeenCalledWith('long', 2, 19995, 4, 8);
+    expect(sessions.enter).not.toHaveBeenCalled();
+  });
+});
 
 afterEach(async () => {
   while (roots.length > 0) {
@@ -297,6 +318,9 @@ describe('Replay trading surfaces — cross-surface argument consistency', () =>
     await act(async () => {
       root.render(<ReplayTradingPanel sessions={sessions} orderQuantityText={quantity}
         onOrderQuantityTextChange={() => {}} initialStopText={stop} onInitialStopTextChange={() => {}}
+        autoBracketEnabled={false} onAutoBracketEnabledChange={() => {}}
+        stopLossTicksText="" onStopLossTicksTextChange={() => {}}
+        takeProfitTicksText="" onTakeProfitTicksTextChange={() => {}}
         protectiveOrders={[]} />);
     });
     return container;

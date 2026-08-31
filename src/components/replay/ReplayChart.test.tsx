@@ -484,7 +484,7 @@ describe('ReplayChart — B2d Phase 3 price-line reconciliation', () => {
     const view = await render({ overlay: overlayOf([], basisAndStop(4810, 4790)) });
     expect(chartMocks.createPriceLine).toHaveBeenCalledTimes(2);
     expect(chartMocks.createPriceLine.mock.calls[1][0]).toMatchObject({
-      price: 4790, title: 'STOP', axisLabelVisible: true, lineStyle: 2, color: SHORT,
+      price: 4790, title: 'RISK ANCHOR', axisLabelVisible: true, lineStyle: 2, color: SHORT,
     });
 
     await view.rerender({ overlay: overlayOf([], basisAndStop(4810, 4795)) });
@@ -518,7 +518,7 @@ describe('ReplayChart — B2d Phase 3 price-line reconciliation', () => {
     const view = await render({ overlay: overlayOf(markers, basisAndStop(4810, 4790)) });
     await view.rerender({ overlay: overlayOf(markers) });
     expect(chartMocks.removePriceLine).toHaveBeenCalledTimes(2);
-    expect(chartMocks.removePriceLine.mock.calls.map((call) => call[0].title)).toEqual(['AVG', 'STOP']);
+    expect(chartMocks.removePriceLine.mock.calls.map((call) => call[0].title)).toEqual(['AVG', 'RISK ANCHOR']);
     // Historical markers survive a Final Exit; only the live lines disappear.
     expect(lastMarkerArray()).toHaveLength(2);
   });
@@ -559,7 +559,7 @@ describe('ReplayChart — B2d Phase 3 overlay eligibility reconciliation', () =>
     expect(chartMocks.setMarkers).toHaveBeenLastCalledWith([expect.objectContaining({ id: 'b1' })]);
     expect(chartMocks.createPriceLine).toHaveBeenCalledTimes(4);          // fresh pair, no stale primitive
     expect(chartMocks.createPriceLine.mock.calls[2][0]).toMatchObject({ price: 5200, title: 'AVG' });
-    expect(chartMocks.createPriceLine.mock.calls[3][0]).toMatchObject({ price: 5250, title: 'STOP' });
+    expect(chartMocks.createPriceLine.mock.calls[3][0]).toMatchObject({ price: 5250, title: 'RISK ANCHOR' });
     expect(chartMocks.createSeriesMarkers).toHaveBeenCalledTimes(1);
     expect(chartMocks.createChart).toHaveBeenCalledTimes(1);
   });

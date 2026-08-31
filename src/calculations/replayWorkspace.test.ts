@@ -35,6 +35,17 @@ import {
   visibleWorkingProtectiveOrders, isValidProtectiveReplacementPrice,
   type NavHistory, type TradingMutationState, type WorkspaceNavState,
 } from './replayWorkspace.js';
+
+import { parseAutoBracketTicks } from './replayWorkspace.js';
+
+describe('Auto-Bracket shared configuration parsing', () => {
+  it('requires both positive whole safe-integer tick offsets', () => {
+    expect(parseAutoBracketTicks('4', '8')).toEqual({ stopLossTicks: 4, takeProfitTicks: 8 });
+    for (const pair of [['', '8'], ['4', ''], ['0', '8'], ['4', '-1'], ['1.5', '8'], ['4', 'x']]) {
+      expect(parseAutoBracketTicks(pair[0], pair[1])).toBeNull();
+    }
+  });
+});
 import {
   advanceConditionalOrderFrontier, appendBacktestAction, appendPendingOrderCancelled,
   appendPendingOrderCreated, appendProtectiveOrderCancelled, appendProtectiveOrderCreated,

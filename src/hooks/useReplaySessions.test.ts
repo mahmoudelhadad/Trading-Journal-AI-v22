@@ -1,8 +1,168 @@
 import React, { act, useSyncExternalStore } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import replaySessionsSource from './useReplaySessions.ts?raw';
+
+describe('Auto-Bracket controller seam', () => {
+  it('provides a distinct protected-entry controller and atomic repository call', () => {
+    expect(replaySessionsSource).toMatch(/enterWithProtection\s*=\s*useCallback/);
+    expect(replaySessionsSource).toMatch(/repository\.enterMarketWithProtection/);
+  });
+});
+
+describe('Auto-Bracket protected-entry controller', () => {
+  it('publishes one complete Entry + SL + TP result through only the dedicated command', async () => {
+    const h = await mountController();
+    await act(async () => { await h.state().selectSession(SID); });
+    await act(async () => { await h.state().enterWithProtection('long', 2, null, 4, 8); });
+    const active = h.state().activeSession!;
+    expect(active.actions).toHaveLength(1);
+    expect(active.protectionEvents.map((event) => event.kind)).toEqual(['CREATED', 'CREATED']);
+    expect(h.repository.protectedEntryCalls).toHaveLength(1);
+    expect(h.repository.appendCalls).toHaveLength(0);
+    expect(h.repository.protectiveCreateCalls).toHaveLength(0);
+    await h.unmount();
+  });
+
+  it('reuses all immutable identities and captured fill across a stale retry', async () => {
+    const h = await mountController();
+    await act(async () => { await h.state().selectSession(SID); });
+    h.repository.protectedEntryQueue.push(Promise.resolve({
+      ok: false, code: 'stale_revision', message: 'stale_revision',
+    }));
+    const ids = [
+      'd1000000-0000-4000-8000-000000000001', 'd1000000-0000-4000-8000-000000000002',
+      'd1000000-0000-4000-8000-000000000003', 'd1000000-0000-4000-8000-000000000004',
+    ] as const;
+    const uuid = vi.spyOn(globalThis.crypto, 'randomUUID');
+    ids.forEach((id) => uuid.mockReturnValueOnce(id));
+    await act(async () => { await h.state().enterWithProtection('short', 1, null, 3, 5); });
+    expect(h.repository.protectedEntryCalls).toHaveLength(2);
+    expect(h.repository.protectedEntryCalls[1].command).toEqual(h.repository.protectedEntryCalls[0].command);
+    expect(h.repository.protectedEntryCalls[0].command.fill.price).toBe(100);
+    expect(uuid).toHaveBeenCalledTimes(4);
+    uuid.mockRestore();
+    await h.unmount();
+  });
+
+  it('derives protection from the atomic execution capture, not an advisory chart quote', async () => {
+    const h = await mountController();
+    await act(async () => { await h.state().selectSession(SID); });
+    h.runtime.fillPrice = 101;
+    h.runtime.snapshot = { ...h.runtime.snapshot,
+      bars: [{ t: T0 - 60_000, o: 125, h: 125, l: 125, c: 125, v: 1 }] };
+    await act(async () => { await h.state().enterWithProtection('long', 1, null, 4, 8); });
+    expect(h.repository.protectedEntryCalls[0].command.fill.price).toBe(101);
+    expect(h.state().activeSession?.protectionEvents).toMatchObject([
+      { price: 100, capturedReferencePrice: 101 },
+      { price: 103, capturedReferencePrice: 101 },
+    ]);
+    await h.unmount();
+  });
+
+  it('fresh durable Open truth defeats a stale local Flat render before identities are minted', async () => {
+    const h = await mountController();
+    await act(async () => { await h.state().selectSession(SID); });
+    h.repository.replace(appendBacktestAction(session(), action(), {
+      cursorUtcMs: T0, displayTimeframe: '1m', speed: 1,
+    }, ISO));
+    const uuid = vi.spyOn(globalThis.crypto, 'randomUUID');
+    await act(async () => { await h.state().enterWithProtection('long', 1, null, 4, 8); });
+    expect(h.repository.protectedEntryCalls).toHaveLength(0);
+    expect(uuid).not.toHaveBeenCalled();
+    expect(h.state().projection?.openAggregate).not.toBeNull();
+    uuid.mockRestore();
+    await h.unmount();
+  });
+
+  it('keeps the visible session Flat while the atomic repository result is pending', async () => {
+    const h = await mountController();
+    await act(async () => { await h.state().selectSession(SID); });
+    let resolve!: (result: BacktestProtectedEntryResult) => void;
+    h.repository.protectedEntryQueue.push(new Promise((done) => { resolve = done; }));
+    let operation!: Promise<void>;
+    await act(async () => {
+      operation = h.state().enterWithProtection('long', 1, null, 4, 8);
+      await Promise.resolve(); await Promise.resolve();
+    });
+    expect(h.state().pending).toBe(true);
+    expect(h.state().projection?.openAggregate).toBeNull();
+    expect(h.state().activeSession?.protectionEvents).toEqual([]);
+    const frozen = h.repository.protectedEntryCalls[0].command;
+    const complete = appendMarketEntryWithProtection(session(), frozen, frozen.clientCreatedAt);
+    await act(async () => { resolve({ ok: true, value: complete }); await operation; });
+    expect(h.state().projection?.openAggregate).not.toBeNull();
+    expect(h.state().activeSession?.protectionEvents).toHaveLength(2);
+    await h.unmount();
+  });
+
+  it('recovers an ambiguous landed write with the exact same command', async () => {
+    const h = await mountController();
+    await act(async () => { await h.state().selectSession(SID); });
+    let first = true;
+    h.repository.protectedEntryHook = (command) => {
+      if (!first) return; first = false;
+      h.repository.replace(appendMarketEntryWithProtection(session(), command, command.clientCreatedAt));
+    };
+    h.repository.protectedEntryQueue.push(Promise.resolve({
+      ok: false, code: 'outcome_unknown', message: 'outcome_unknown',
+    }));
+    await act(async () => { await h.state().enterWithProtection('long', 1, null, 4, 8); });
+    expect(h.repository.protectedEntryCalls).toHaveLength(2);
+    expect(h.repository.protectedEntryCalls[1].command).toEqual(h.repository.protectedEntryCalls[0].command);
+    expect(h.state().activeSession).toMatchObject({ revision: 2,
+      actions: [{ kind: 'entry' }], protectionEvents: [{ kind: 'CREATED' }, { kind: 'CREATED' }] });
+    await h.unmount();
+  });
+
+  it('adopts a competing Flat-entry winner and never retries the compound command as Scale-In', async () => {
+    const h = await mountController();
+    await act(async () => { await h.state().selectSession(SID); });
+    let first = true;
+    h.repository.protectedEntryHook = () => {
+      if (!first) return; first = false;
+      h.repository.replace(appendBacktestAction(session(), action(), {
+        cursorUtcMs: T0, displayTimeframe: '1m', speed: 1,
+      }, ISO));
+    };
+    h.repository.protectedEntryQueue.push(Promise.resolve({
+      ok: false, code: 'stale_revision', message: 'stale_revision',
+    }));
+    await act(async () => { await h.state().enterWithProtection('long', 1, null, 4, 8); });
+    expect(h.repository.protectedEntryCalls).toHaveLength(1);
+    expect(h.state().activeSession?.actions).toHaveLength(1);
+    expect(h.state().activeSession?.protectionEvents).toEqual([]);
+    await h.unmount();
+  });
+
+  it('does not acquire or submit the compound command for protected Scale-In', async () => {
+    const initial = protectedSession();
+    const h = await mountController([initial], new RepositoryStub([initial]));
+    await act(async () => { await h.state().selectSession(SID); });
+    await act(async () => { await h.state().enterWithProtection('long', 1, null, 4, 8); });
+    expect(h.runtime.executionCaptures).toBe(0);
+    expect(h.repository.protectedEntryCalls).toHaveLength(0);
+    await h.unmount();
+  });
+
+  it('suppresses a complete result after owner generation changes', async () => {
+    const h = await mountController();
+    await act(async () => { await h.state().selectSession(SID); });
+    let resolve!: (result: BacktestProtectedEntryResult) => void;
+    h.repository.protectedEntryQueue.push(new Promise((done) => { resolve = done; }));
+    let operation!: Promise<void>;
+    await act(async () => { operation = h.state().enterWithProtection('long', 1, null, 4, 8);
+      await Promise.resolve(); await Promise.resolve(); });
+    const command = h.repository.protectedEntryCalls[0].command;
+    await h.render(OWNER_B, new RepositoryStub([session()]));
+    const complete = appendMarketEntryWithProtection(session(), command, command.clientCreatedAt);
+    await act(async () => { resolve({ ok: true, value: complete }); await operation; });
+    expect(h.state().activeSession).toBeNull();
+    await h.unmount();
+  });
+});
 import {
-  advanceConditionalOrderFrontier, appendBacktestAction, appendCertifiedManualExit, appendPendingOrderCancelled, appendPendingOrderCreated,
+  advanceConditionalOrderFrontier, appendBacktestAction, appendCertifiedManualExit, appendMarketEntryWithProtection, appendPendingOrderCancelled, appendPendingOrderCreated,
   appendPendingOrderFill, appendPendingOrderReplaced, appendProtectiveOrderCreated,
   appendProtectiveOrderReplaced, appendProtectiveTrigger,
   appendProtectiveOrderCancelled,
@@ -10,7 +170,7 @@ import {
   projectBacktestSession, sameSessionSeries,
   validateBacktestSession,
   workingPendingOrders,
-  type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
+  type MarketEntryWithProtection, type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
   type ProtectiveOrderCancellation, type ProtectiveOrderCreation, type ProtectiveOrderReplacement, type ProtectiveTrigger,
 } from '@calculations/backtestSession.js';
 import { submitReplayEntryIntent } from '@components/replay/ReplayTradingPanel.js';
@@ -29,6 +189,7 @@ import {
   type BacktestPendingPlaceResult, type BacktestPendingReplaceResult,
   type BacktestProtectiveOrderCommands, type BacktestProtectiveOrderResult, type BacktestProtectiveTriggerResult,
   type BacktestCertifiedManualExitCommands, type BacktestCertifiedManualExitResult,
+  type BacktestProtectedEntryCommands, type BacktestProtectedEntryResult,
   type BacktestSessionRepository, type BacktestRepositoryResult, type CertifiedManualExitRequest,
 } from '@services/backtestSessionRepository.js';
 import * as protectiveOrderResolver from '@services/protectiveOrderResolver.js';
@@ -135,6 +296,17 @@ function protectedSession(
   }, { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, ISO), entered);
 }
 
+function autoBracketSession(side: 'long' | 'short' = 'long'): BacktestSession {
+  return appendMarketEntryWithProtection(session(), {
+    actionId: AID, tradeId: TID, stopLossProtectiveOrderId: STOP_ID, takeProfitProtectiveOrderId: TAKE_ID,
+    side, quantity: 1, initialStopPrice: null,
+    fill: { decisionUtcMs: T0, sourceBarStartUtcMs: T0 - 60_000, sourceBarCloseUtcMs: T0,
+      price: 100, basis: 'revealed_1m_close' },
+    clientCreatedAt: ISO, displayTimeframe: '1m', speed: 1,
+    stopLossTicks: 4, takeProfitTicks: 4,
+  }, ISO);
+}
+
 function protectiveTriggerBar(
   side: 'long' | 'short', type: 'stop_loss' | 'take_profit', gap = false, startUtcMs = T0,
 ): HistoricalBar {
@@ -213,7 +385,7 @@ function barReader(bars: HistoricalBar[], failReads = false): RecordingReader {
 }
 
 class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderCommands, BacktestProtectiveOrderCommands,
-  BacktestCertifiedManualExitCommands {
+  BacktestCertifiedManualExitCommands, BacktestProtectedEntryCommands {
   sessions: BacktestSession[];
   listCalls = 0;
   createCalls: BacktestSession[] = [];
@@ -273,6 +445,9 @@ class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderC
   certifiedExitRawCommands: CertifiedManualExitRequest[] = [];
   certifiedExitQueue: Array<Promise<BacktestCertifiedManualExitResult>> = [];
   certifiedExitHook: ((command: CertifiedManualExitRequest) => void) | undefined = undefined;
+  protectedEntryCalls: Array<{ expectedRevision: number; command: MarketEntryWithProtection }> = [];
+  protectedEntryQueue: Array<Promise<BacktestProtectedEntryResult>> = [];
+  protectedEntryHook: ((command: MarketEntryWithProtection) => void) | undefined = undefined;
 
   constructor(sessions: BacktestSession[]) { this.sessions = clone(sessions); }
 
@@ -322,6 +497,34 @@ class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderC
       return { ok: false as const, code, message: code };
     }
     this.replace(next); return { ok: true as const, value: clone(next) };
+  }
+
+  async enterMarketWithProtection(
+    sessionId: string, expectedRevision: number, expectedSeries: BacktestSession['series'],
+    command: MarketEntryWithProtection, updatedAt: string,
+  ): Promise<BacktestProtectedEntryResult> {
+    this.protectedEntryCalls.push({ expectedRevision, command: clone(command) });
+    this.protectedEntryHook?.(command);
+    const queued = this.protectedEntryQueue.shift(); if (queued) return queued;
+    const current = this.sessions.find((item) => item.sessionId === sessionId)!;
+    if (current.actions.some((candidate) => candidate.actionId === command.actionId)) {
+      return { ok: true, value: clone(current), idempotent: true };
+    }
+    if (!sameSessionSeries(current.series, expectedSeries)) {
+      return { ok: false, code: 'invalid_session', message: 'invalid_session' };
+    }
+    if (current.revision !== expectedRevision) {
+      return { ok: false, code: 'stale_revision', message: 'stale_revision' };
+    }
+    let next: BacktestSession;
+    try { next = appendMarketEntryWithProtection(current, command, updatedAt); }
+    catch (error) {
+      const message = error instanceof Error ? error.message : 'invalid_action';
+      const code = message === 'position_open' || message === 'behind_frontier'
+        ? message : 'invalid_action';
+      return { ok: false, code, message: code };
+    }
+    this.replace(next); return { ok: true, value: clone(next) };
   }
 
   async completeSession(sessionId: string, expectedRevision: number, progress: SessionProgress, updatedAt: string) {
@@ -729,7 +932,7 @@ async function mountController(
 
 /** The full port the controller now depends on: the released commands plus the pending-order ones. */
 type SessionRepositoryPort = BacktestSessionRepository & BacktestPendingOrderCommands & BacktestProtectiveOrderCommands
-  & BacktestCertifiedManualExitCommands;
+  & BacktestCertifiedManualExitCommands & BacktestProtectedEntryCommands;
 
 interface ProductionMountedHarness<T extends SessionRepositoryPort = RepositoryStub> {
   repository: T;
@@ -3516,6 +3719,42 @@ describe('B2e-f3b-b — unified conditional forward orchestration', () => {
       await h.unmount();
     });
   }
+
+  for (const movement of ['step', 'play', 'goto'] as const) {
+    it(`${movement} triggers an Auto-Bracket SL through the unchanged shared resolver`, async () => {
+      const initial = autoBracketSession();
+      const repository = new RepositoryStub([initial]);
+      const bars = [
+        protectiveTriggerBar('long', 'stop_loss'),
+        { t: T0 + 60_000, o: 100, h: 100, l: 100, c: 100, v: 1 },
+        { t: T0 + 120_000, o: 100, h: 100, l: 100, c: 100, v: 1 },
+      ];
+      const h = await mountProductionController(initial, repository, undefined, barReader(bars));
+      await h.select();
+      if (movement === 'step') await act(async () => h.runtime.stepForward());
+      else if (movement === 'goto') await act(async () => h.runtime.goTo(T0 + 120_000));
+      else await h.playFrame(120_000);
+      expect(repository.sessions[0].protectionEvents.slice(-2).map((event) => event.kind))
+        .toEqual(['FILLED', 'CANCELLED']);
+      expect(repository.sessions[0].cursorUtcMs).toBe(TRIGGER_UTC_MS);
+      await h.unmount();
+    });
+  }
+
+
+  it('Step triggers an Auto-Bracket Take Profit and cancels its SL sibling', async () => {
+    const initial = autoBracketSession();
+    const repository = new RepositoryStub([initial]);
+    const bars = [protectiveTriggerBar('long', 'take_profit')];
+    const h = await mountProductionController(initial, repository, undefined, barReader(bars));
+    await h.select();
+    await act(async () => h.runtime.stepForward());
+    expect(repository.sessions[0].protectionEvents.slice(-2)).toMatchObject([
+      { kind: 'FILLED', protectiveOrderId: TAKE_ID },
+      { kind: 'CANCELLED', protectiveOrderId: STOP_ID },
+    ]);
+    await h.unmount();
+  });
 });
 
 describe('B2e-c3 — fresh repository authority', () => {

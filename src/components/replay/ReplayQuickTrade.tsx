@@ -3,12 +3,12 @@ import { Button } from '@components/ui/Button.js';
 import { Input } from '@components/ui/Input.js';
 import {
   isPendingOrderBlockingMarketAction, isProtectiveOrderBlockingScaleIn,
-  isTradingMutationDisabled, parseEntryIntent, parseOrderQuantity,
+  isTradingMutationDisabled, parseAutoBracketTicks, parseEntryIntent, parseOrderQuantity,
 } from '@calculations/replayWorkspace.js';
 import { pendingOrderSide } from '@calculations/pendingOrder.js';
 import {
   submitReplayCancelPendingOrderIntent, submitReplayCancelProtectiveOrderIntent,
-  submitReplayEntryIntent, submitReplayExitAllIntent,
+  submitReplayEntryIntent, submitReplayExitAllIntent, submitReplayProtectedEntryIntent,
 } from './ReplayTradingPanel.js';
 import { COLORS as C } from '@constants/lists.js';
 import type { ProjectedPendingOrder } from '@apptypes/pendingOrder.js';
@@ -52,6 +52,9 @@ export interface ReplayQuickTradeProps {
   onOrderQuantityTextChange: (text: string) => void;
   /** Shared workspace Initial Stop text. Read-only here; FLAT entries only. */
   initialStopText: string;
+  autoBracketEnabled?: boolean;
+  stopLossTicksText?: string;
+  takeProfitTicksText?: string;
   /** Advisory close of the newest rendered bar, or null when nothing is rendered. */
   lastRevealedClose: number | null;
   /**
@@ -89,6 +92,7 @@ const BOX: CSSProperties = {
 
 export function ReplayQuickTrade({
   sessions, orderQuantityText, onOrderQuantityTextChange, initialStopText, lastRevealedClose,
+  autoBracketEnabled = false, stopLossTicksText = '', takeProfitTicksText = '',
   pendingOrder = null, cancelEnabled = false, protectiveOrders = [],
 }: ReplayQuickTradeProps) {
   const open = sessions.projection?.openAggregate ?? null;
@@ -98,6 +102,8 @@ export function ReplayQuickTrade({
   const pendingBlocks = isPendingOrderBlockingMarketAction(sessions.activeSession);
   const protectionBlocksScaleIn = isProtectiveOrderBlockingScaleIn(sessions.activeSession);
   const entryIntent = parseEntryIntent(orderQuantityText, initialStopText);
+  const bracketTicks = parseAutoBracketTicks(stopLossTicksText, takeProfitTicksText);
+  const protectedEntryUnavailable = autoBracketEnabled && bracketTicks === null;
   const scaleQuantity = parseOrderQuantity(orderQuantityText);
 
   return <div style={BOX} aria-label="Chart quick trade" data-replay-quick-trade="">
@@ -106,10 +112,16 @@ export function ReplayQuickTrade({
 
     {open === null
       ? <>
-        <Button size="sm" variant="success" disabled={mutationDisabled || pendingBlocks || entryIntent === null}
-          onClick={() => { if (entryIntent !== null) void submitReplayEntryIntent(sessions, 'long', entryIntent.quantity, entryIntent.initialStopPrice); }}>BUY MARKET</Button>
-        <Button size="sm" variant="danger" disabled={mutationDisabled || pendingBlocks || entryIntent === null}
-          onClick={() => { if (entryIntent !== null) void submitReplayEntryIntent(sessions, 'short', entryIntent.quantity, entryIntent.initialStopPrice); }}>SELL MARKET</Button>
+        <Button size="sm" variant="success" disabled={mutationDisabled || pendingBlocks || entryIntent === null || protectedEntryUnavailable}
+          onClick={() => { if (entryIntent === null) return; if (autoBracketEnabled) {
+            if (bracketTicks !== null) void submitReplayProtectedEntryIntent(sessions, 'long', entryIntent.quantity,
+              entryIntent.initialStopPrice, bracketTicks.stopLossTicks, bracketTicks.takeProfitTicks);
+          } else void submitReplayEntryIntent(sessions, 'long', entryIntent.quantity, entryIntent.initialStopPrice); }}>BUY MARKET</Button>
+        <Button size="sm" variant="danger" disabled={mutationDisabled || pendingBlocks || entryIntent === null || protectedEntryUnavailable}
+          onClick={() => { if (entryIntent === null) return; if (autoBracketEnabled) {
+            if (bracketTicks !== null) void submitReplayProtectedEntryIntent(sessions, 'short', entryIntent.quantity,
+              entryIntent.initialStopPrice, bracketTicks.stopLossTicks, bracketTicks.takeProfitTicks);
+          } else void submitReplayEntryIntent(sessions, 'short', entryIntent.quantity, entryIntent.initialStopPrice); }}>SELL MARKET</Button>
       </>
       : <>
         <Button size="sm" variant={open.side === 'long' ? 'success' : 'danger'}

@@ -4,7 +4,7 @@ import { Input } from '@components/ui/Input.js';
 import { Select } from '@components/ui/Select.js';
 import {
   isPendingOrderBlockingMarketAction, isProtectiveOrderBlockingScaleIn,
-  isTradingMutationDisabled, parseEntryIntent, parseOrderQuantity,
+  isTradingMutationDisabled, parseAutoBracketTicks, parseEntryIntent, parseOrderQuantity,
 } from '@calculations/replayWorkspace.js';
 import { COLORS as C } from '@constants/lists.js';
 import type { PendingOrderType } from '@apptypes/pendingOrder.js';
@@ -26,6 +26,15 @@ export function submitReplayEntryIntent(
   initialStopPrice: number | null,
 ): Promise<void> {
   return sessions.enter(side, quantity, initialStopPrice);
+}
+
+export function submitReplayProtectedEntryIntent(
+  sessions: ReplaySessionsState, side: 'long' | 'short', quantity: number,
+  initialStopPrice: number | null, stopLossTicks: number, takeProfitTicks: number,
+): Promise<void> {
+  return sessions.enterWithProtection(
+    side, quantity, initialStopPrice, stopLossTicks, takeProfitTicks,
+  );
 }
 
 /**
@@ -85,11 +94,19 @@ export interface ReplayTradingPanelProps {
    */
   initialStopText: string;
   onInitialStopTextChange: (text: string) => void;
+  autoBracketEnabled: boolean;
+  onAutoBracketEnabledChange: (enabled: boolean) => void;
+  stopLossTicksText: string;
+  onStopLossTicksTextChange: (text: string) => void;
+  takeProfitTicksText: string;
+  onTakeProfitTicksTextChange: (text: string) => void;
   protectiveOrders: readonly ProjectedProtectiveOrder[];
 }
 
 export function ReplayTradingPanel({
   sessions, orderQuantityText, onOrderQuantityTextChange, initialStopText, onInitialStopTextChange,
+  autoBracketEnabled, onAutoBracketEnabledChange,
+  stopLossTicksText, onStopLossTicksTextChange, takeProfitTicksText, onTakeProfitTicksTextChange,
   protectiveOrders,
 }: ReplayTradingPanelProps) {
   // Partial-exit quantity stays panel-local: reducing a position is a different
@@ -119,7 +136,9 @@ export function ReplayTradingPanel({
   // unchanged from the released panel.
   const orderQuantity = parseOrderQuantity(orderQuantityText);
   const entryIntent = parseEntryIntent(orderQuantityText, initialStopText);
+  const bracketTicks = parseAutoBracketTicks(stopLossTicksText, takeProfitTicksText);
   const validEntry = entryIntent !== null;
+  const configuredEntryValid = validEntry && (!autoBracketEnabled || bracketTicks !== null);
   const exitQuantity = parseOrderQuantity(exitText);
   const validExit = open !== null && exitQuantity !== null && exitQuantity <= open.remainingQuantity;
 
@@ -130,7 +149,7 @@ export function ReplayTradingPanel({
     ['Remaining', String(open.remainingQuantity)],
     ['Avg Entry', String(open.weightedAverageEntryPrice)],
     ['Realized P/L', money(open.realizedGrossPL)],
-    ['Risk Stop Anchor', open.initialStopPrice === null ? 'No stop anchor' : String(open.initialStopPrice)],
+    ['Risk Stop Anchor (analytics)', open.initialStopPrice === null ? 'No stop anchor' : String(open.initialStopPrice)],
     ...(open.anchoredRisk === null ? [] : [['Anchored Risk', money(open.anchoredRisk)] as [string, string]]),
   ];
 
@@ -159,11 +178,23 @@ export function ReplayTradingPanel({
       {open === null
         ? <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'end' }}>
           <label style={{ color: C.dim, fontSize: 10 }}>Whole contracts<Input type="number" min={1} step={1} width={110} value={orderQuantityText} onChange={onOrderQuantityTextChange} disabled={mutationDisabled} /></label>
-          <label style={{ color: C.dim, fontSize: 10 }}>Initial stop (optional)<Input type="number" step="0.25" width={140} value={initialStopText} onChange={onInitialStopTextChange} disabled={mutationDisabled} /></label>
-          <Button variant="success" disabled={mutationDisabled || pendingBlocks || !validEntry}
-            onClick={() => { if (entryIntent !== null) void submitReplayEntryIntent(sessions, 'long', entryIntent.quantity, entryIntent.initialStopPrice); }}>Long</Button>
-          <Button variant="danger" disabled={mutationDisabled || pendingBlocks || !validEntry}
-            onClick={() => { if (entryIntent !== null) void submitReplayEntryIntent(sessions, 'short', entryIntent.quantity, entryIntent.initialStopPrice); }}>Short</Button>
+          <label style={{ color: C.dim, fontSize: 10 }}>Risk Stop Anchor (analytics, optional)<Input type="number" step="0.25" width={160} value={initialStopText} onChange={onInitialStopTextChange} disabled={mutationDisabled} /></label>
+          <label style={{ color: C.dim, fontSize: 10 }}><input type="checkbox" checked={autoBracketEnabled}
+            onChange={(event) => onAutoBracketEnabledChange(event.target.checked)} disabled={mutationDisabled} /> Auto-Bracket</label>
+          <label style={{ color: C.dim, fontSize: 10 }}>Stop Loss ticks<Input type="number" min={1} step={1} width={100}
+            value={stopLossTicksText} onChange={onStopLossTicksTextChange} disabled={mutationDisabled || !autoBracketEnabled} /></label>
+          <label style={{ color: C.dim, fontSize: 10 }}>Take Profit ticks<Input type="number" min={1} step={1} width={100}
+            value={takeProfitTicksText} onChange={onTakeProfitTicksTextChange} disabled={mutationDisabled || !autoBracketEnabled} /></label>
+          <Button variant="success" disabled={mutationDisabled || pendingBlocks || !configuredEntryValid}
+            onClick={() => { if (entryIntent === null) return; if (autoBracketEnabled) {
+              if (bracketTicks !== null) void submitReplayProtectedEntryIntent(sessions, 'long', entryIntent.quantity,
+                entryIntent.initialStopPrice, bracketTicks.stopLossTicks, bracketTicks.takeProfitTicks);
+            } else void submitReplayEntryIntent(sessions, 'long', entryIntent.quantity, entryIntent.initialStopPrice); }}>Long</Button>
+          <Button variant="danger" disabled={mutationDisabled || pendingBlocks || !configuredEntryValid}
+            onClick={() => { if (entryIntent === null) return; if (autoBracketEnabled) {
+              if (bracketTicks !== null) void submitReplayProtectedEntryIntent(sessions, 'short', entryIntent.quantity,
+                entryIntent.initialStopPrice, bracketTicks.stopLossTicks, bracketTicks.takeProfitTicks);
+            } else void submitReplayEntryIntent(sessions, 'short', entryIntent.quantity, entryIntent.initialStopPrice); }}>Short</Button>
           <Button disabled={mutationDisabled || pendingBlocks} onClick={() => void sessions.complete()}>Complete Session</Button>
         </div>
         : <>

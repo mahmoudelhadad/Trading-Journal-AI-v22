@@ -127,7 +127,7 @@ const BASIS_STYLE: PriceLineStyle = {
 };
 
 const STOP_STYLE: PriceLineStyle = {
-  title: 'STOP', color: PALETTE.short, lineWidth: 1,
+  title: 'RISK ANCHOR', color: PALETTE.short, lineWidth: 1,
   lineStyle: LineStyle.Dashed, lineVisible: true, axisLabelVisible: true,
 };
 

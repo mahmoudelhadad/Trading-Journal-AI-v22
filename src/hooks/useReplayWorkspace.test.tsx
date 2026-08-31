@@ -143,6 +143,18 @@ describe('useReplayWorkspace — Phase-6A state', () => {
 });
 
 describe('useReplayWorkspace — independence of the workspace surfaces', () => {
+  it('owns ephemeral Auto-Bracket configuration with disabled and blank remount defaults', async () => {
+    const first = await mountHook();
+    expect(first.latest()).toMatchObject({ autoBracketEnabled: false, stopLossTicksText: '', takeProfitTicksText: '' });
+    await first.run((state) => state.setAutoBracketEnabled(true));
+    await first.run((state) => state.setStopLossTicksText('4'));
+    await first.run((state) => state.setTakeProfitTicksText('8'));
+    expect(first.latest()).toMatchObject({ autoBracketEnabled: true, stopLossTicksText: '4', takeProfitTicksText: '8' });
+    const remounted = await mountHook();
+    expect(remounted.latest()).toMatchObject({
+      autoBracketEnabled: false, stopLossTicksText: '', takeProfitTicksText: '',
+    });
+  });
   it('never lets a workstation control disturb the shared order inputs', async () => {
     const hook = await mountHook();
     await hook.run((state) => state.setOrderQuantityText('4'));

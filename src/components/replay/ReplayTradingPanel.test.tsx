@@ -7,7 +7,7 @@ import {
   appendProtectiveOrderCreated,
   createBacktestSession, projectBacktestSession,
 } from '@calculations/backtestSession.js';
-import { ReplayTradingPanel, type ReplayTradingPanelProps } from './ReplayTradingPanel.js';
+import { ReplayTradingPanel, submitReplayProtectedEntryIntent, type ReplayTradingPanelProps } from './ReplayTradingPanel.js';
 import { useReplayWorkspace } from '@hooks/useReplayWorkspace.js';
 import { parseEntryIntent } from '@calculations/replayWorkspace.js';
 import type { BacktestAction, BacktestSession } from '@apptypes/backtestSession.js';
@@ -24,6 +24,23 @@ type IsRequiredKey<T, K extends keyof T> = T extends Record<K, T[K]> ? true : fa
 const baseSession = () => createBacktestSession({
   sessionId: SID, series: { root: 'NQ', expiryYear: 2026, expiryMonth: 9, timeframe: '1m' },
   progress: { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, createdAt: ISO,
+});
+
+describe('Auto-Bracket detailed-panel configuration', () => {
+  it('owns editing controls, disables Flat Entry until both legs are valid, then submits atomically', async () => {
+    const sessions = stateFor(FLAT);
+    const { container } = await render(sessions);
+    const toggle = labelledInput(container, 'Auto-Bracket')!;
+    await click(toggle);
+    expect(button(container, 'Long')?.disabled).toBe(true);
+    await typeInto(labelledInput(container, 'Stop Loss ticks')!, '4');
+    expect(button(container, 'Long')?.disabled).toBe(true);
+    await typeInto(labelledInput(container, 'Take Profit ticks')!, '8');
+    expect(button(container, 'Long')?.disabled).toBe(false);
+    await click(button(container, 'Long')!);
+    expect(sessions.enterWithProtection).toHaveBeenCalledWith('long', 1, null, 4, 8);
+    expect(sessions.enter).not.toHaveBeenCalled();
+  });
 });
 
 interface Leg { kind: 'entry' | 'exit'; quantity: number; price: number; side?: 'long' | 'short'; stop?: number | null }
@@ -48,6 +65,16 @@ const build = (legs: readonly Leg[]): BacktestSession => legs.reduce<BacktestSes
 }, baseSession());
 
 const FLAT = baseSession();
+
+describe('Auto-Bracket detailed-panel command seam', () => {
+  it('delegates protected Flat Entry through the distinct atomic controller method', async () => {
+    const enterWithProtection = vi.fn(async () => {});
+    const sessions = stateFor(FLAT, { enterWithProtection } as Partial<ReplaySessionsState>);
+    await submitReplayProtectedEntryIntent(sessions, 'long', 2, 19995, 4, 8);
+    expect(enterWithProtection).toHaveBeenCalledWith('long', 2, 19995, 4, 8);
+    expect(sessions.enter).not.toHaveBeenCalled();
+  });
+});
 const OPEN_LONG = build([{ kind: 'entry', quantity: 3, price: 20000, stop: 19995 }]);
 const OPEN_SHORT = build([{ kind: 'entry', quantity: 2, price: 20010, side: 'short', stop: 20015 }]);
 const OPEN_NO_STOP = build([{ kind: 'entry', quantity: 2, price: 20000, stop: null }]);
@@ -65,7 +92,8 @@ function stateFor(session: BacktestSession, overrides: Partial<ReplaySessionsSta
     projection: projectBacktestSession(session, Number.MAX_SAFE_INTEGER),
     hydrated: true, pending: false, safetyBlocked: false, error: null,
     createCurrentSession: vi.fn(async () => {}), selectSession: vi.fn(async () => {}),
-    leaveSession: vi.fn(async () => {}), enter: vi.fn(async () => {}), exit: vi.fn(async () => {}),
+    leaveSession: vi.fn(async () => {}), enter: vi.fn(async () => {}),
+    enterWithProtection: vi.fn(async () => {}), exit: vi.fn(async () => {}),
     complete: vi.fn(async () => {}), recover: vi.fn(async () => {}),
     placePendingOrder: vi.fn(async () => {}), cancelPendingOrder: vi.fn(async () => {}),
     createProtectiveOrder: vi.fn(async () => {}), cancelProtectiveOrder: vi.fn(async () => {}),
@@ -98,6 +126,12 @@ function ControlledPanel({ sessions, spies, protectiveOrders = [] }: {
     onOrderQuantityTextChange={(text) => { spies.quantity?.(text); workspace.setOrderQuantityText(text); }}
     initialStopText={workspace.initialStopText}
     onInitialStopTextChange={(text) => { spies.stop?.(text); workspace.setInitialStopText(text); }}
+    autoBracketEnabled={workspace.autoBracketEnabled}
+    onAutoBracketEnabledChange={workspace.setAutoBracketEnabled}
+    stopLossTicksText={workspace.stopLossTicksText}
+    onStopLossTicksTextChange={workspace.setStopLossTicksText}
+    takeProfitTicksText={workspace.takeProfitTicksText}
+    onTakeProfitTicksTextChange={workspace.setTakeProfitTicksText}
     protectiveOrders={protectiveOrders} />;
 }
 
@@ -183,7 +217,7 @@ describe('ReplayTradingPanel — Flat mode', () => {
   it('renders quantity, optional stop, Long and Short', async () => {
     const { container } = await render(stateFor(FLAT));
     expect(labelledInput(container, 'Whole contracts')).toBeInstanceOf(window.HTMLInputElement);
-    expect(labelledInput(container, 'Initial stop')).toBeInstanceOf(window.HTMLInputElement);
+    expect(labelledInput(container, 'Risk Stop Anchor')).toBeInstanceOf(window.HTMLInputElement);
     expect(button(container, 'Long')?.disabled).toBe(false);
     expect(button(container, 'Short')?.disabled).toBe(false);
   });
@@ -192,7 +226,7 @@ describe('ReplayTradingPanel — Flat mode', () => {
     const sessions = stateFor(FLAT);
     const { container } = await render(sessions);
     await typeInto(labelledInput(container, 'Whole contracts')!, '4');
-    await typeInto(labelledInput(container, 'Initial stop')!, '19995');
+    await typeInto(labelledInput(container, 'Risk Stop Anchor')!, '19995');
     await click(button(container, 'Long')!);
     expect(sessions.enter).toHaveBeenCalledTimes(1);
     expect(sessions.enter).toHaveBeenCalledWith('long', 4, 19995);
@@ -270,8 +304,8 @@ describe('ReplayTradingPanel — Open mode and Scale In', () => {
 describe('ReplayTradingPanel — stop anchor', () => {
   it('displays the exact anchor read-only with no editable stop control while open', async () => {
     const { container } = await render(stateFor(OPEN_LONG));
-    expect(summary(container, 'Risk Stop Anchor')).toBe('19995');
-    expect(labelledInput(container, 'Initial stop')).toBeUndefined();
+    expect(summary(container, 'Risk Stop Anchor (analytics)')).toBe('19995');
+    expect(labelledInput(container, 'Risk Stop Anchor')).toBeUndefined();
     for (const label of ['Change Stop', 'Remove Stop', 'Add Stop']) {
       expect(button(container, label)).toBeUndefined();
     }
@@ -279,9 +313,9 @@ describe('ReplayTradingPanel — stop anchor', () => {
 
   it('reports a missing anchor without offering any way to add one', async () => {
     const { container } = await render(stateFor(OPEN_NO_STOP));
-    expect(summary(container, 'Risk Stop Anchor')).toBe('No stop anchor');
+    expect(summary(container, 'Risk Stop Anchor (analytics)')).toBe('No stop anchor');
     expect(summary(container, 'Anchored Risk')).toBeNull();
-    expect(labelledInput(container, 'Initial stop')).toBeUndefined();
+    expect(labelledInput(container, 'Risk Stop Anchor')).toBeUndefined();
     expect(button(container, 'Add Stop')).toBeUndefined();
   });
 });
@@ -339,7 +373,7 @@ describe('ReplayTradingPanel — aggregate summary', () => {
     expect(summary(container, 'Remaining')).toBe('2');
     expect(summary(container, 'Avg Entry')).toBe('20000');
     expect(summary(container, 'Realized P/L')).toBe('$40.00');
-    expect(summary(container, 'Risk Stop Anchor')).toBe('19995');
+    expect(summary(container, 'Risk Stop Anchor (analytics)')).toBe('19995');
     expect(summary(container, 'Anchored Risk')).toBe('$300.00');
   });
 
@@ -463,7 +497,7 @@ describe('ReplayTradingPanel — shared workspace Order Quantity and Initial Sto
   it('starts from the released defaults', async () => {
     const { container } = await render(stateFor(FLAT));
     expect(labelledInput(container, 'Whole contracts')?.value).toBe('1');
-    expect(labelledInput(container, 'Initial stop')?.value).toBe('');
+    expect(labelledInput(container, 'Risk Stop Anchor')?.value).toBe('');
   });
 
   it('delegates both fields upward instead of holding local state', async () => {
@@ -471,7 +505,7 @@ describe('ReplayTradingPanel — shared workspace Order Quantity and Initial Sto
     const stop = vi.fn();
     const { container } = await render(stateFor(FLAT), { quantity, stop });
     await typeInto(labelledInput(container, 'Whole contracts')!, '4');
-    await typeInto(labelledInput(container, 'Initial stop')!, '19995');
+    await typeInto(labelledInput(container, 'Risk Stop Anchor')!, '19995');
     expect(quantity).toHaveBeenCalledWith('4');
     expect(stop).toHaveBeenCalledWith('19995');
 
@@ -506,7 +540,7 @@ describe('ReplayTradingPanel — shared workspace Order Quantity and Initial Sto
   it('scales in with the existing episode anchor, never the transient stop text', async () => {
     const sessions = stateFor(FLAT);
     const { container, rerender } = await render(sessions);
-    await typeInto(labelledInput(container, 'Initial stop')!, '19900');
+    await typeInto(labelledInput(container, 'Risk Stop Anchor')!, '19900');
     await click(button(container, 'Long')!);
     expect(sessions.enter).toHaveBeenCalledWith('long', 1, 19900);
 
@@ -514,8 +548,8 @@ describe('ReplayTradingPanel — shared workspace Order Quantity and Initial Sto
     // is deliberately changed to a DIFFERENT value while flat is no longer true.
     const open = stateFor(OPEN_LONG, { enter: sessions.enter });
     await rerender(open);
-    expect(summary(container, 'Risk Stop Anchor')).toBe('19995');
-    expect(labelledInput(container, 'Initial stop')).toBeUndefined();      // no editor while open
+    expect(summary(container, 'Risk Stop Anchor (analytics)')).toBe('19995');
+    expect(labelledInput(container, 'Risk Stop Anchor')).toBeUndefined();      // no editor while open
 
     await click(button(container, 'Scale In Long')!);
     expect(open.enter).toHaveBeenLastCalledWith('long', 1, 19995);         // inherited, not 19900
@@ -523,7 +557,7 @@ describe('ReplayTradingPanel — shared workspace Order Quantity and Initial Sto
     // Flat again: the form text is workspace state and legitimately differs from
     // any past episode's frozen anchor. No historical action is mutated.
     await rerender(stateFor(FLAT, { enter: open.enter }));
-    expect(labelledInput(container, 'Initial stop')?.value).toBe('19900');
+    expect(labelledInput(container, 'Risk Stop Anchor')?.value).toBe('19900');
     expect(open.enter).toHaveBeenCalledTimes(2);
   });
 
@@ -532,7 +566,7 @@ describe('ReplayTradingPanel — shared workspace Order Quantity and Initial Sto
     const { container, rerender } = await render(open);
     // Reach the stop field by returning to flat, edit it, then go open again.
     await rerender(stateFor(FLAT, { enter: open.enter }));
-    await typeInto(labelledInput(container, 'Initial stop')!, '19800');
+    await typeInto(labelledInput(container, 'Risk Stop Anchor')!, '19800');
     await rerender(stateFor(OPEN_LONG, { enter: open.enter }));
     await click(button(container, 'Scale In Long')!);
     expect(open.enter).toHaveBeenCalledTimes(1);
@@ -556,7 +590,7 @@ describe('ReplayTradingPanel — shared workspace Order Quantity and Initial Sto
       const sessions = stateFor(FLAT);
       const { container } = await render(sessions);
       await typeInto(labelledInput(container, 'Whole contracts')!, quantity);
-      await typeInto(labelledInput(container, 'Initial stop')!, stop);
+      await typeInto(labelledInput(container, 'Risk Stop Anchor')!, stop);
       const long = button(container, 'Long')!;
       expect(long.disabled, `${quantity}/${stop}`).toBe(expected === null);
       await click(long);

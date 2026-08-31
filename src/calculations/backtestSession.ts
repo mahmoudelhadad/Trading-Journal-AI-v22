@@ -90,6 +90,23 @@ export interface ProtectiveOrderCreation {
   capturedReferencePrice: number;
 }
 
+/** Immutable caller-owned terms for one Flat Market Entry plus mandatory SL/TP. */
+export interface MarketEntryWithProtection {
+  actionId: string;
+  tradeId: string;
+  stopLossProtectiveOrderId: string;
+  takeProfitProtectiveOrderId: string;
+  side: 'long' | 'short';
+  quantity: number;
+  initialStopPrice: number | null;
+  fill: MarketExecutionFill;
+  clientCreatedAt: string;
+  displayTimeframe: ReplayTimeframe;
+  speed: ReplaySpeed;
+  stopLossTicks: number;
+  takeProfitTicks: number;
+}
+
 /** Exact target identity for a protective cancellation. */
 export interface ProtectiveOrderCancellation {
   protectiveOrderId: string;
@@ -1158,6 +1175,109 @@ export function appendBacktestAction(session: BacktestSession, action: BacktestA
       || action.quantity > current.remainingQuantity) throw new Error('invalid_transition');
   }
   const next = { ...session, ...progress, updatedAt, revision: session.revision + 1, actions: [...session.actions, action] };
+  if (!validateBacktestSession(next)) throw new Error('invalid_session');
+  return next;
+}
+
+/** Reconstructs the ordinary Entry bytes for exact compound-command recovery. */
+export function buildMarketEntryWithProtectionAction(
+  sessionId: string, sequence: number, command: MarketEntryWithProtection,
+): BacktestEntryAction {
+  return {
+    actionVersion: BACKTEST_ACTION_VERSION,
+    actionId: command.actionId,
+    tradeId: command.tradeId,
+    sessionId,
+    sequence,
+    kind: 'entry',
+    side: command.side,
+    quantity: command.quantity,
+    initialStopPrice: command.initialStopPrice,
+    fill: { ...command.fill },
+    clientCreatedAt: command.clientCreatedAt,
+  };
+}
+
+/** Exact tick-index derivation shared by the transform and repository recovery. */
+export function deriveMarketEntryProtectionPrices(
+  root: 'NQ' | 'ES', side: 'long' | 'short', fillPrice: number,
+  stopLossTicks: number, takeProfitTicks: number,
+): { stopLossPrice: number; takeProfitPrice: number } {
+  const { tickSize } = getFuturesInstrument(root);
+  const fillTicks = fillPrice / tickSize;
+  if (!Number.isSafeInteger(fillTicks)
+    || !Number.isSafeInteger(stopLossTicks) || stopLossTicks < 1
+    || !Number.isSafeInteger(takeProfitTicks) || takeProfitTicks < 1) throw new Error('invalid_action');
+  const stopLossIndex = side === 'long' ? fillTicks - stopLossTicks : fillTicks + stopLossTicks;
+  const takeProfitIndex = side === 'long' ? fillTicks + takeProfitTicks : fillTicks - takeProfitTicks;
+  if (!Number.isSafeInteger(stopLossIndex) || !Number.isSafeInteger(takeProfitIndex)) throw new Error('invalid_action');
+  const stopLossPrice = stopLossIndex * tickSize;
+  const takeProfitPrice = takeProfitIndex * tickSize;
+  if (!Number.isFinite(stopLossPrice) || stopLossPrice <= 0 || !isTickAligned(stopLossPrice, tickSize)
+    || !Number.isFinite(takeProfitPrice) || takeProfitPrice <= 0 || !isTickAligned(takeProfitPrice, tickSize)) {
+    throw new Error('invalid_action');
+  }
+  return { stopLossPrice, takeProfitPrice };
+}
+
+/**
+ * Applies Flat Market Entry + mandatory Stop Loss + mandatory Take Profit as one
+ * complete state transition. No intermediate session is constructed or validly
+ * observable by a repository.
+ */
+export function appendMarketEntryWithProtection(
+  session: BacktestSession, command: MarketEntryWithProtection, updatedAt: string,
+): BacktestSession {
+  if (session.status !== 'active' || !validateBacktestSession(session)) throw new Error('invalid_session');
+  const decisionUtcMs = command.fill?.decisionUtcMs;
+  if (!isUuid(command.actionId) || !isUuid(command.tradeId)
+    || !isUuid(command.stopLossProtectiveOrderId) || !isUuid(command.takeProfitProtectiveOrderId)
+    || command.stopLossProtectiveOrderId === command.takeProfitProtectiveOrderId
+    || (command.side !== 'long' && command.side !== 'short')
+    || !Number.isSafeInteger(command.quantity) || command.quantity < 1
+    || !validateExecutionFill(command.fill) || command.fill.basis !== BACKTEST_FILL_BASIS
+    || !isIsoUtc(command.clientCreatedAt) || !isIsoUtc(updatedAt)
+    || !TIMEFRAMES.includes(command.displayTimeframe)
+    || !(REPLAY_SPEEDS as readonly number[]).includes(command.speed)) throw new Error('invalid_action');
+  if (!validateInitialStop(session.series.root, command.side, command.fill.price, command.initialStopPrice)) {
+    throw new Error('invalid_action');
+  }
+  if (projectBacktestSession(session, FULL_HISTORY_CURSOR_UTC_MS).openAggregate !== null) {
+    throw new Error('position_open');
+  }
+  if (workingPendingOrders(session).length > 0) throw new Error('invalid_transition');
+  if (decisionUtcMs < session.conditionalOrderFrontierUtcMs) throw new Error('behind_frontier');
+  const existingHighWater = canonicalHighWaterMarkUtcMs(session);
+  if (existingHighWater !== null && decisionUtcMs < existingHighWater) throw new Error('rewound');
+  if (session.actions.some((action) => action.actionId === command.actionId
+    || action.tradeId === command.tradeId)) throw new Error('invalid_transition');
+  if (session.protectionEvents.some((event) => event.protectiveOrderId === command.stopLossProtectiveOrderId
+    || event.protectiveOrderId === command.takeProfitProtectiveOrderId)) throw new Error('invalid_protection');
+
+  const { stopLossPrice, takeProfitPrice } = deriveMarketEntryProtectionPrices(
+    session.series.root, command.side, command.fill.price, command.stopLossTicks, command.takeProfitTicks,
+  );
+  const entry = buildMarketEntryWithProtectionAction(session.sessionId, session.actions.length + 1, command);
+  if (!validateBacktestAction(entry, session.series.root)) throw new Error('invalid_action');
+  const creations: ProtectiveOrderCreatedEvent[] = [
+    { kind: 'CREATED', protectiveOrderId: command.stopLossProtectiveOrderId, tradeId: command.tradeId,
+      eventUtcMs: decisionUtcMs, type: 'stop_loss', price: stopLossPrice,
+      capturedReferencePrice: command.fill.price },
+    { kind: 'CREATED', protectiveOrderId: command.takeProfitProtectiveOrderId, tradeId: command.tradeId,
+      eventUtcMs: decisionUtcMs, type: 'take_profit', price: takeProfitPrice,
+      capturedReferencePrice: command.fill.price },
+  ];
+  const next: BacktestSession = {
+    ...session,
+    cursorUtcMs: decisionUtcMs,
+    displayTimeframe: command.displayTimeframe,
+    speed: command.speed,
+    updatedAt,
+    revision: session.revision + 1,
+    actions: [...session.actions, entry],
+    protectionEvents: [...session.protectionEvents, ...creations],
+    conditionalOrderFrontierUtcMs: decisionUtcMs,
+  };
   if (!validateBacktestSession(next)) throw new Error('invalid_session');
   return next;
 }

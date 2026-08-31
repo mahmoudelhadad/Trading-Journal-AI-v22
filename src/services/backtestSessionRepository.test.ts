@@ -3,7 +3,7 @@ import repositorySource from './backtestSessionRepository.ts?raw';
 import {
   appendBacktestAction, createBacktestSession, projectBacktestSession,
   validateBacktestAction, validateBacktestSession, validateLegacyBacktestSessionV1, workingPendingOrders,
-  type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
+  type MarketEntryWithProtection, type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
   type ProtectiveOrderCancellation, type ProtectiveOrderCreation, type ProtectiveOrderReplacement, type ProtectiveTrigger,
 } from '@calculations/backtestSession.js';
 import { utcDayOf, type HistoricalBar } from '@apptypes/marketData.js';
@@ -13,6 +13,193 @@ import {
   type BacktestActionResult, type BacktestRepositoryFailureCode, type BacktestSessionRepository,
   type CertifiedManualExitRequest,
 } from './backtestSessionRepository.js';
+
+describe('Auto-Bracket atomic repository command', () => {
+  it('exposes a dedicated enterMarketWithProtection command instead of sequencing public commands', () => {
+    const repository = setup().repository as { enterMarketWithProtection?: unknown };
+    expect(repository.enterMarketWithProtection).toBeTypeOf('function');
+  });
+});
+
+describe('Auto-Bracket repository atomicity and exact recovery', () => {
+  const SL = 'b1000000-0000-4000-8000-000000000001';
+  const TP = 'b1000000-0000-4000-8000-000000000002';
+  const command = (overrides: Partial<MarketEntryWithProtection> = {}): MarketEntryWithProtection => ({
+    actionId: AID, tradeId: TID, stopLossProtectiveOrderId: SL, takeProfitProtectiveOrderId: TP,
+    side: 'long', quantity: 2, initialStopPrice: 99,
+    fill: { decisionUtcMs: T0, sourceBarStartUtcMs: T0 - 60_000, sourceBarCloseUtcMs: T0,
+      price: 100, basis: 'revealed_1m_close' },
+    clientCreatedAt: ISO, displayTimeframe: '5m', speed: 2,
+    stopLossTicks: 4, takeProfitTicks: 8, ...overrides,
+  });
+  const enter = async (h: ReturnType<typeof setup>, value = command(), revision = 1) => {
+    await h.repository.createSession(makeSession());
+    return h.repository.enterMarketWithProtection(SID, revision, makeSession().series, value, ISO);
+  };
+  const fillProtection = async (
+    h: ReturnType<typeof setup>, type: 'stop_loss' | 'take_profit',
+  ) => {
+    const protectiveOrderId = type === 'stop_loss' ? SL : TP;
+    const siblingProtectiveOrderId = type === 'stop_loss' ? TP : SL;
+    const price = type === 'stop_loss' ? 99 : 102;
+    const actionId = type === 'stop_loss'
+      ? 'b1000000-0000-4000-8000-000000000003'
+      : 'b1000000-0000-4000-8000-000000000004';
+    return h.repository.resolveProtectiveTrigger(SID, 2, {
+      protectiveOrderId,
+      expectedTradeId: TID,
+      expectedSide: 'long',
+      expectedRemainingQuantity: 2,
+      expectedSiblingProtectiveOrderId: siblingProtectiveOrderId,
+      bar: { t: T0, o: 100, h: type === 'stop_loss' ? 100 : 102.25,
+        l: type === 'stop_loss' ? 99 : 100, c: price, v: 1 },
+      decision: {
+        protectiveOrderId, tradeId: TID, type, triggerPrice: price, fillPrice: price,
+        sourceBarStartUtcMs: T0, sourceBarCloseUtcMs: T0 + 60_000,
+        decisionUtcMs: T0 + 60_000,
+      },
+      actionId,
+      clientCreatedAt: ISO,
+      displayTimeframe: '1m',
+      speed: 1,
+    }, ISO);
+  };
+
+  it('uses one lock-scoped verified envelope write and one revision for Entry + SL + TP', async () => {
+    const h = setup(); await h.repository.createSession(makeSession());
+    const writes = h.storage.writes;
+    const result = await h.repository.enterMarketWithProtection(SID, 1, makeSession().series, command(), ISO);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(h.storage.writes).toBe(writes + 1);
+    expect(result.value).toMatchObject({ revision: 2, cursorUtcMs: T0,
+      conditionalOrderFrontierUtcMs: T0, displayTimeframe: '5m', speed: 2 });
+    expect(result.value.actions).toHaveLength(1);
+    expect(result.value.protectionEvents.map((event) => event.kind)).toEqual(['CREATED', 'CREATED']);
+  });
+
+  it('recovers an exact landed command before stale revision and adds no write or revision', async () => {
+    const h = setup(); const first = await enter(h);
+    expect(first.ok).toBe(true);
+    const writes = h.storage.writes;
+    const retry = await h.repository.enterMarketWithProtection(SID, 1, makeSession().series, command(), ISO);
+    expect(retry).toMatchObject({ ok: true, idempotent: true, value: { revision: 2 } });
+    expect(h.storage.writes).toBe(writes);
+  });
+
+  it('uses the captured fill for both derived prices and captured references', async () => {
+    const h = setup(); const value = command({ fill: { ...command().fill, price: 101 } });
+    const result = await enter(h, value);
+    expect(result.ok && result.value.protectionEvents).toEqual([
+      { kind: 'CREATED', protectiveOrderId: SL, tradeId: TID, eventUtcMs: T0,
+        type: 'stop_loss', price: 100, capturedReferencePrice: 101 },
+      { kind: 'CREATED', protectiveOrderId: TP, tradeId: TID, eventUtcMs: T0,
+        type: 'take_profit', price: 103, capturedReferencePrice: 101 },
+    ]);
+  });
+
+  it('rejects off-tick fill, invalid/missing offsets, behind-frontier, and pending work with no write', async () => {
+    for (const value of [
+      command({ fill: { ...command().fill, price: 100.1 } }),
+      command({ stopLossTicks: 0 }), command({ takeProfitTicks: 0 }),
+      command({ stopLossTicks: undefined as never }), command({ takeProfitTicks: undefined as never }),
+    ]) {
+      const h = setup(); await h.repository.createSession(makeSession()); const writes = h.storage.writes;
+      expect((await h.repository.enterMarketWithProtection(SID, 1, makeSession().series, value, ISO)).ok).toBe(false);
+      expect(h.storage.writes).toBe(writes);
+    }
+    const behind = setup(); await behind.repository.createSession({ ...makeSession(), conditionalOrderFrontierUtcMs: T0 + 1 });
+    const behindWrites = behind.storage.writes;
+    expect(await behind.repository.enterMarketWithProtection(SID, 1, makeSession().series, command(), ISO))
+      .toMatchObject({ ok: false, code: 'behind_frontier' });
+    expect(behind.storage.writes).toBe(behindWrites);
+
+    const pending = setup(); await pending.repository.createSession(makeSession());
+    await pending.repository.placePendingOrder(SID, 1, { orderId: PROTECTIVE_ID, type: 'buy_limit', price: 99, quantity: 1 }, progress(), ISO);
+    const pendingWrites = pending.storage.writes;
+    expect(await pending.repository.enterMarketWithProtection(SID, 2, makeSession().series, command(), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_order' });
+    expect(pending.storage.writes).toBe(pendingWrites);
+  });
+
+  it('permits K > F only for fresh valid Flat state with no conditional work', async () => {
+    const h = setup(); await h.repository.createSession(makeSession());
+    const K = T0 + 60_000;
+    const result = await h.repository.enterMarketWithProtection(SID, 1, makeSession().series, command({
+      fill: { ...command().fill, decisionUtcMs: K, sourceBarStartUtcMs: T0, sourceBarCloseUtcMs: K },
+    }), ISO);
+    expect(result).toMatchObject({ ok: true, value: { cursorUtcMs: K, conditionalOrderFrontierUtcMs: K } });
+  });
+
+  it('classifies action, trade, SL, and TP identity reuse as collision', async () => {
+    for (const kind of ['action', 'trade', 'sl', 'tp'] as const) {
+      const h = setup(); await h.repository.createSession(makeSession());
+      const ordinary = action({
+        actionId: kind === 'action' ? AID : 'c1000000-0000-4000-8000-000000000001',
+        tradeId: kind === 'trade' ? TID : 'c1000000-0000-4000-8000-000000000002',
+      });
+      const opened = await h.repository.appendAction(SID, 1, ordinary, progress(), ISO);
+      if ((kind === 'sl' || kind === 'tp') && opened.ok) {
+        await h.repository.createProtectiveOrder(SID, 2, {
+          protectiveOrderId: kind === 'sl' ? SL : TP, tradeId: ordinary.tradeId,
+          type: 'stop_loss', price: 99, capturedReferencePrice: 100,
+        }, progress(), ISO);
+      }
+      const revision = kind === 'sl' || kind === 'tp' ? 3 : 2;
+      expect(await h.repository.enterMarketWithProtection(SID, revision, makeSession().series, command(), ISO))
+        .toMatchObject({ ok: false, code: 'id_collision' });
+    }
+  });
+
+  it('rejects half, reversed, and non-adjacent creation batches without repairing them', async () => {
+    for (const mutate of [
+      (events: unknown[]) => events.slice(0, 1),
+      (events: unknown[]) => [events[1], events[0]],
+      (events: unknown[]) => [events[0], { kind: 'CANCELLED', protectiveOrderId: SL, eventUtcMs: T0 }, events[1]],
+      (events: Array<Record<string, unknown>>) => [{ ...events[0], price: 98.75 }, events[1]],
+      (events: Array<Record<string, unknown>>) => [events[0], { ...events[1], price: 102.25 }],
+    ]) {
+      const h = setup(); await enter(h); const raw = h.storage.values.get(h.key)!;
+      const envelope = JSON.parse(raw); envelope.sessions[SID].protectionEvents = mutate(envelope.sessions[SID].protectionEvents);
+      h.storage.values.set(h.key, JSON.stringify(envelope));
+      const writes = h.storage.writes;
+      expect(await h.repository.enterMarketWithProtection(SID, 1, makeSession().series, command(), ISO))
+        .toMatchObject({ ok: false, code: 'id_collision' });
+      expect(h.storage.writes).toBe(writes);
+    }
+  });
+
+  it('allows later legal terminal history without invalidating exact recovery', async () => {
+    const h = setup(); const first = await enter(h); expect(first.ok).toBe(true);
+    await h.repository.cancelProtectiveOrder(SID, 2, { protectiveOrderId: SL, tradeId: TID }, progress(), ISO);
+    await h.repository.cancelProtectiveOrder(SID, 3, { protectiveOrderId: TP, tradeId: TID }, progress(), ISO);
+    const writes = h.storage.writes;
+    expect(await h.repository.enterMarketWithProtection(SID, 1, makeSession().series, command(), ISO))
+      .toMatchObject({ ok: true, idempotent: true, value: { revision: 4 } });
+    expect(h.storage.writes).toBe(writes);
+  });
+
+  it.each(['stop_loss', 'take_profit'] as const)(
+    'recovers the original exact compound command after a legal %s FILLED lifecycle',
+    async (type) => {
+      const h = setup(); const first = await enter(h); expect(first.ok).toBe(true);
+      expect(await fillProtection(h, type)).toMatchObject({ ok: true });
+      const stored = storedSession(h);
+      expect(stored.actions).toHaveLength(2);
+      expect(stored.actions[1]).toMatchObject({ kind: 'exit', tradeId: TID,
+        fill: { basis: 'protective_order_trigger' } });
+      expect(stored.protectionEvents).toContainEqual(expect.objectContaining({
+        kind: 'FILLED', protectiveOrderId: type === 'stop_loss' ? SL : TP,
+        actionId: stored.actions[1].actionId,
+      }));
+      expect(validateBacktestSession(stored)).toBe(true);
+      const writes = h.storage.writes;
+      expect(await h.repository.enterMarketWithProtection(SID, 1, makeSession().series, command(), ISO))
+        .toMatchObject({ ok: true, idempotent: true, value: { revision: 3 } });
+      expect(h.storage.writes).toBe(writes);
+    },
+  );
+});
 import {
   scanProtectiveOrdersForward, type ManualExitNoTriggerCertification,
 } from './protectiveOrderResolver.js';

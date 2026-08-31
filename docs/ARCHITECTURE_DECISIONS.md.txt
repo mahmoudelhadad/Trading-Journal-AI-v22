@@ -3594,3 +3594,166 @@ reclassification.
 - A durable bracket/OCO or protected Scale-In architecture is approved.
 - Initial Stop is explicitly redesigned as executable protection.
 - Conditional-order certification or canonical market-data authority changes.
+
+---
+
+# AD-027
+
+## Title
+
+Replay Protected Market Entry Is One Atomic Entry + SL + TP Transaction
+
+---
+
+## Status
+
+Approved
+
+---
+
+## Date
+
+2026-08-31
+
+---
+
+## Context
+
+Replay Auto-Bracket v1 must open a Flat position and establish mandatory Stop
+Loss and Take Profit protection without exposing a durable or optimistic naked
+position. Its prices must come from the same captured canonical Market fill,
+and ambiguous writes and cross-tab contention must preserve stable command
+identity and exact recovery. The feature must compose with the append-only
+protective lifecycle and schema-v5 authority established by AD-024 through
+AD-026 without inventing a separate bracket language.
+
+---
+
+## Decision
+
+1. **Protected Market Entry is one atomic transaction boundary.** The ordinary
+   Entry action and contiguous Stop Loss and Take Profit CREATED events are
+   constructed as one complete session transition. They advance one revision
+   and land through one verified envelope write, or none lands. UI surfaces
+   remain pessimistic until canonical persisted state is adopted, so no
+   optimistic naked position is observable.
+
+2. **Auto-Bracket v1 is Flat-only.** It is available only for Market Entry when
+   full-history durable state is Flat, with no working pending order or
+   inconsistent working protection. Protected Scale-In remains unavailable.
+
+3. **The captured fill is the only price anchor.** Stop Loss and Take Profit
+   are configured as positive whole-tick offsets and derived in integer tick
+   space only from the captured canonical Market fill. A protected entry whose
+   captured fill is off tick is rejected; it is not rounded, snapped, or
+   replaced by chart, cursor, quote, or risk-anchor state.
+
+4. **Compound recovery precedes revision rejection.** Stable Entry, trade,
+   Stop Loss, and Take Profit identities define one immutable compound command.
+   The repository checks for the exact Entry plus the two contiguous CREATED
+   events before testing the expected revision. An exact match is idempotent;
+   any partial or conflicting identity reuse is an identity collision, not a
+   stale-revision rebase.
+
+5. **Later terminal history preserves recovery.** Recovery permits later Exit
+   actions for the compound trade and later FILLED or CANCELLED lifecycle
+   events for the two protective identities. Those valid descendants do not
+   erase the exact original Entry + SL + TP prefix or prevent an ambiguous
+   original command from being recognized.
+
+6. **Configuration is shared and ephemeral.** Stop Loss and Take Profit tick
+   inputs are one Replay-workspace configuration shared by Quick Trade, the
+   Trading Panel, and chart-context Market Entry. They are UI workspace state,
+   not a second durable execution authority or session-schema field.
+
+7. **Existing authorities and lifecycle remain independent.** Risk Stop Anchor
+   remains analytics-only metadata and does not supply executable protection.
+   Once the atomic entry is durable, existing protective drag/cancel and
+   Step/Play/forward-GoTo/Exit behavior governs the resulting ordinary
+   protective identities.
+
+8. **No new durable bracket language is introduced.** Schema v5 remains the
+   writable session language. Auto-Bracket v1 adds no schema bump, migration,
+   `bracketId`, OCO field, or new action/protective event kind.
+
+---
+
+## Reason
+
+A single domain and repository transaction is the smallest boundary that can
+truthfully mean “open with protection.” Captured-fill-only tick derivation gives
+all three artifacts one execution fact, while pessimistic publication prevents
+the UI from claiming protection or exposure that storage has not accepted.
+Exact compound recovery before revision classification makes ambiguous-write
+retry safe without weakening identity or semantic contention rules.
+
+---
+
+## Tradeoff
+
+Off-tick captured fills cannot use protected entry even though ordinary Market
+Entry can preserve such a canonical fill. Auto-Bracket v1 also requires both
+protective legs and does not offer protected Scale-In, partial protection, or
+durable bracket/OCO grouping. These constraints are accepted to retain exact
+tick arithmetic, all-or-nothing durability, and the existing append-only
+lifecycle without a schema migration.
+
+---
+
+## Alternatives Considered
+
+**Persist Entry first and create protection afterward.** Rejected because a
+failure or competing writer between operations could leave a naked position
+and would require multiple revisions and writes.
+
+**Render the Entry optimistically while protection persists.** Rejected because
+transient UI state cannot assert a durable position or protective lifecycle.
+
+**Derive from chart price, Risk Stop Anchor, or a rounded fill.** Rejected
+because those are not the captured execution fact, and rounding would change a
+canonical fill rather than reject unsupported tick derivation.
+
+**Recover only when the session revision still matches exactly.** Rejected
+because a successfully landed but ambiguously acknowledged command necessarily
+changes the revision; exact identities and bytes are stronger recovery proof.
+
+**Add `bracketId`, OCO fields, or a compound event kind.** Rejected because v1
+needs no new durable lifecycle semantics: the ordinary Entry and existing
+protective CREATED/CANCELLED/FILLED families already express the result.
+
+---
+
+## Consequences
+
+- Flat Market Entry can atomically open Long or Short with mandatory tick-based
+  Stop Loss and Take Profit protection.
+- Partial writes and partial identity reuse fail closed, while exact recovery
+  remains valid after legitimate later protective and Exit history.
+- Auto-Bracket inputs are shared across Replay entry surfaces but do not persist
+  in the session envelope.
+- Protected Scale-In, durable bracket/OCO linkage, partial protective
+  quantities, trailing stops, executable Risk Stop Anchor, terminal
+  protective-history UI, cloud or multi-device conflict resolution, and broker
+  execution or order routing remain deferred.
+- Package/version/release/deployment work remains outside this decision.
+
+---
+
+## Spec References
+
+Accepted executable implementation commit
+`91b278e736af4a56274b2abab95f61d2a75823cf`; AD-024 for the append-only
+protective event family; AD-025 for schema v5, conditional frontier, canonical
+trigger evidence, and execution arbitration; AD-026 for atomic protective
+identity replacement and the non-executable risk-anchor boundary.
+
+---
+
+## Revisit Only If
+
+- Protected Scale-In or a durable bracket/OCO grouping model is approved.
+- Protected entry must support an off-tick captured fill without changing the
+  canonical fill.
+- Risk Stop Anchor is explicitly redesigned as executable protection.
+- The append-only protective lifecycle, schema-v5 capability fence, or
+  canonical captured-fill authority changes.

@@ -4,7 +4,7 @@
 
 ## Phase
 
-Replay Protective Drag & Drop
+Replay Protective Auto-Bracket UX / Atomic Entry + SL + TP
 
 Risk tier:
 
@@ -22,49 +22,50 @@ work only. No version bump, push, release, deployment, or tagging occurred.
 ## Closure Identity
 
 Accepted executable commit:
-`69beb0468bc54f373909da867e888c8057bbb337`
+`91b278e736af4a56274b2abab95f61d2a75823cf`
 
 Commit subject:
-`feat(replay): add protective drag and drop`
+`feat(replay): add atomic auto-bracket entry`
 
+- Automated verification: **PASS** — TypeScript 0 errors; ESLint 0 errors with
+  7 established warnings; tests 3050 passing across 69 files, 0 failed.
 - Independent Final Closure: **PASS**.
 - Manual Browser Acceptance: **PASS**.
 - Commit Authorization: **PASS**.
 
 ## Delivered Capability
 
-- Durable-current WORKING Stop Loss and Take Profit chart lines are draggable
-  for Long and Short positions, and either sibling moves independently.
-- Valid tick-normalized drops atomically replace identity by appending
-  `CANCELLED(P1, E)` then `CREATED(P2, E)` with one revision and one verified
-  write. The existing protective price is never mutated.
-- Invalid and same-price drops perform no persistence. Preview state is
-  transient, and durable rendering changes only after successful persistence.
-- Trigger history wins over replacement. The old working set is scanned across
-  the outstanding frontier interval before replacement, while `P2` cannot
-  trigger retroactively before it exists.
-- Fresh reference price `Q`, sibling state, exact target identity, position,
-  series, cursor, and frontier are revalidated after contention.
-- Historical projection remains separate from durable-current mutation
-  authority, and pointer release outside the chart is supported.
+- Auto-Bracket v1 is available only for Flat Market Entry. It atomically
+  persists the Entry, mandatory Stop Loss, and mandatory Take Profit through
+  one session revision and one verified envelope write, or persists none of
+  them. No optimistic naked position is published.
+- Stop Loss and Take Profit are configured only as positive whole-tick offsets.
+  Their prices are derived only from the captured canonical Market fill. A
+  captured fill that is off tick is rejected for protected entry rather than
+  rounded or replaced with another reference price.
+- Exact compound recovery classifies the Entry plus both contiguous protective
+  CREATED events before stale-revision rejection. Later FILLED/CANCELLED
+  protective history and later Exit actions preserve recovery of that original
+  compound command.
+- Auto-Bracket configuration is shared ephemeral Replay-workspace state across
+  Quick Trade, the Trading Panel, and chart context Market Entry. It is not
+  durable session state.
+- Risk Stop Anchor remains independent, analytics-only metadata. Existing
+  protective drag/cancel and Step/Play/forward-GoTo/Exit lifecycle behavior is
+  reused after the atomic entry succeeds.
 
-## Preserved Boundaries
+## Preserved Boundaries and Deferred Scope
 
-- Protected Scale-In remains unavailable while protection is working.
-- Initial Stop remains analytics/risk-anchor metadata only and non-executable.
-- Auto-Bracket implementation; atomic Entry + SL + TP; bracket IDs or stored
-  linkage; mutable protective prices; `AMENDED` / `PRICE_CHANGED` events;
-  trailing stops; protected Scale-In orchestration; partial protective
-  quantities; Initial Stop conversion to executable protection; and terminal
-  protective-history UI remain deferred.
-- Cloud sync or multi-device conflict resolution, broker execution or order
-  routing, and package/version/release/deployment work remain out of scope.
-- No schema migration was required; schema v5 remains the writable session
-  language.
+- Protected Scale-In remains unavailable.
+- Schema v5 remains the writable session language. No schema bump, migration,
+  `bracketId`, OCO field, or new event kind was introduced.
+- Durable bracket/OCO linkage, partial protective quantities, trailing stops,
+  protected Scale-In orchestration, executable conversion of Risk Stop Anchor,
+  terminal protective-history UI, cloud or multi-device conflict resolution,
+  and broker execution or order routing remain deferred.
+- Package/version/release/deployment work remains out of scope.
 
 ## Next Checkpoint
 
-**REPLAY PROTECTIVE AUTO-BRACKET UX / ATOMIC ENTRY + SL + TP**
-
-This is future work only. It has not started, and this closure does not
-authorize Discovery or implementation.
+Not yet selected. The current roadmap and durable documentation do not identify
+an exact successor checkpoint, and no new scope starts automatically.

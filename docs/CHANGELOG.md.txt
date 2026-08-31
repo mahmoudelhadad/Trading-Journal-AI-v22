@@ -1,3 +1,51 @@
+# Unreleased checkpoint — Replay Protective Auto-Bracket UX / Atomic Entry + SL + TP
+
+Package semantic version remains **1.10.0**. This is completed local,
+unreleased work anchored to executable commit
+`91b278e736af4a56274b2abab95f61d2a75823cf`; it does not claim push, release,
+deployment, or tagging.
+
+## Summary
+
+- Delivered Auto-Bracket v1 for Flat-only Market Entry. One atomic transaction
+  persists the Entry, mandatory Stop Loss, and mandatory Take Profit through
+  one revision and one verified envelope write, or persists none. The UI never
+  publishes an optimistic naked position.
+- Added ticks-only Auto-Bracket configuration shared ephemerally across the
+  Replay workspace. Stop Loss and Take Profit prices derive only from the
+  captured canonical fill; protected entry rejects an off-tick fill instead of
+  rounding it or consulting another price authority.
+- Exact compound recovery recognizes the Entry and its two contiguous
+  protective CREATED events before stale-revision rejection. Later
+  FILLED/CANCELLED protective history and later Exit actions do not defeat
+  recovery of the original command.
+- Reused the existing protective drag/cancel and Step, Play, forward GoTo, and
+  Exit lifecycle after protected entry. Risk Stop Anchor remains independent,
+  analytics-only metadata.
+
+## Acceptance and verification
+
+- Automated verification: PASS — TypeScript 0 errors; ESLint 0 errors with 7
+  established warnings; tests 3050 passing across 69 files, 0 failed.
+- Independent Final Closure: PASS.
+- Manual Browser Acceptance: PASS.
+- Commit Authorization: PASS.
+
+## Preserved and deferred
+
+- Protected Scale-In remains unavailable.
+- Schema v5 remains the writable session language. No schema bump, migration,
+  `bracketId`, OCO field, or new event kind was introduced.
+- Durable bracket/OCO linkage, partial protective quantities, trailing stops,
+  protected Scale-In orchestration, executable Risk Stop Anchor, terminal
+  protective-history UI, cloud or multi-device conflict resolution, broker
+  execution or order routing, and package/version/release/deployment work remain
+  deferred.
+- No exact successor checkpoint is selected by the current roadmap or durable
+  documentation. No new scope starts automatically.
+
+---
+
 # Unreleased checkpoint — Replay Protective Drag & Drop
 
 Package semantic version remains **1.10.0**. This is completed local,

@@ -3438,3 +3438,159 @@ protective-order decisions.
 - The resolver capability can be replaced by an equally provenance-bound,
   exact-snapshot proof without weakening fail-closed behavior.
 - Conditional-order certification moves to a different durable authority.
+
+---
+
+# AD-026
+
+## Title
+
+Replay Protective Price Moves Use Atomic Append-Only Identity Replacement
+
+---
+
+## Status
+
+Approved
+
+---
+
+## Date
+
+2026-08-31
+
+---
+
+## Context
+
+Replay users can now drag a durable-current WORKING Stop Loss or Take Profit
+line to a valid new price. The interaction must preserve the append-only
+protective lifecycle, no-lookahead execution, durable identity, and
+cross-tab contention rules established by AD-024 and AD-025. A visual drag is
+not itself durable authority, and a price move must not rewrite the historical
+truth of the protective order that existed before the replacement instant.
+
+---
+
+## Decision
+
+1. **A protective price move is identity replacement, not mutation.** A
+   successful move at instant `E` appends the contiguous pair
+   `CANCELLED(P1, E)` then `CREATED(P2, E)`. `P2` receives a new
+   `protectiveOrderId`; `P1` remains historically true before `E`, and `P2`
+   becomes the durable-current protection at `E`. No mutable protective price
+   or status is introduced, and no `AMENDED` or `PRICE_CHANGED` event exists.
+
+2. **Replacement is one atomic domain/repository operation.** The cancellation
+   and recreation are not exposed as two public cancel/create commands. They
+   land through one revision increment and one verified envelope write, or
+   neither lands. A same-price drag is a no-op and performs no replacement.
+
+3. **Trigger history has priority over replacement.** Before replacement, the
+   old working set, including `P1`, is authoritative over the outstanding
+   canonical interval `(F, E]`, where `F` is the existing certified frontier.
+   A trigger in that interval wins and is persisted instead of the
+   replacement. `P2` does not exist before `E` and therefore cannot trigger
+   retroactively.
+
+4. **Durable-current mutation and historical projection remain separate.** A
+   historical cursor may project `P1` before `E` and `P2` from `E` onward, but
+   only the exact cursor-visible durable-current working identity is editable.
+   Rewind never turns projected historical state into mutation authority.
+
+5. **Contention requires fresh semantic revalidation.** After a stale revision,
+   ambiguous outcome, frontier change, or other reclassifiable contention, the
+   controller rereads durable state and revalidates the exact target identity,
+   the open position, fresh reference price `Q`, the current sibling set and
+   ordering, series ownership, cursor, and frontier before persistence. It
+   never mechanically rebases the command onto a different protective leg.
+
+6. **Drag preview is transient and pessimistic.** Pointer movement may render a
+   temporary candidate line, including invalid-candidate feedback, but it does
+   not alter the durable line. Invalid drops, cancelled gestures, eligibility
+   loss, and failed persistence remove the preview and leave durable rendering
+   unchanged. The durable replacement is rendered only after persistence
+   succeeds and canonical state is adopted.
+
+7. **Existing protective boundaries remain in force.** Protected Scale-In is
+   unavailable. Initial Stop remains analytics/risk-anchor metadata only and
+   is non-executable. The accepted implementation requires no schema migration;
+   schema v5 remains the writable session language.
+
+---
+
+## Reason
+
+Atomic identity replacement preserves a truthful event history while giving a
+price move one durable all-or-nothing meaning. Old-set scanning prevents a UI
+gesture from outracing an earlier market trigger, and fresh semantic
+revalidation prevents contention from silently retargeting an order or using a
+stale reference price or sibling relationship. Keeping preview state transient
+ensures the chart never claims a durable price that persistence has not
+accepted.
+
+---
+
+## Tradeoff
+
+Every successful move creates a new protective identity and two lifecycle
+events, and contention may require a bounded reread and rescan before the
+replacement can land. This is accepted in exchange for append-only auditability,
+no-lookahead correctness, and one durable authority.
+
+---
+
+## Alternatives Considered
+
+**Mutate the existing protective price or append `AMENDED` / `PRICE_CHANGED`.**
+Rejected because it would weaken the established immutable lifecycle and make
+historical identity less exact.
+
+**Issue public cancel and create commands sequentially.** Rejected because a
+failure between commands could leave protection absent or expose an
+intermediate state and two revisions/writes.
+
+**Let `P2` participate in the pre-replacement scan.** Rejected because `P2`
+does not exist before `E` and cannot have historical trigger authority.
+
+**Keep the preview line as the displayed order while persistence is pending.**
+Rejected because transient UI state is not durable truth.
+
+---
+
+## Consequences
+
+- Working Stop Loss and Take Profit lines can be moved independently for Long
+  and Short positions when the tick-normalized candidate satisfies fresh
+  reference-price and sibling-ordering rules.
+- Invalid and same-price drops perform no protective replacement.
+- Pointer release outside the chart can finish the captured drag, while cancel,
+  Escape, ownership change, and unmount share one non-committing cleanup path.
+- Append-only CREATED / CANCELLED / FILLED history, trigger/frontier authority,
+  and the schema-v5 capability fence remain intact.
+- Auto-Bracket implementation, atomic Entry + SL + TP, bracket IDs or stored
+  linkage, mutable protective prices, `AMENDED` / `PRICE_CHANGED` events,
+  trailing stops, protected Scale-In orchestration, partial protective
+  quantities, Initial Stop conversion to executable protection, terminal
+  protective-history UI, cloud or multi-device conflict resolution, broker
+  execution or order routing, and package/version/release/deployment work remain
+  deferred and outside this decision.
+
+---
+
+## Spec References
+
+Accepted executable implementation commit
+`69beb0468bc54f373909da867e888c8057bbb337`; AD-024 for the append-only
+protective event family and non-executable Initial Stop; AD-025 for schema v5,
+canonical trigger evidence, frontier authority, and fresh semantic
+reclassification.
+
+---
+
+## Revisit Only If
+
+- Protective lifecycle history is explicitly redesigned to support amendments.
+- A durable bracket/OCO or protected Scale-In architecture is approved.
+- Initial Stop is explicitly redesigned as executable protection.
+- Conditional-order certification or canonical market-data authority changes.

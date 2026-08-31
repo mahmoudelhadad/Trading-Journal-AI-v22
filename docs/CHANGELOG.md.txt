@@ -1,3 +1,48 @@
+# Unreleased checkpoint — Replay Protective Drag & Drop
+
+Package semantic version remains **1.10.0**. This is completed local,
+unreleased work anchored to executable commit
+`69beb0468bc54f373909da867e888c8057bbb337`; it does not claim push, release,
+deployment, or tagging.
+
+## Summary
+
+- Added draggable durable-current WORKING Stop Loss and Take Profit chart lines
+  for Long and Short positions, with independent movement of either sibling.
+- Valid drops are tick-normalized and use one atomic append-only identity
+  replacement: `CANCELLED(P1, E)` followed by `CREATED(P2, E)` with a new
+  `protectiveOrderId`, one revision, and one verified write.
+- Invalid and same-price drops snap back to durable truth without persistence.
+  The drag preview is transient; the durable line remains pessimistic until the
+  replacement succeeds.
+- Preserved trigger/frontier arbitration: the old protective set is scanned
+  through the outstanding canonical interval before replacement, an earlier
+  trigger wins, and `P2` cannot trigger before it exists.
+- Preserved historical rewind behavior by keeping cursor projection separate
+  from durable-current edit authority. Pointer release outside the chart is
+  supported through the window-level drag completion path.
+- Preserved the protected Scale-In fence. Initial Stop remains non-executable
+  analytics/risk-anchor metadata.
+
+## Acceptance and verification
+
+- Automated verification: PASS.
+- Independent Final Closure: PASS.
+- Manual Browser Acceptance: PASS.
+- Commit Authorization: PASS.
+
+## Preserved and deferred
+
+- Auto-Bracket implementation; atomic Entry + SL + TP; bracket IDs or stored
+  linkage; mutable protective prices; `AMENDED` / `PRICE_CHANGED` events;
+  trailing stops; protected Scale-In orchestration; partial protective
+  quantities; Initial Stop conversion to executable protection; and terminal
+  protective-history UI remain deferred.
+- Cloud sync or multi-device conflict resolution, broker execution or order
+  routing, and package/version/release/deployment work remain out of scope.
+
+---
+
 # Unreleased checkpoint — Replay Protective Product Reachability
 
 Package semantic version remains **1.10.0**. This is completed local,

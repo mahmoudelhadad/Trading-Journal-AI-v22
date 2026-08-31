@@ -4,7 +4,7 @@ import {
   appendBacktestAction, createBacktestSession, projectBacktestSession,
   validateBacktestAction, validateBacktestSession, validateLegacyBacktestSessionV1, workingPendingOrders,
   type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
-  type ProtectiveOrderCancellation, type ProtectiveOrderCreation, type ProtectiveTrigger,
+  type ProtectiveOrderCancellation, type ProtectiveOrderCreation, type ProtectiveOrderReplacement, type ProtectiveTrigger,
 } from '@calculations/backtestSession.js';
 import { utcDayOf, type HistoricalBar } from '@apptypes/marketData.js';
 import { USER_STORAGE_LOGICAL_KEYS, createUserStorageScope, type RawStorage } from './storageNamespace.js';
@@ -99,6 +99,110 @@ const withProtectivePair = async (h: ReturnType<typeof setup>) => {
   }), progress(), ISO);
   return h;
 };
+
+describe('repository protective atomic replacement', () => {
+  const P2 = 'a2000000-0000-4000-8000-000000000009';
+  const replacement = (overrides: Partial<ProtectiveOrderReplacement> = {}): ProtectiveOrderReplacement => ({
+    protectiveOrderId: PROTECTIVE_ID, newProtectiveOrderId: P2,
+    price: 99.5, capturedReferencePrice: 100.13, ...overrides,
+  });
+
+  it('uses one verified envelope write and recovers the exact contiguous pair', async () => {
+    const h = await withProtectiveOrder(setup());
+    const writes = h.storage.writes;
+    const first = await h.repository.replaceProtectiveOrder(SID, 3, replacement(), progress(), ISO);
+    expect(first).toMatchObject({ ok: true });
+    expect(h.storage.writes).toBe(writes + 1);
+    expect(storedSession(h).protectionEvents.slice(-2)).toEqual([
+      { kind: 'CANCELLED', protectiveOrderId: PROTECTIVE_ID, eventUtcMs: T0 },
+      { kind: 'CREATED', protectiveOrderId: P2, tradeId: TID, eventUtcMs: T0,
+        type: 'stop_loss', price: 99.5, capturedReferencePrice: 100.13 },
+    ]);
+    const after = h.storage.writes;
+    expect(await h.repository.replaceProtectiveOrder(SID, 3, replacement(), progress(), ISO))
+      .toMatchObject({ ok: true, idempotent: true });
+    expect(h.storage.writes).toBe(after);
+  });
+
+  it('reports divergent P2 meaning as id_collision', async () => {
+    const h = await withProtectiveOrder(setup());
+    expect((await h.repository.replaceProtectiveOrder(SID, 3, replacement(), progress(), ISO)).ok).toBe(true);
+    expect(await h.repository.replaceProtectiveOrder(SID, 3,
+      replacement({ price: 99.25 }), progress(), ISO)).toMatchObject({ ok: false, code: 'id_collision' });
+    expect(await h.repository.replaceProtectiveOrder(SID, 3,
+      replacement({ capturedReferencePrice: 100.5 }), progress(), ISO))
+      .toMatchObject({ ok: false, code: 'id_collision' });
+  });
+
+  it('requires pair adjacency rather than matching P1/P2 facts found elsewhere', async () => {
+    const h = await withProtectiveOrder(setup());
+    expect((await h.repository.replaceProtectiveOrder(SID, 3, replacement(), progress(), ISO)).ok).toBe(true);
+    expect((await h.repository.createProtectiveOrder(SID, 4, protectiveCreation({
+      protectiveOrderId: PROTECTIVE_ID_2, type: 'take_profit', price: 100.25,
+    }), progress(), ISO)).ok).toBe(true);
+    const envelope = JSON.parse(h.storage.values.get(h.key)!);
+    const events = envelope.sessions[SID].protectionEvents;
+    envelope.sessions[SID].protectionEvents = [events[0], events[1], events[3], events[2]];
+    expect(validateBacktestSession(envelope.sessions[SID])).toBe(true);
+    h.storage.values.set(h.key, JSON.stringify(envelope));
+    expect(await h.repository.replaceProtectiveOrder(SID, 3, replacement(), progress(), ISO))
+      .toMatchObject({ ok: false, code: 'id_collision' });
+  });
+
+  it.each([
+    ['same price', { price: 99.75 }, 'invalid_protection'],
+    ['off tick', { price: 99.6 }, 'invalid_protection'],
+    ['wrong Q side', { price: 100.25, capturedReferencePrice: 100 }, 'invalid_protection'],
+    ['invalid P2', { newProtectiveOrderId: 'bad' }, 'invalid_protection'],
+    ['reused P1', { newProtectiveOrderId: PROTECTIVE_ID }, 'invalid_protection'],
+  ] as const)('performs no write for %s', async (_label, overrides, code) => {
+    const h = await withProtectiveOrder(setup());
+    const writes = h.storage.writes;
+    expect(await h.repository.replaceProtectiveOrder(SID, 3,
+      replacement(overrides as Partial<ProtectiveOrderReplacement>), progress(), ISO))
+      .toMatchObject({ ok: false, code });
+    expect(h.storage.writes).toBe(writes);
+    expect(storedSession(h).revision).toBe(3);
+  });
+
+  it('enforces behind/equal/ahead frontier and revision ordering', async () => {
+    const ahead = await withProtectiveOrder(setup());
+    expect(await ahead.repository.replaceProtectiveOrder(
+      SID, 3, replacement(), progress(T0 + 60_000), ISO,
+    )).toMatchObject({ ok: false, code: 'frontier_unresolved' });
+    expect((await ahead.repository.advanceConditionalOrderFrontier(SID, 3, T0 + 120_000)).ok).toBe(true);
+    expect(await ahead.repository.replaceProtectiveOrder(
+      SID, 4, replacement(), progress(T0 + 60_000), ISO,
+    )).toMatchObject({ ok: false, code: 'behind_frontier' });
+    expect(await ahead.repository.replaceProtectiveOrder(
+      SID, 3, replacement(), progress(T0 + 120_000), ISO,
+    )).toMatchObject({ ok: false, code: 'stale_revision' });
+    expect(await ahead.repository.replaceProtectiveOrder(
+      SID, 4, replacement(), progress(T0 + 120_000), ISO,
+    )).toMatchObject({ ok: true });
+  });
+
+  it('recovers the exact pair after later legal P2 terminal history', async () => {
+    const h = await withProtectiveOrder(setup());
+    expect((await h.repository.replaceProtectiveOrder(SID, 3, replacement(), progress(), ISO)).ok).toBe(true);
+    expect((await h.repository.cancelProtectiveOrder(SID, 4,
+      { protectiveOrderId: P2, tradeId: TID }, progress(), ISO)).ok).toBe(true);
+    const writes = h.storage.writes;
+    expect(await h.repository.replaceProtectiveOrder(SID, 3, replacement(), progress(), ISO))
+      .toMatchObject({ ok: true, idempotent: true });
+    expect(h.storage.writes).toBe(writes);
+  });
+
+  it('never treats P1 terminal with P2 absent as recoverable success', async () => {
+    const h = await withProtectiveOrder(setup());
+    expect((await h.repository.cancelProtectiveOrder(SID, 3, protectiveCancellation(), progress(), ISO)).ok)
+      .toBe(true);
+    const writes = h.storage.writes;
+    expect(await h.repository.replaceProtectiveOrder(SID, 3, replacement(), progress(), ISO))
+      .toMatchObject({ ok: false, code: 'invalid_protection' });
+    expect(h.storage.writes).toBe(writes);
+  });
+});
 
 describe('B2e-f1 A.3 — repository protective create', () => {
   it('uses the shared lock and performs one verified write with one revision bump', async () => {

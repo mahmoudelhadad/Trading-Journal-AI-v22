@@ -1860,6 +1860,18 @@ describe('ReplayChart protective lines', () => {
     protectiveOrderId, type, price,
     title: `${type === 'stop_loss' ? 'STOP LOSS' : 'TAKE PROFIT'} ${String(price)}`,
   });
+  const pointer = (type: string, clientY: number, clientX = 400, init: PointerEventInit = {}) =>
+    new PointerEvent(type, { clientX, clientY, bubbles: true, cancelable: true,
+      button: 0, pointerId: 17, ...init });
+  const down = (clientY: number, clientX = 400, init: PointerEventInit = {}) => {
+    const event = pointer('pointerdown', clientY, clientX, init);
+    act(() => { stubChartElementRect().dispatchEvent(event); });
+    return event;
+  };
+  const move = (clientY: number, init: PointerEventInit = {}) =>
+    act(() => { window.dispatchEvent(pointer('pointermove', clientY, 400, init)); });
+  const up = (clientY: number, clientX = 400, init: PointerEventInit = {}) =>
+    act(() => { window.dispatchEvent(pointer('pointerup', clientY, clientX, init)); });
 
   it('renders zero, one, or two native non-draggable lines with risk/reward colours', async () => {
     const view = await render({ protectiveLines: [] });
@@ -1874,6 +1886,122 @@ describe('ReplayChart protective lines', () => {
     }
     await view.rerender({ protectiveLines: [line('tp', 'take_profit', 102)] });
     expect(chartMocks.removePriceLine).toHaveBeenCalledTimes(1);
+  });
+
+  it('hits the unique closest actionable protective line and commits an outside release', async () => {
+    const onProtectivePriceCommit = vi.fn();
+    await render({
+      protectiveLines: [line('sl', 'stop_loss', 4800), line('tp', 'take_profit', 4810)],
+      protectiveDragEnabledIds: ['sl'], protectiveOwnerKey: 'session|series', protectiveTickSize: 0.25,
+      protectiveCandidateValid: () => true, onProtectivePriceCommit,
+    });
+    const element = stubChartElementRect();
+    act(() => { element.dispatchEvent(new PointerEvent('pointerdown', {
+      clientX: 400, clientY: 220, bubbles: true, cancelable: true, button: 0, pointerId: 17,
+    })); });
+    act(() => { window.dispatchEvent(new PointerEvent('pointerup', {
+      clientX: 5000, clientY: 320, bubbles: true, cancelable: true, button: 0, pointerId: 17,
+    })); });
+    expect(onProtectivePriceCommit).toHaveBeenCalledWith('sl', 4700);
+  });
+
+  it.each([
+    ['positive four-pixel boundary', 224, true],
+    ['negative four-pixel boundary', 216, true],
+    ['positive five-pixel miss', 225, false],
+    ['negative five-pixel miss', 215, false],
+  ] as const)('%s', async (_label, clientY, grabbed) => {
+    const commit = vi.fn();
+    await render({ protectiveLines: [line('sl', 'stop_loss', 4800)],
+      protectiveDragEnabledIds: ['sl'], protectiveTickSize: 0.25,
+      protectiveCandidateValid: () => true, onProtectivePriceCommit: commit });
+    expect(down(clientY).defaultPrevented).toBe(grabbed);
+    up(320);
+    expect(commit).toHaveBeenCalledTimes(grabbed ? 1 : 0);
+  });
+
+  it('selects none when two actionable lines are equally closest', async () => {
+    const commit = vi.fn();
+    await render({ protectiveLines: [line('sl', 'stop_loss', 4799), line('tp', 'take_profit', 4801)],
+      protectiveDragEnabledIds: ['sl', 'tp'], protectiveTickSize: 0.25,
+      protectiveCandidateValid: () => true, onProtectivePriceCommit: commit });
+    expect(down(220).defaultPrevented).toBe(false);
+    up(320);
+    expect(commit).not.toHaveBeenCalled();
+  });
+
+  it('ignores a non-primary pointer and a non-left button', async () => {
+    const commit = vi.fn();
+    await render({ protectiveLines: [line('sl', 'stop_loss', 4800)],
+      protectiveDragEnabledIds: ['sl'], protectiveTickSize: 0.25,
+      protectiveCandidateValid: () => true, onProtectivePriceCommit: commit });
+    expect(down(220, 400, { pointerType: 'touch', isPrimary: false }).defaultPrevented).toBe(false);
+    expect(down(220, 400, { button: 2 }).defaultPrevented).toBe(false);
+    expect(commit).not.toHaveBeenCalled();
+  });
+
+  it('renders an INVALID transient preview and refuses its commit', async () => {
+    const commit = vi.fn();
+    await render({ protectiveLines: [line('sl', 'stop_loss', 4800)],
+      protectiveDragEnabledIds: ['sl'], protectiveTickSize: 0.25,
+      protectiveCandidateValid: () => false, onProtectivePriceCommit: commit });
+    down(220); move(320);
+    expect(chartMocks.createPriceLine.mock.calls.map((call) => call[0]))
+      .toContainEqual(expect.objectContaining({ price: 4700, title: 'INVALID 4700', color: SHORT }));
+    up(320);
+    expect(commit).not.toHaveBeenCalled();
+  });
+
+  it('removes the preview before invoking asynchronous persistence', async () => {
+    const commit = vi.fn(() => {
+      expect(chartMocks.removePriceLine).toHaveBeenCalledTimes(1);
+    });
+    await render({ protectiveLines: [line('sl', 'stop_loss', 4800)],
+      protectiveDragEnabledIds: ['sl'], protectiveTickSize: 0.25,
+      protectiveCandidateValid: () => true, onProtectivePriceCommit: commit });
+    down(220); move(320); up(320);
+    expect(commit).toHaveBeenCalledTimes(1);
+  });
+
+  it('commits nothing when released at the durable price', async () => {
+    const commit = vi.fn();
+    await render({ protectiveLines: [line('sl', 'stop_loss', 4800)],
+      protectiveDragEnabledIds: ['sl'], protectiveTickSize: 0.25,
+      protectiveCandidateValid: () => true, onProtectivePriceCommit: commit });
+    chartMocks.coordinateToPrice.mockReturnValueOnce(4800);
+    down(220); up(220);
+    expect(commit).not.toHaveBeenCalled();
+  });
+
+  it.each(['pointercancel', 'Escape'] as const)('cleans up on %s without committing', async (ending) => {
+    const commit = vi.fn();
+    await render({ protectiveLines: [line('sl', 'stop_loss', 4800)],
+      protectiveDragEnabledIds: ['sl'], protectiveTickSize: 0.25,
+      protectiveCandidateValid: () => true, onProtectivePriceCommit: commit });
+    down(220); move(320);
+    act(() => {
+      if (ending === 'pointercancel') window.dispatchEvent(pointer('pointercancel', 320));
+      else window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    });
+    expect(commit).not.toHaveBeenCalled();
+    expect(chartMocks.removePriceLine).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['eligibility loss', { protectiveDragEnabledIds: [] }],
+    ['owner change', { protectiveOwnerKey: 'owner-2' }],
+    ['target removal', { protectiveLines: [] }],
+  ] as const)('cleans up on %s', async (_label, patch) => {
+    const commit = vi.fn();
+    const base: Partial<ReplayChartProps> = { protectiveLines: [line('sl', 'stop_loss', 4800)],
+      protectiveDragEnabledIds: ['sl'], protectiveOwnerKey: 'owner-1', protectiveTickSize: 0.25,
+      protectiveCandidateValid: () => true, onProtectivePriceCommit: commit };
+    const view = await render(base);
+    down(220); move(320);
+    await view.rerender({ ...base, ...patch });
+    up(320);
+    expect(commit).not.toHaveBeenCalled();
+    expect(chartMocks.removePriceLine).toHaveBeenCalledTimes(_label === 'target removal' ? 2 : 1);
   });
 });
 

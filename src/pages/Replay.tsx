@@ -20,9 +20,11 @@ import {
   resolveReplayStatusOhlc, resolveReplayStatusOhlcVisible,
 } from '@calculations/replayStatusLine.js';
 import {
-  canCancelPendingOrder, canEditPendingOrderPrice, canPlacePendingOrder, canPlaceProtectiveOrder,
+  canCancelPendingOrder, canEditPendingOrderPrice, canEditProtectiveOrderPrice,
+  canPlacePendingOrder, canPlaceProtectiveOrder,
   chipPendingOrder, chipProtectiveOrders,
-  isStepBackEnabled, lastRevealedClose, roundPriceToTick, selectBarTargetCursor, tickDecimals,
+  isStepBackEnabled, isValidProtectiveReplacementPrice, lastRevealedClose,
+  roundPriceToTick, selectBarTargetCursor, tickDecimals,
 } from '@calculations/replayWorkspace.js';
 import { useReplayWorkspace, type ResolvedNavTransition } from '@hooks/useReplayWorkspace.js';
 import type { PriceFormatCustom } from 'lightweight-charts';
@@ -195,6 +197,9 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
   const protectiveChips = useMemo(
     () => eligibility.eligible ? chipProtectiveOrders(sessions.activeSession, snapshot.nowUtcMs) : [],
     [eligibility.eligible, sessions.activeSession, snapshot.nowUtcMs]);
+  const protectiveDragEnabledIds = useMemo(() => protectiveChips
+    .filter((order) => canEditProtectiveOrderPrice(sessions, snapshot, order.protectiveOrderId))
+    .map((order) => order.protectiveOrderId), [protectiveChips, sessions, snapshot]);
   /*
    * B2e-e — the PRICE-EDIT authority, and the fourth distinct question.
    *
@@ -216,6 +221,9 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
    */
   const commitPendingPrice = useCallback((orderId: string, price: number) => {
     void sessions.replacePendingOrderPrice(orderId, price);
+  }, [sessions]);
+  const commitProtectivePrice = useCallback((protectiveOrderId: string, price: number) => {
+    void sessions.replaceProtectiveOrderPrice?.(protectiveOrderId, price);
   }, [sessions]);
   // B2d Phase 4 — one shared Order Quantity / Initial Stop for the whole
   // workspace. Transient UI text: nothing here is parsed, executed or persisted.
@@ -378,6 +386,10 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
    * every execution stays inside the released `sessions` command path.
    */
   const advisoryClose = useMemo(() => lastRevealedClose(snapshot.bars), [snapshot.bars]);
+  const protectiveCandidateValid = useCallback((protectiveOrderId: string, price: number) =>
+    isValidProtectiveReplacementPrice(
+      sessions, snapshot, protectiveOrderId, price, advisoryClose,
+    ), [advisoryClose, sessions, snapshot]);
   const contextRequest = workspace.contextRequest;
   const closeContextRequest = workspace.closeContextRequest;
   // The menu is anchored to one chart state; a series, timeframe or bar-window
@@ -666,7 +678,12 @@ export function ReplayPage({ snapshot, actions, sessions, settings, onUpdateSett
             canvas={canvas} priceFormat={priceFormat}
             pendingDragEnabled={pendingEditEnabled} pendingOwnerKey={pendingOwnerKey}
             pendingTickSize={getFuturesInstrument(snapshot.series.root).tickSize}
-            onPendingPriceCommit={commitPendingPrice} />
+            onPendingPriceCommit={commitPendingPrice}
+            protectiveDragEnabledIds={protectiveDragEnabledIds}
+            protectiveOwnerKey={pendingOwnerKey}
+            protectiveTickSize={getFuturesInstrument(snapshot.series.root).tickSize}
+            protectiveCandidateValid={protectiveCandidateValid}
+            onProtectivePriceCommit={commitProtectivePrice} />
           <ReplayQuickTrade sessions={sessions}
             orderQuantityText={workspace.orderQuantityText}
             onOrderQuantityTextChange={workspace.setOrderQuantityText}

@@ -3,7 +3,7 @@ import {
   advanceConditionalOrderFrontier, appendBacktestAction, appendCertifiedManualExit,
   appendPendingOrderCancelled, appendPendingOrderCreated,
   appendPendingOrderFill, appendPendingOrderReplaced, buildPendingFillEntryAction, canonicalActionEqual,
-  appendProtectiveOrderCancelled, appendProtectiveOrderCreated, appendProtectiveTrigger,
+  appendProtectiveOrderCancelled, appendProtectiveOrderCreated, appendProtectiveOrderReplaced, appendProtectiveTrigger,
   buildCertifiedManualExitAction, buildProtectiveTriggerExitAction,
   canonicalProtectiveDecisionEqual, isUuid, projectBacktestSession,
   resolvePendingFillDecision, resolveProtectiveTriggerDecision,
@@ -13,7 +13,7 @@ import {
   validateLegacyBacktestSessionV1, validateLegacyBacktestSessionV2,
   validateLegacyBacktestSessionV3, validateLegacyBacktestSessionV4, workingPendingOrders,
   type CertifiedManualExit, type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
-  type ProtectiveOrderCancellation, type ProtectiveOrderCreation, type ProtectiveTrigger,
+  type ProtectiveOrderCancellation, type ProtectiveOrderCreation, type ProtectiveOrderReplacement, type ProtectiveTrigger,
 } from '@calculations/backtestSession.js';
 import { workingProtectiveOrders } from '@calculations/protectiveOrder.js';
 import {
@@ -216,6 +216,10 @@ export interface BacktestProtectiveOrderCommands {
   ): Promise<BacktestProtectiveOrderResult>;
   cancelProtectiveOrder(
     sessionId: string, expectedRevision: number, cancellation: ProtectiveOrderCancellation,
+    progress: SessionProgress, updatedAt: string,
+  ): Promise<BacktestProtectiveOrderResult>;
+  replaceProtectiveOrder(
+    sessionId: string, expectedRevision: number, replacement: ProtectiveOrderReplacement,
     progress: SessionProgress, updatedAt: string,
   ): Promise<BacktestProtectiveOrderResult>;
   resolveProtectiveTrigger(
@@ -683,6 +687,78 @@ export function createBacktestSessionRepository(
         catch (error) {
           return failProtection(error instanceof Error && error.message === 'frontier_unresolved'
             ? 'frontier_unresolved' : 'invalid_protection');
+        }
+        const nextEnvelope = { ...envelope, sessions: { ...envelope.sessions, [sessionId]: next } };
+        const write = verifiedWrite(nextEnvelope);
+        return write.ok ? { ok: true, value: cloneSession(write.value.sessions[sessionId]) } : write;
+      });
+    },
+
+    replaceProtectiveOrder(
+      sessionId: string, expectedRevision: number, replacement: ProtectiveOrderReplacement,
+      progress: SessionProgress, updatedAt: string,
+    ): Promise<BacktestProtectiveOrderResult> {
+      return lockedProtection(async () => {
+        const read = readExisting();
+        if (!read.ok) return read;
+        const envelope = read.value;
+        if (envelope === null || envelope.sessions[sessionId] === undefined) return failProtection('not_found');
+        const persisted = envelope.sessions[sessionId];
+        if (!isUuid(replacement.protectiveOrderId) || !isUuid(replacement.newProtectiveOrderId)
+          || replacement.protectiveOrderId === replacement.newProtectiveOrderId) {
+          return failProtection('invalid_protection');
+        }
+        const created = persisted.protectionEvents.find(
+          (event): event is ProtectiveOrderCreatedEvent => event.kind === 'CREATED'
+            && event.protectiveOrderId === replacement.protectiveOrderId,
+        );
+        if (created === undefined) return failProtection('invalid_protection');
+        const p2Events = persisted.protectionEvents.filter(
+          (event) => event.protectiveOrderId === replacement.newProtectiveOrderId,
+        );
+        if (p2Events.length > 0) {
+          const recreatedIndex = persisted.protectionEvents.findIndex(
+            (event) => event.kind === 'CREATED'
+              && event.protectiveOrderId === replacement.newProtectiveOrderId,
+          );
+          const recreated = recreatedIndex < 0 ? undefined
+            : persisted.protectionEvents[recreatedIndex] as ProtectiveOrderCreatedEvent;
+          const cancelled = recreatedIndex > 0 ? persisted.protectionEvents[recreatedIndex - 1] : undefined;
+          const landed = cancelled?.kind === 'CANCELLED'
+            && cancelled.protectiveOrderId === replacement.protectiveOrderId
+            && cancelled.eventUtcMs === progress.cursorUtcMs
+            && recreated?.kind === 'CREATED'
+            && recreated.protectiveOrderId === replacement.newProtectiveOrderId
+            && recreated.eventUtcMs === progress.cursorUtcMs
+            && recreated.tradeId === created.tradeId
+            && recreated.type === created.type
+            && recreated.price === replacement.price
+            && recreated.capturedReferencePrice === replacement.capturedReferencePrice;
+          return landed
+            ? { ok: true, value: cloneSession(persisted), idempotent: true }
+            : failProtection('id_collision');
+        }
+        const terminal = persisted.protectionEvents.find(
+          (event) => event.kind !== 'CREATED'
+            && event.protectiveOrderId === replacement.protectiveOrderId,
+        );
+        if (terminal !== undefined || !workingProtectiveOrders(persisted.protectionEvents)
+          .some((order) => order.protectiveOrderId === replacement.protectiveOrderId)) {
+          return failProtection('invalid_protection');
+        }
+        if (progress.cursorUtcMs < persisted.conditionalOrderFrontierUtcMs) {
+          return failProtection('behind_frontier');
+        }
+        if (progress.cursorUtcMs > persisted.conditionalOrderFrontierUtcMs) {
+          return failProtection('frontier_unresolved');
+        }
+        if (persisted.revision !== expectedRevision) return failProtection('stale_revision');
+        let next: BacktestSession;
+        try { next = appendProtectiveOrderReplaced(persisted, replacement, progress, updatedAt); }
+        catch (error) {
+          const message = error instanceof Error ? error.message : '';
+          return failProtection(message === 'behind_frontier' || message === 'frontier_unresolved'
+            ? message : 'invalid_protection');
         }
         const nextEnvelope = { ...envelope, sessions: { ...envelope.sessions, [sessionId]: next } };
         const write = verifiedWrite(nextEnvelope);

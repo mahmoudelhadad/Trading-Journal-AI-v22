@@ -3,16 +3,17 @@ import {
   advanceConditionalOrderFrontier, appendBacktestAction, appendCertifiedManualExit,
   appendPendingOrderCancelled, appendPendingOrderCreated,
   appendPendingOrderFill, appendPendingOrderReplaced, appendProtectiveOrderCancelled,
-  appendProtectiveOrderCreated, appendProtectiveTrigger, calculateClosedTrade, canonicalActionEqual,
+  appendProtectiveOrderCreated, appendProtectiveOrderReplaced, appendProtectiveTrigger, calculateClosedTrade, canonicalActionEqual,
   createBacktestSession, projectBacktestSession,
   upgradeLegacyBacktestSession, upgradeLegacyBacktestSessionV2, validateBacktestAction, validateBacktestSession,
   validateExecutionFill, validateLegacyBacktestSessionV1, validateLegacyBacktestSessionV2, workingPendingOrders,
   type CertifiedManualExit, type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
-  type ProtectiveOrderCancellation, type ProtectiveOrderCreation, type ProtectiveTrigger,
+  type ProtectiveOrderCancellation, type ProtectiveOrderCreation, type ProtectiveOrderReplacement, type ProtectiveTrigger,
 } from './backtestSession.js';
 import type { BacktestAction, BacktestEntryAction, BacktestSession } from '@apptypes/backtestSession.js';
 import type { HistoricalBar } from '@apptypes/marketData.js';
 import type { PendingOrderEvent, PendingOrderType } from '@apptypes/pendingOrder.js';
+import { workingProtectiveOrders } from './protectiveOrder.js';
 
 const SESSION_ID = '11111111-1111-4111-8111-111111111111';
 const ENTRY_ID = '22222222-2222-4222-8222-222222222222';
@@ -325,6 +326,140 @@ describe('B2e-f1 A.3 protective cancel domain', () => {
     const certified = advanceConditionalOrderFrontier(before, T0 + 60_000);
     const after = appendProtectiveOrderCancelled(certified, protectionCancel(), progress(T0 + 60_000), ISO);
     expect(after.conditionalOrderFrontierUtcMs).toBe(T0 + 60_000);
+  });
+});
+
+describe('Replay protective atomic identity replacement', () => {
+  const P2 = 'a1000000-0000-4000-8000-000000000009';
+  const replacement = (overrides: Partial<ProtectiveOrderReplacement> = {}): ProtectiveOrderReplacement => ({
+    protectiveOrderId: PROTECTION_ID, newProtectiveOrderId: P2,
+    price: 99.5, capturedReferencePrice: 100.13, ...overrides,
+  });
+
+  it('appends contiguous CANCELLED P1 / CREATED P2 with one revision and a new identity', () => {
+    const before = appendProtectiveOrderCreated(openSession(), protection(), progress(), ISO);
+    const after = appendProtectiveOrderReplaced(before, replacement(), progress(), ISO);
+    expect(after.revision).toBe(before.revision + 1);
+    expect(after.protectionEvents.slice(-2)).toEqual([
+      { kind: 'CANCELLED', protectiveOrderId: PROTECTION_ID, eventUtcMs: T0 },
+      { kind: 'CREATED', protectiveOrderId: P2, tradeId: TRADE_ID,
+        eventUtcMs: T0, type: 'stop_loss', price: 99.5, capturedReferencePrice: 100.13 },
+    ]);
+    expect(after.conditionalOrderFrontierUtcMs).toBe(before.conditionalOrderFrontierUtcMs);
+    expect(after.actions).toEqual(before.actions);
+    expect(validateBacktestSession(after)).toBe(true);
+  });
+
+  it.each([
+    ['long SL alone', 'long', 'stop_loss', 99.75, 99.5, false],
+    ['long SL paired', 'long', 'stop_loss', 99.75, 99.5, true],
+    ['long TP alone', 'long', 'take_profit', 100.25, 100.5, false],
+    ['long TP paired', 'long', 'take_profit', 100.25, 100.5, true],
+    ['short SL alone', 'short', 'stop_loss', 100.25, 100.5, false],
+    ['short SL paired', 'short', 'stop_loss', 100.25, 100.5, true],
+    ['short TP alone', 'short', 'take_profit', 99.75, 99.5, false],
+    ['short TP paired', 'short', 'take_profit', 99.75, 99.5, true],
+  ] as const)('replaces %s while preserving type/trade/sibling', (
+    _label, side, type, oldPrice, newPrice, paired,
+  ) => {
+    const before = protectiveReady(side, type, paired);
+    const siblingBefore = workingProtectiveOrders(before.protectionEvents)
+      .find((order) => order.protectiveOrderId !== PROTECTION_ID);
+    expect(workingProtectiveOrders(before.protectionEvents)
+      .find((order) => order.protectiveOrderId === PROTECTION_ID)?.price).toBe(oldPrice);
+    const after = appendProtectiveOrderReplaced(before, replacement({
+      price: newPrice, capturedReferencePrice: 100,
+    }), progress(), ISO);
+    const working = workingProtectiveOrders(after.protectionEvents);
+    expect(working.find((order) => order.protectiveOrderId === P2)).toMatchObject({
+      tradeId: TRADE_ID, type, price: newPrice, capturedReferencePrice: 100,
+    });
+    expect(working.find((order) => order.protectiveOrderId === PROTECTION_ID)).toBeUndefined();
+    if (paired) expect(working.find((order) => order.protectiveOrderId === siblingBefore!.protectiveOrderId))
+      .toEqual(siblingBefore);
+    expect(validateBacktestSession(after)).toBe(true);
+  });
+
+  it.each([
+    ['off tick', { price: 99.6 }],
+    ['zero price', { price: 0 }],
+    ['negative price', { price: -1 }],
+    ['NaN price', { price: Number.NaN }],
+    ['infinite price', { price: Number.POSITIVE_INFINITY }],
+    ['zero Q', { capturedReferencePrice: 0 }],
+    ['negative Q', { capturedReferencePrice: -1 }],
+    ['NaN Q', { capturedReferencePrice: Number.NaN }],
+    ['invalid P1', { protectiveOrderId: 'bad' }],
+    ['invalid P2', { newProtectiveOrderId: 'bad' }],
+    ['same identity', { newProtectiveOrderId: PROTECTION_ID }],
+    ['unknown P1', { protectiveOrderId: 'a1000000-0000-4000-8000-000000000088' }],
+  ] as const)('rejects malformed replacement: %s', (_label, overrides) => {
+    const before = appendProtectiveOrderCreated(openSession(), protection(), progress(), ISO);
+    expect(() => appendProtectiveOrderReplaced(before,
+      replacement(overrides as Partial<ProtectiveOrderReplacement>), progress(), ISO))
+      .toThrow('invalid_protection');
+  });
+
+  it.each([
+    ['long SL equals Q', 'long', 'stop_loss', 100, 100],
+    ['long SL above Q', 'long', 'stop_loss', 100.25, 100],
+    ['long TP equals Q', 'long', 'take_profit', 100, 100],
+    ['long TP below Q', 'long', 'take_profit', 99.75, 100],
+    ['short SL equals Q', 'short', 'stop_loss', 100, 100],
+    ['short SL below Q', 'short', 'stop_loss', 99.75, 100],
+    ['short TP equals Q', 'short', 'take_profit', 100, 100],
+    ['short TP above Q', 'short', 'take_profit', 100.25, 100],
+  ] as const)('enforces strict Q relation: %s', (_label, side, type, price, q) => {
+    const before = protectiveReady(side, type);
+    expect(() => appendProtectiveOrderReplaced(before, replacement({
+      price, capturedReferencePrice: q,
+    }), progress(), ISO)).toThrow('invalid_protection');
+  });
+
+  it('requires E exactly at F and preserves cursor/view metadata from progress', () => {
+    const before = appendProtectiveOrderCreated(openSession(), protection(), progress(), ISO);
+    expect(() => appendProtectiveOrderReplaced(before, replacement(), progress(T0 + 60_000), ISO))
+      .toThrow('frontier_unresolved');
+    const certified = advanceConditionalOrderFrontier(before, T0 + 120_000);
+    expect(() => appendProtectiveOrderReplaced(certified, replacement(), progress(T0 + 60_000), ISO))
+      .toThrow('behind_frontier');
+    const after = appendProtectiveOrderReplaced(certified, replacement(), {
+      cursorUtcMs: T0 + 120_000, displayTimeframe: '15m', speed: 5,
+    }, '2026-08-14T13:00:00.000Z');
+    expect(after).toMatchObject({ cursorUtcMs: T0 + 120_000, displayTimeframe: '15m', speed: 5,
+      updatedAt: '2026-08-14T13:00:00.000Z', conditionalOrderFrontierUtcMs: T0 + 120_000 });
+  });
+
+  it('rejects cancelled and filled P1 and never reuses a P2 identity from history', () => {
+    const before = appendProtectiveOrderCreated(openSession(), protection(), progress(), ISO);
+    const cancelled = appendProtectiveOrderCancelled(before, protectionCancel(), progress(), ISO);
+    expect(() => appendProtectiveOrderReplaced(cancelled, replacement(), progress(), ISO))
+      .toThrow('invalid_protection');
+    const reusedP2 = appendProtectiveOrderCancelled(
+      appendProtectiveOrderCreated(openSession(), protection({ protectiveOrderId: P2 }), progress(), ISO),
+      { protectiveOrderId: P2, tradeId: TRADE_ID }, progress(), ISO);
+    const withP1 = appendProtectiveOrderCreated(reusedP2, protection(), progress(), ISO);
+    expect(() => appendProtectiveOrderReplaced(withP1, replacement(), progress(), ISO))
+      .toThrow('invalid_protection');
+    const filled = appendProtectiveTrigger(protectiveReady('long', 'stop_loss'),
+      protectiveTriggerCommand('long', 'stop_loss'), ISO);
+    expect(() => appendProtectiveOrderReplaced(filled, replacement(), progress(TRIGGER_CLOSE), ISO))
+      .toThrow();
+  });
+
+  it('rejects same-price, wrong-side Q and a candidate crossing its unchanged sibling', () => {
+    const stop = appendProtectiveOrderCreated(openSession(), protection(), progress(), ISO);
+    expect(() => appendProtectiveOrderReplaced(stop, replacement({ price: 99.75 }), progress(), ISO))
+      .toThrow('invalid_protection');
+    expect(() => appendProtectiveOrderReplaced(stop,
+      replacement({ price: 100.25, capturedReferencePrice: 100 }), progress(), ISO))
+      .toThrow('invalid_protection');
+    const pair = appendProtectiveOrderCreated(stop, protection({
+      protectiveOrderId: 'a1000000-0000-4000-8000-000000000003', type: 'take_profit', price: 101,
+    }), progress(), ISO);
+    expect(() => appendProtectiveOrderReplaced(pair,
+      replacement({ price: 101.25, capturedReferencePrice: 102 }), progress(), ISO))
+      .toThrow('invalid_protection');
   });
 });
 const entry = (overrides: Partial<BacktestEntryAction> = {}): BacktestEntryAction => ({

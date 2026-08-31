@@ -28,11 +28,11 @@ import {
   isTradingMutationDisabled, lastRevealedClose, parseEntryIntent, parseInitialStop,
   parseOrderQuantity, pushNavState, redoNav, roundPriceToTick, selectBarTargetCursor, tickDecimals,
   undoNav,
-  canCancelPendingOrder, canCancelProtectiveOrder, canEditPendingOrderPrice, canPlacePendingOrder,
+  canCancelPendingOrder, canCancelProtectiveOrder, canEditPendingOrderPrice, canEditProtectiveOrderPrice, canPlacePendingOrder,
   canPlaceProtectiveOrder, chipPendingOrder, chipProtectiveOrders,
   durableWorkingPendingOrder,
   hasDurableWorkingPendingOrder, isPendingOrderBlockingMarketAction, visibleWorkingPendingOrder,
-  visibleWorkingProtectiveOrders,
+  visibleWorkingProtectiveOrders, isValidProtectiveReplacementPrice,
   type NavHistory, type TradingMutationState, type WorkspaceNavState,
 } from './replayWorkspace.js';
 import {
@@ -180,7 +180,9 @@ describe('protective placement and chip authority', () => {
     availability: { available: true }, coverageStartUtcMs: null, coverageEndUtcMs: null,
     loading: false, importing: false, error: null, canonicalBarrier: null,
   };
-  const gate = (activeSession: BacktestSession) => ({ pending: false, safetyBlocked: false, activeSession, projection: { rewound: false } });
+  const gate = (activeSession: BacktestSession, overrides: Partial<{
+    pending: boolean; safetyBlocked: boolean; projection: { rewound: boolean };
+  }> = {}) => ({ pending: false, safetyBlocked: false, activeSession, projection: { rewound: false }, ...overrides });
 
   it('pins strict Long inequalities, duplicate omission, and sibling ordering', () => {
     expect(canPlaceProtectiveOrder(gate(opened), snapshot, 'stop_loss', 99, 100)).toBe(true);
@@ -235,6 +237,54 @@ describe('protective placement and chip authority', () => {
       { protectiveOrderId: SL, tradeId: TID }, laterProgress, '2016-03-01T00:01:00.000Z');
     expect(visibleWorkingProtectiveOrders(historical, T0)).toHaveLength(1);
     expect(chipProtectiveOrders(historical, T0)).toEqual([]);
+  });
+
+  it('offers protective editing only for the exact cursor-visible durable-current identity', () => {
+    const working = appendProtectiveOrderCreated(opened,
+      { protectiveOrderId: SL, tradeId: TID, type: 'stop_loss', price: 99, capturedReferencePrice: 100 }, progress,
+      '2016-03-01T00:00:00.000Z');
+    expect(canEditProtectiveOrderPrice(gate(working), snapshot, SL)).toBe(true);
+    const laterProgress = { ...progress, cursorUtcMs: T0 + MINUTE_MS };
+    const historical = appendProtectiveOrderCancelled(
+      advanceConditionalOrderFrontier(working, laterProgress.cursorUtcMs),
+      { protectiveOrderId: SL, tradeId: TID }, laterProgress, '2016-03-01T00:01:00.000Z');
+    expect(visibleWorkingProtectiveOrders(historical, T0)).toHaveLength(1);
+    expect(canEditProtectiveOrderPrice(gate(historical), snapshot, SL)).toBe(false);
+  });
+
+  it.each([
+    ['unknown identity', {}, {}, 'cccccccc-3333-4333-8333-333333333399'],
+    ['pending command', { pending: true }, {}, SL],
+    ['safety block', { safetyBlocked: true }, {}, SL],
+    ['rewound projection', { projection: { rewound: true } }, {}, SL],
+    ['loading runtime', {}, { loading: true }, SL],
+    ['importing runtime', {}, { importing: true }, SL],
+    ['runtime error', {}, { error: 'x' }, SL],
+    ['held barrier', {}, { canonicalBarrier: 'action' }, SL],
+    ['empty Q source', {}, { bars: [] }, SL],
+    ['different series', {}, { series: { ...SERIES, root: 'ES' } }, SL],
+  ] as const)('withholds protective editing for %s', (_label, statePatch, snapshotPatch, id) => {
+    const working = appendProtectiveOrderCreated(opened,
+      { protectiveOrderId: SL, tradeId: TID, type: 'stop_loss', price: 99, capturedReferencePrice: 100 }, progress,
+      '2016-03-01T00:00:00.000Z');
+    expect(canEditProtectiveOrderPrice(
+      gate(working, statePatch as never), { ...snapshot, ...snapshotPatch } as ReplaySnapshot, id,
+    )).toBe(false);
+  });
+
+  it.each([
+    ['valid long SL', 'stop_loss', 98.5, true],
+    ['long SL equality', 'stop_loss', 100, false],
+    ['long SL wrong side', 'stop_loss', 100.25, false],
+    ['valid long TP', 'take_profit', 101.5, true],
+    ['long TP equality', 'take_profit', 100, false],
+    ['long TP wrong side', 'take_profit', 99.75, false],
+  ] as const)('classifies preview %s', (_label, type, price, expected) => {
+    const id = type === 'stop_loss' ? SL : 'cccccccc-3333-4333-8333-333333333334';
+    const working = appendProtectiveOrderCreated(opened,
+      { protectiveOrderId: id, tradeId: TID, type, price: type === 'stop_loss' ? 99 : 101,
+        capturedReferencePrice: 100 }, progress, '2016-03-01T00:00:00.000Z');
+    expect(isValidProtectiveReplacementPrice(gate(working), snapshot, id, price, 100)).toBe(expected);
   });
 });
 

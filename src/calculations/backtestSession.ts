@@ -96,6 +96,16 @@ export interface ProtectiveOrderCancellation {
   tradeId: string;
 }
 
+/** Caller-owned identities and immutable terms for one atomic protective replacement. */
+export interface ProtectiveOrderReplacement {
+  /** P1 — the exact durable working protective identity being replaced. */
+  protectiveOrderId: string;
+  /** P2 — minted once by the controller and new to all protective history. */
+  newProtectiveOrderId: string;
+  price: number;
+  capturedReferencePrice: number;
+}
+
 /** Stable scanner evidence and identity for one durable automatic Exit-All. */
 export interface ProtectiveTrigger {
   protectiveOrderId: string;
@@ -1314,6 +1324,85 @@ export function appendProtectiveOrderCancelled(
       kind: 'CANCELLED', protectiveOrderId: cancellation.protectiveOrderId,
       eventUtcMs: progress.cursorUtcMs,
     }],
+  };
+  if (!validateBacktestSession(next)) throw new Error('invalid_session');
+  return next;
+}
+
+/**
+ * Atomically replaces one exact working protective identity at the certified
+ * frontier. Type and trade identity come exclusively from P1's durable CREATED
+ * event; the sibling and position are revalidated from full durable history.
+ */
+export function appendProtectiveOrderReplaced(
+  session: BacktestSession, replacement: ProtectiveOrderReplacement,
+  progress: SessionProgress, updatedAt: string,
+): BacktestSession {
+  if (session.status === 'completed') throw new Error('completed');
+  if (!validateBacktestSession(session)) throw new Error('invalid_session');
+  if (!isExactProgress(progress) || !isIsoUtc(updatedAt)
+    || !isUuid(replacement.protectiveOrderId) || !isUuid(replacement.newProtectiveOrderId)
+    || replacement.protectiveOrderId === replacement.newProtectiveOrderId) {
+    throw new Error('invalid_protection');
+  }
+  if (session.protectionEvents.some(
+    (event) => event.protectiveOrderId === replacement.newProtectiveOrderId,
+  )) throw new Error('invalid_protection');
+  const created = session.protectionEvents.find(
+    (event): event is ProtectiveOrderCreatedEvent => event.kind === 'CREATED'
+      && event.protectiveOrderId === replacement.protectiveOrderId,
+  );
+  if (created === undefined || progress.cursorUtcMs < created.eventUtcMs) throw new Error('invalid_protection');
+  const { tickSize } = getFuturesInstrument(session.series.root);
+  if (!Number.isFinite(replacement.price) || replacement.price <= 0
+    || !isTickAligned(replacement.price, tickSize)
+    || replacement.price === created.price
+    || !Number.isFinite(replacement.capturedReferencePrice)
+    || replacement.capturedReferencePrice <= 0) throw new Error('invalid_protection');
+  if (projectBacktestSession(session, progress.cursorUtcMs).rewound) throw new Error('rewound');
+  const working = workingProtectiveOrders(session.protectionEvents);
+  const target = working.find((order) => order.protectiveOrderId === replacement.protectiveOrderId);
+  if (target === undefined || target.tradeId !== created.tradeId || target.type !== created.type) {
+    throw new Error('invalid_protection');
+  }
+  const open = projectBacktestSession(session, FULL_HISTORY_CURSOR_UTC_MS).openAggregate;
+  if (open === null || open.tradeId !== created.tradeId) throw new Error('invalid_protection');
+  const truthful = open.side === 'long'
+    ? created.type === 'stop_loss'
+      ? replacement.price < replacement.capturedReferencePrice
+      : replacement.price > replacement.capturedReferencePrice
+    : created.type === 'stop_loss'
+      ? replacement.price > replacement.capturedReferencePrice
+      : replacement.price < replacement.capturedReferencePrice;
+  if (!truthful) throw new Error('invalid_protection');
+  const sameType = working.filter((order) => order.type === created.type);
+  if (sameType.length !== 1 || sameType[0].protectiveOrderId !== created.protectiveOrderId) {
+    throw new Error('invalid_protection');
+  }
+  const siblings = working.filter((order) => order.tradeId === created.tradeId
+    && order.protectiveOrderId !== created.protectiveOrderId);
+  if (siblings.length > 1 || (siblings[0] !== undefined && siblings[0].type === created.type)) {
+    throw new Error('invalid_protection');
+  }
+  const sibling = siblings[0];
+  if (sibling !== undefined) {
+    const stopPrice = created.type === 'stop_loss' ? replacement.price : sibling.price;
+    const takePrice = created.type === 'take_profit' ? replacement.price : sibling.price;
+    if (!protectiveSiblingPricesOrdered(open.side, stopPrice, takePrice)) throw new Error('invalid_protection');
+  }
+  if (progress.cursorUtcMs < session.conditionalOrderFrontierUtcMs) throw new Error('behind_frontier');
+  if (progress.cursorUtcMs > session.conditionalOrderFrontierUtcMs) throw new Error('frontier_unresolved');
+  const cancelled: ProtectiveOrderCancelledEvent = {
+    kind: 'CANCELLED', protectiveOrderId: created.protectiveOrderId, eventUtcMs: progress.cursorUtcMs,
+  };
+  const recreated: ProtectiveOrderCreatedEvent = {
+    kind: 'CREATED', protectiveOrderId: replacement.newProtectiveOrderId,
+    tradeId: created.tradeId, eventUtcMs: progress.cursorUtcMs, type: created.type,
+    price: replacement.price, capturedReferencePrice: replacement.capturedReferencePrice,
+  };
+  const next: BacktestSession = {
+    ...session, ...progress, updatedAt, revision: session.revision + 1,
+    protectionEvents: [...session.protectionEvents, cancelled, recreated],
   };
   if (!validateBacktestSession(next)) throw new Error('invalid_session');
   return next;

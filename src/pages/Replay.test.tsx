@@ -30,6 +30,7 @@ import type { ReplaySnapshot } from '@apptypes/replay.js';
 import {
   advanceConditionalOrderFrontier, appendBacktestAction, appendCertifiedManualExit,
   appendPendingOrderCreated, appendProtectiveOrderCancelled, appendProtectiveOrderCreated,
+  appendProtectiveOrderReplaced,
   appendProtectiveTrigger, createBacktestSession, projectBacktestSession,
   resolveProtectiveTriggerDecision,
 } from '@calculations/backtestSession.js';
@@ -3028,8 +3029,10 @@ describe('ReplayPage protective composition', () => {
       protectiveOrderId: type === 'stop_loss' ? SL : TP, tradeId: TID, type,
       price: type === 'stop_loss' ? 99 : 101, capturedReferencePrice: 100,
     }, progressAt(T0), ISO), opened());
-  const stateAt = (session: BacktestSession, cursorUtcMs = session.cursorUtcMs) => sessionsOf({
+  const stateAt = (session: BacktestSession, cursorUtcMs = session.cursorUtcMs,
+    overrides: Partial<ReplaySessionsState> = {}) => sessionsOf({
     sessions: [session], activeSession: session, projection: projectBacktestSession(session, cursorUtcMs),
+    ...overrides,
   });
   const detailedPanel = (container: HTMLElement) =>
     container.querySelector<HTMLElement>('[aria-label="Replay trading panel"]')!;
@@ -3132,6 +3135,78 @@ describe('ReplayPage protective composition', () => {
     expect(protectiveLines).toEqual([expect.objectContaining({ title: 'STOP LOSS 99', price: 99 })]);
     expect(detailedChips(container)).toHaveLength(0);
     expect(detailedPanel(container).textContent).not.toContain('Cancel Stop Loss');
+  });
+
+  it('composes an actionable protective drag into the exact controller command', async () => {
+    const replaceProtectiveOrderPrice = vi.fn(async () => {});
+    const working = protect(['stop_loss']);
+    chartMocks.series.coordinateToPrice.mockReturnValue(98.5);
+    await render({
+      snapshot: snapshotOf({ nowUtcMs: T0, series }),
+      sessions: stateAt(working, T0, { replaceProtectiveOrderPrice }),
+    });
+    const element = chartMocks.chartElement();
+    act(() => { element.dispatchEvent(new PointerEvent('pointerdown', {
+      clientX: 400, clientY: 200, bubbles: true, cancelable: true, button: 0, pointerId: 19,
+    })); });
+    act(() => { window.dispatchEvent(new PointerEvent('pointerup', {
+      clientX: 5000, clientY: 320, bubbles: true, cancelable: true, button: 0, pointerId: 19,
+    })); });
+    expect(replaceProtectiveOrderPrice).toHaveBeenCalledWith(SL, 98.5);
+    chartMocks.series.coordinateToPrice.mockReturnValue(20000.5);
+  });
+
+  it('projects historical P1 as non-actionable and current P2 as actionable', async () => {
+    const T2 = T0 + MINUTE;
+    const P2 = 'cdcdcdcd-3333-4333-8333-333333333399';
+    const p1 = protect(['stop_loss']);
+    const replaced = appendProtectiveOrderReplaced(
+      advanceConditionalOrderFrontier(p1, T2), {
+        protectiveOrderId: SL, newProtectiveOrderId: P2,
+        price: 98.5, capturedReferencePrice: 100,
+      }, progressAt(T2), ISO,
+    );
+    const replaceProtectiveOrderPrice = vi.fn(async () => {});
+    const view = await render({
+      snapshot: snapshotOf({ nowUtcMs: T0, series }),
+      sessions: stateAt(replaced, T0, { replaceProtectiveOrderPrice }),
+    });
+    const historicalDown = new PointerEvent('pointerdown', {
+      clientX: 400, clientY: 200, bubbles: true, cancelable: true, button: 0, pointerId: 21,
+    });
+    act(() => { chartMocks.chartElement().dispatchEvent(historicalDown); });
+    expect(historicalDown.defaultPrevented).toBe(false);
+    await view.rerender({
+      snapshot: snapshotOf({ nowUtcMs: T2, series }),
+      sessions: stateAt(replaced, T2, { replaceProtectiveOrderPrice }),
+    });
+    const currentDown = new PointerEvent('pointerdown', {
+      clientX: 400, clientY: 200, bubbles: true, cancelable: true, button: 0, pointerId: 22,
+    });
+    act(() => { chartMocks.chartElement().dispatchEvent(currentDown); });
+    expect(currentDown.defaultPrevented).toBe(true);
+    act(() => { window.dispatchEvent(new PointerEvent('pointercancel', {
+      clientX: 400, clientY: 200, bubbles: true, pointerId: 22,
+    })); });
+  });
+
+  it('shows P2 price consistently in Quick Trade and Trading Panel', async () => {
+    const T2 = T0 + MINUTE;
+    const P2 = 'cdcdcdcd-3333-4333-8333-333333333398';
+    const p1 = protect(['stop_loss']);
+    const replaced = appendProtectiveOrderReplaced(
+      advanceConditionalOrderFrontier(p1, T2), {
+        protectiveOrderId: SL, newProtectiveOrderId: P2,
+        price: 98.5, capturedReferencePrice: 100,
+      }, progressAt(T2), ISO,
+    );
+    const { container } = await render({
+      snapshot: snapshotOf({ nowUtcMs: T2, series }), sessions: stateAt(replaced, T2),
+    });
+    const chips = Array.from(container.querySelectorAll('[data-replay-protective-order]'));
+    expect(chips.length).toBeGreaterThanOrEqual(2);
+    expect(chips.every((chip) => chip.textContent?.includes('98.5'))).toBe(true);
+    expect(container.textContent).not.toContain('STOP LOSS 99');
   });
 });
 

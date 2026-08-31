@@ -660,6 +660,50 @@ export function canCancelProtectiveOrder(
       .some((order) => order.protectiveOrderId === intendedProtectiveOrderId);
 }
 
+/** Exact durable-current and cursor-visible authority for protective dragging. */
+export function canEditProtectiveOrderPrice(
+  state: PendingOrderGateState,
+  snapshot: ReplaySnapshot,
+  intendedProtectiveOrderId: string,
+): boolean {
+  if (snapshot.bars.length === 0 || !pendingCommandReady(state, snapshot)) return false;
+  const session = state.activeSession!;
+  if (snapshot.nowUtcMs < session.conditionalOrderFrontierUtcMs) return false;
+  if (projectBacktestSession(session, snapshot.nowUtcMs).openAggregate === null) return false;
+  return chipProtectiveOrders(session, snapshot.nowUtcMs)
+      .some((order) => order.protectiveOrderId === intendedProtectiveOrderId);
+}
+
+/** Advisory drag-preview validation; the domain transform remains authoritative. */
+export function isValidProtectiveReplacementPrice(
+  state: PendingOrderGateState,
+  snapshot: ReplaySnapshot,
+  intendedProtectiveOrderId: string,
+  price: number,
+  capturedReferencePrice: number | null,
+): boolean {
+  if (!canEditProtectiveOrderPrice(state, snapshot, intendedProtectiveOrderId)
+    || !Number.isFinite(price) || price <= 0
+    || capturedReferencePrice === null || !Number.isFinite(capturedReferencePrice)
+    || capturedReferencePrice <= 0) return false;
+  const session = state.activeSession!;
+  const open = projectBacktestSession(session, FULL_HISTORY_CURSOR_UTC_MS).openAggregate;
+  const working = workingProtectiveOrders(session.protectionEvents);
+  const target = working.find((order) => order.protectiveOrderId === intendedProtectiveOrderId);
+  if (open === null || target === undefined || target.tradeId !== open.tradeId) return false;
+  const referenceValid = open.side === 'long'
+    ? (target.type === 'stop_loss' ? price < capturedReferencePrice : price > capturedReferencePrice)
+    : (target.type === 'stop_loss' ? price > capturedReferencePrice : price < capturedReferencePrice);
+  if (!referenceValid) return false;
+  const siblings = working.filter((order) => order.protectiveOrderId !== intendedProtectiveOrderId);
+  if (siblings.length > 1) return false;
+  const sibling = siblings[0];
+  if (sibling === undefined) return true;
+  return open.side === 'long'
+    ? (target.type === 'stop_loss' ? price < sibling.price : sibling.price < price)
+    : (target.type === 'stop_loss' ? sibling.price < price : price < sibling.price);
+}
+
 /** Full-history Scale-In fence; protection is never auto-cancelled by Entry. */
 export function isProtectiveOrderBlockingScaleIn(session: BacktestSession | null): boolean {
   return session !== null && workingProtectiveOrders(session.protectionEvents).length > 0;

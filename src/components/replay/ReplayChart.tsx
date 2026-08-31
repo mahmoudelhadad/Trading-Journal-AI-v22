@@ -176,6 +176,7 @@ const PENDING_DRAG_TOLERANCE_PX = 4;
 
 /** One in-flight pending-line drag. Purely transient; nothing here is stored. */
 interface PendingDrag {
+  kind: 'pending' | 'protective';
   /**
    * FROZEN for the drag's lifetime — the OWNER of the order being dragged, not
    * the order alone.
@@ -438,8 +439,14 @@ export interface ReplayChartProps {
    * longer state prices at all.
    */
   pendingLine?: PendingOrderLine | null;
-  /** Cursor-gated, non-draggable working protective levels. */
+  /** Cursor-gated working protective levels. */
   protectiveLines?: readonly ProtectiveOrderLine[];
+  /** Exact durable-current protective identities that may start a drag. */
+  protectiveDragEnabledIds?: readonly string[];
+  protectiveTickSize?: number;
+  protectiveOwnerKey?: string | null;
+  onProtectivePriceCommit?: (protectiveOrderId: string, price: number) => void;
+  protectiveCandidateValid?: (protectiveOrderId: string, price: number) => boolean;
   /**
    * B2e-e — whether the drawn pending line may be DRAGGED to a new price.
    *
@@ -607,6 +614,8 @@ export function ReplayChart({
   scaleDisplay = RELEASED_SCALE_DISPLAY, autoScaleRef, seriesTitle = '',
   canvas = RELEASED_CANVAS, priceFormat,
   pendingDragEnabled = false, pendingTickSize, onPendingPriceCommit, pendingOwnerKey = null,
+  protectiveDragEnabledIds = [], protectiveTickSize, protectiveOwnerKey = null,
+  onProtectivePriceCommit, protectiveCandidateValid,
 }: ReplayChartProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<IChartApi | null>(null);
@@ -642,13 +651,32 @@ export function ReplayChart({
   const pendingDragEnabledRef = useRef(pendingDragEnabled);
   const pendingTickSizeRef = useRef(pendingTickSize);
   const pendingCommitRef = useRef(onPendingPriceCommit);
+  const protectiveLineDataRef = useRef<readonly ProtectiveOrderLine[]>(protectiveLines);
+  const protectiveEnabledIdsRef = useRef<readonly string[]>(protectiveDragEnabledIds);
+  const protectiveTickSizeRef = useRef(protectiveTickSize);
+  const protectiveOwnerKeyRef = useRef(protectiveOwnerKey);
+  const protectiveCommitRef = useRef(onProtectivePriceCommit);
+  const protectiveCandidateValidRef = useRef(protectiveCandidateValid);
   useEffect(() => { pendingCommitRef.current = onPendingPriceCommit; }, [onPendingPriceCommit]);
+  useEffect(() => { protectiveCommitRef.current = onProtectivePriceCommit; }, [onProtectivePriceCommit]);
+  useEffect(() => { protectiveCandidateValidRef.current = protectiveCandidateValid; }, [protectiveCandidateValid]);
+  useEffect(() => { protectiveTickSizeRef.current = protectiveTickSize; }, [protectiveTickSize]);
+  useEffect(() => {
+    protectiveEnabledIdsRef.current = protectiveDragEnabledIds;
+    const drag = dragRef.current;
+    if (drag?.kind === 'protective' && !protectiveDragEnabledIds.includes(drag.orderId)) endDragRef.current?.();
+  }, [protectiveDragEnabledIds]);
+  useLayoutEffect(() => {
+    protectiveOwnerKeyRef.current = protectiveOwnerKey;
+    const drag = dragRef.current;
+    if (drag?.kind === 'protective' && drag.ownerKey !== protectiveOwnerKey) endDragRef.current?.();
+  }, [protectiveOwnerKey]);
   useEffect(() => { pendingTickSizeRef.current = pendingTickSize; }, [pendingTickSize]);
   useEffect(() => {
     pendingDragEnabledRef.current = pendingDragEnabled;
     // Losing eligibility mid-drag ends it through the SAME cleanup every other
     // reason uses; there is no per-reason teardown path to rot.
-    if (!pendingDragEnabled) endDragRef.current?.();
+    if (!pendingDragEnabled && dragRef.current?.kind === 'pending') endDragRef.current?.();
   }, [pendingDragEnabled]);
   const pendingOwnerKeyRef = useRef(pendingOwnerKey);
   useLayoutEffect(() => {
@@ -664,7 +692,7 @@ export function ReplayChart({
      * same id is exactly the case it cannot see.
      */
     const drag = dragRef.current;
-    if (drag !== null && drag.ownerKey !== pendingOwnerKey) endDragRef.current?.();
+    if (drag?.kind === 'pending' && drag.ownerKey !== pendingOwnerKey) endDragRef.current?.();
   }, [pendingOwnerKey]);
   const highLineRef = useRef<IPriceLine | null>(null);
   const lowLineRef = useRef<IPriceLine | null>(null);
@@ -1072,14 +1100,14 @@ export function ReplayChart({
      * the commit boundary — and the controller re-reads durable truth there, so
      * a drag that went stale mid-gesture simply resolves safely.
      */
-    const candidateFrom = (clientY: number): number | null => {
+    const candidateFrom = (clientY: number, tickSize: number | undefined): number | null => {
       const rect = chartElement.getBoundingClientRect();
       const raw = series.coordinateToPrice(clientY - rect.top);
       if (raw === null || !Number.isFinite(raw)) return null;
       // The released tick authority. A missing or non-positive tick size, an
       // out-of-range tick count and a non-positive result all yield null, which
       // simply means there is no committable candidate.
-      return roundPriceToTick(raw, pendingTickSizeRef.current ?? 0);
+      return roundPriceToTick(raw, tickSize ?? 0);
     };
 
     /**
@@ -1110,7 +1138,8 @@ export function ReplayChart({
       const drag = dragRef.current;
       // Only the pointer that STARTED this drag may move its candidate.
       if (drag === null || event.pointerId !== drag.pointerId) return;
-      const candidate = candidateFrom(event.clientY);
+      const tickSize = drag.kind === 'pending' ? pendingTickSizeRef.current : protectiveTickSizeRef.current;
+      const candidate = candidateFrom(event.clientY, tickSize);
       if (candidate === null) {
         // No committable candidate, so nothing is previewed either.
         if (drag.preview !== null) { series.removePriceLine(drag.preview); drag.preview = null; }
@@ -1118,10 +1147,16 @@ export function ReplayChart({
       }
       // The TRANSIENT preview only. `pendingLineRef` — the durable line — is
       // deliberately untouched for the whole drag.
+      const valid = drag.kind === 'pending'
+        || (protectiveCandidateValidRef.current?.(drag.orderId, candidate) ?? false);
+      const title = valid ? String(candidate) : `INVALID ${String(candidate)}`;
       if (drag.preview === null) {
-        drag.preview = series.createPriceLine({ ...PENDING_PREVIEW_STYLE, title: String(candidate), price: candidate });
+        drag.preview = series.createPriceLine({ ...PENDING_PREVIEW_STYLE,
+          color: valid ? PENDING_PREVIEW_STYLE.color : PALETTE.short, title, price: candidate });
       } else {
-        drag.preview.applyOptions({ price: candidate, title: String(candidate) });
+        drag.preview.applyOptions(drag.kind === 'pending' ? { price: candidate, title } : {
+          price: candidate, title, color: valid ? PENDING_PREVIEW_STYLE.color : PALETTE.short,
+        });
       }
     }
 
@@ -1132,11 +1167,23 @@ export function ReplayChart({
       if (drag === null || event.pointerId !== drag.pointerId) return;
       const orderId = drag.orderId;
       const ownerKey = drag.ownerKey;
-      const candidate = candidateFrom(event.clientY);
+      const tickSize = drag.kind === 'pending' ? pendingTickSizeRef.current : protectiveTickSizeRef.current;
+      const candidate = candidateFrom(event.clientY, tickSize);
       // The visual drag ends and chart interaction is restored BEFORE any
       // command is considered, so no end path can be skipped by an early return.
       endDrag();
       if (candidate === null) return;
+      if (drag.kind === 'protective') {
+        const line = protectiveLineDataRef.current.find(
+          (candidateLine) => candidateLine.protectiveOrderId === orderId,
+        );
+        if (line === undefined || protectiveOwnerKeyRef.current !== ownerKey
+          || !protectiveEnabledIdsRef.current.includes(orderId)
+          || candidate === line.price
+          || !(protectiveCandidateValidRef.current?.(orderId, candidate) ?? false)) return;
+        protectiveCommitRef.current?.(orderId, candidate);
+        return;
+      }
       const line = pendingLineDataRef.current;
       // The drag committed to ONE order when it started. If the drawn order has
       // since changed or disappeared, nothing is committed and nothing is
@@ -1175,6 +1222,7 @@ export function ReplayChart({
       if (Math.abs((event.clientY - rect.top) - coordinate) > PENDING_DRAG_TOLERANCE_PX) return;
       const options = chart.options();
       const drag: PendingDrag = {
+        kind: 'pending',
         ownerKey: pendingOwnerKeyRef.current,
         orderId: line.orderId, pointerId: event.pointerId, preview: null,
         restore: { handleScroll: options.handleScroll, handleScale: options.handleScale },
@@ -1196,7 +1244,44 @@ export function ReplayChart({
       window.addEventListener('pointercancel', onWindowPointerCancel);
       window.addEventListener('keydown', onWindowKeyDown);
     };
-    chartElement.addEventListener('pointerdown', onPendingPointerDown, true);
+    const onProtectivePointerDown = (event: PointerEvent) => {
+      if (dragRef.current !== null || event.button !== 0) return;
+      if (event.pointerType !== '' && !event.isPrimary) return;
+      if (!withinPlot(event.clientX, event.clientY)) return;
+      const enabled = new Set(protectiveEnabledIdsRef.current);
+      const rect = chartElement.getBoundingClientRect();
+      const localY = event.clientY - rect.top;
+      const hits = protectiveLineDataRef.current
+        .filter((line) => enabled.has(line.protectiveOrderId))
+        .map((line) => ({ line, coordinate: series.priceToCoordinate(line.price) }))
+        .filter((hit) => hit.coordinate !== null && Number.isFinite(hit.coordinate))
+        .map((hit) => ({ ...hit, distance: Math.abs(localY - Number(hit.coordinate)) }))
+        .filter((hit) => hit.distance <= PENDING_DRAG_TOLERANCE_PX)
+        .sort((left, right) => left.distance - right.distance);
+      if (hits.length === 0 || (hits[1] !== undefined && hits[1].distance === hits[0].distance)) return;
+      const options = chart.options();
+      const drag: PendingDrag = {
+        kind: 'protective', ownerKey: protectiveOwnerKeyRef.current,
+        orderId: hits[0].line.protectiveOrderId, pointerId: event.pointerId, preview: null,
+        restore: { handleScroll: options.handleScroll, handleScale: options.handleScale }, captured: false,
+      };
+      dragRef.current = drag;
+      chart.applyOptions({ handleScroll: false, handleScale: false });
+      event.preventDefault(); event.stopPropagation();
+      if (typeof chartElement.setPointerCapture === 'function') {
+        try { chartElement.setPointerCapture(event.pointerId); drag.captured = true; }
+        catch { /* window listeners remain authoritative */ }
+      }
+      window.addEventListener('pointermove', onWindowPointerMove);
+      window.addEventListener('pointerup', onWindowPointerUp);
+      window.addEventListener('pointercancel', onWindowPointerCancel);
+      window.addEventListener('keydown', onWindowKeyDown);
+    };
+    const onPriceLinePointerDown = (event: PointerEvent) => {
+      onPendingPointerDown(event);
+      if (dragRef.current === null) onProtectivePointerDown(event);
+    };
+    chartElement.addEventListener('pointerdown', onPriceLinePointerDown, true);
 
     return () => {
       // Before anything is torn down, so the preview primitive is released on
@@ -1207,7 +1292,7 @@ export function ReplayChart({
       chart.timeScale().unsubscribeSizeChange(onTimeScaleSizeChange);
       chart.unsubscribeClick(onChartClick);
       chartElement.removeEventListener('contextmenu', onContextMenu);
-      chartElement.removeEventListener('pointerdown', onPendingPointerDown, true);
+      chartElement.removeEventListener('pointerdown', onPriceLinePointerDown, true);
       chartElement.removeEventListener('pointermove', onPointerMove);
       chartElement.removeEventListener('pointerleave', onPointerLeave);
       // The host may outlive this chart, so it is put back before teardown.
@@ -1285,6 +1370,14 @@ export function ReplayChart({
     if (series === null) return;
     pendingLineRef.current = reconcilePendingLine(series, pendingLineRef.current, pendingLine);
   }, [pendingLine]);
+
+  useLayoutEffect(() => {
+    protectiveLineDataRef.current = protectiveLines;
+    const drag = dragRef.current;
+    if (drag?.kind === 'protective' && !protectiveLines.some(
+      (line) => line.protectiveOrderId === drag.orderId,
+    )) endDragRef.current?.();
+  }, [protectiveLines]);
 
   useEffect(() => {
     const series = seriesRef.current;

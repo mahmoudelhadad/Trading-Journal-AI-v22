@@ -3757,3 +3757,196 @@ identity replacement and the non-executable risk-anchor boundary.
 - Risk Stop Anchor is explicitly redesigned as executable protection.
 - The append-only protective lifecycle, schema-v5 capability fence, or
   canonical captured-fill authority changes.
+
+---
+
+# AD-028
+
+## Title
+
+Forward-Only Replay Schema-v5 Persistence with Compatible Roll-Forward Recovery
+
+---
+
+## Status
+
+Approved
+
+---
+
+## Date
+
+2026-08-31
+
+---
+
+## Context
+
+AD-025 made schema v5 the only writable `BacktestSession` language while
+retaining compatible reads of v1 through v4 and fail-closed stale-writer
+behavior. That capability fence needs an explicit recovery architecture before
+the first release that can persist v5. In particular, an older v1.10
+application cannot understand a valid v5 envelope, so ordinary deployment
+rollback and functional Replay recovery are no longer the same operation after
+v5 has been written.
+
+Layer 1 established the architecture evidence in source and tests. Deployment
+recovery remains a separate Layer 2 operational exercise that can be performed
+only against an exact future release candidate and its deployed Production
+identity.
+
+---
+
+## Decision
+
+1. **Replay persistence is forward-only at schema v5.** The current
+   application reads v1 through v5, but only v5 is writable. Compatible reads,
+   hydration, and no-op or idempotent operations do not migrate storage. The
+   first real persisted mutation rewrites the complete owning Replay envelope
+   as v5.
+
+2. **Schema v5 is a functional rollback boundary.** After v5 bytes have been
+   written, v1.10 is not a functional Replay rollback. Its rejection of a
+   valid v5 envelope is availability loss caused by schema incompatibility;
+   it is not data corruption or data loss. The raw v5 bytes must remain
+   preserved.
+
+3. **Recovery is a compatible roll-forward.** There is no automatic downgrade,
+   event or frontier stripping, dual-write, alternate storage key, dedicated
+   fallback application, incident UI, or Replay Backup/Restore expansion. The
+   existing Replay storage key and Web Lock remain authoritative. Stale old
+   writers remain fenced and fail closed before write. A product-code defect
+   discovered after v5 persistence requires a separately tested,
+   v5-compatible roll-forward hotfix.
+
+4. **Layer 1 and Layer 2 are distinct gates.** Layer 1 — Recovery Architecture
+   Evidence — is complete through direct persistence/schema tests,
+   released-v1.10 characterization, stale old/new writer races,
+   byte-preservation proof, Backup/Restore exclusion proof, controlled
+   mutations, full verification, and source/test commit
+   `8ddcb16fb21ed7c825d9f2168ef83542107ea67d`. Layer 1 does not perform or prove
+   deployment recovery.
+
+5. **Layer 2 belongs to future Production Acceptance.** Layer 2 — Future
+   Release Recovery Drill — may begin only after the future Release
+   Preparation/release-candidate commit has an exact full SHA. It belongs
+   inside Production Acceptance after deployment and before annotated-tag
+   authorization. Failure blocks release and tag progression and does not
+   permit a destructive fallback.
+
+6. **Layer 2 must prove the complete operational path.** The drill must prove
+   the exact candidate Production identity; hydration without rewrite; a real
+   v5 write; stale-v1 writer fencing; exact v1.10 fail-closed behavior;
+   compatible redeployment of the pinned release SHA; complete
+   session/history/frontier recovery; write-free recovery hydration; a
+   subsequent valid v5 mutation; recovery after a failed deployment; and
+   measured recovery time. The internal exercise target is no more than 30
+   minutes under normal infrastructure conditions. This target is not a
+   user-facing SLA.
+
+7. **Recovery identity is source identity, not artifact-byte identity.** The
+   recovery source is an exact Git SHA. Before tag creation, the future
+   release-candidate full SHA is the recovery anchor. After Production
+   Acceptance and Gate D, the annotated tag must peel to that same accepted
+   SHA. A rebuild from the same SHA is functionally source-identical only after
+   application version/build identity and Replay behavior verify; this
+   decision does not claim byte-identical artifact reproduction.
+
+8. **The first v1.11 deployment carries an accepted availability risk.** Once
+   a user writes v5, no older Production release can functionally reopen that
+   Replay envelope. If a product defect is then discovered, preserve the v5
+   bytes, do not downgrade, accept temporary Replay unavailability, and
+   recover through a separately tested v5-compatible hotfix roll-forward.
+   This is an explicitly accepted release-architecture risk. `v1.11.0` remains
+   only a recommendation at this checkpoint; the package remains `1.10.0`.
+
+---
+
+## Reason
+
+The accepted design keeps one durable envelope, one storage key, one lock, and
+one writable schema. It preserves all v5 events and frontier authority while
+preventing software that cannot understand them from writing. A compatible
+roll-forward repairs application availability without creating a second data
+authority or translating durable history into a weaker language.
+
+---
+
+## Tradeoff
+
+Once v5 is persisted, an older release can no longer restore Replay
+availability. Recovery therefore depends on preparing, testing, and deploying
+a compatible forward fix, and temporary Replay unavailability may be required.
+The operational drill is deliberately deferred until an exact deployable
+release-candidate SHA exists, so Layer 1 proves architecture rather than
+claiming deployment evidence it cannot supply.
+
+---
+
+## Alternatives Considered
+
+**Exact v1.10 rollback after v5.** Rejected because v1.10 correctly rejects a
+schema it cannot understand and therefore cannot functionally reopen v5.
+
+**Downgrade v5 to v1.** Rejected because stripping v5 events or frontier state
+would discard semantic authority and turn recovery into destructive data
+translation.
+
+**Dedicated fallback application.** Rejected because it creates another
+release and operational path to maintain and certify without removing the need
+for v5 compatibility.
+
+**Compatibility stepping-stone.** Rejected because an intermediate
+application adds deployment sequencing and another compatibility surface while
+the compatible roll-forward already provides the required recovery path.
+
+**Dual-write.** Rejected because two persisted representations create multiple
+durable authorities, atomicity and divergence problems, and an older writer
+that still cannot preserve v5 semantics.
+
+**Storage-key split.** Rejected because parallel keys create ownership,
+convergence, and cleanup ambiguity and bypass the established single-key and
+Web-Lock authority.
+
+**Backup/Restore expansion.** Rejected because the portable Backup/Restore
+format intentionally excludes Replay sessions; changing that boundary would
+expand recovery scope and create migration and restore semantics unrelated to
+deployment recovery.
+
+---
+
+## Consequences
+
+- Layer 1 is complete. Its accepted evidence is exactly three changed test
+  files with production code byte-identical; 20 direct Gate A proof cases; 12
+  controlled mutations that killed their intended tests; focused verification
+  of 3 files / 540 tests passing; full verification of 69 files / 3070 tests
+  passing; TypeScript with 0 errors; ESLint with 0 errors and 7 established
+  warnings; build with 1061 modules passing; `git diff --check` passing;
+  Independent Final Closure passing; and Commit Authorization passing.
+- Layer 2 has not occurred. It is deliberately deferred to future Production
+  Acceptance and cannot be inferred from Layer 1 evidence.
+- This decision changes no production behavior. No version bump, release,
+  deployment, or tag occurred, and package version remains `1.10.0`.
+- The next permitted activity after this documentation closure is to rerun
+  POST-v1.10 RELEASE-SCOPE RECONCILIATION from the new HEAD. Release
+  Preparation is not authorized by this decision.
+
+---
+
+## Spec References
+
+AD-025 for schema-v5 write authority and stale-writer fencing; source/test
+evidence commit `8ddcb16fb21ed7c825d9f2168ef83542107ea67d`; Project Playbook
+sections 24, 27, and 28 for documentation-only descendants, build identity,
+and Git/release closure.
+
+---
+
+## Revisit Only If
+
+- Replay persistence gains a separately approved compatible downgrade format.
+- Replay Backup/Restore scope, the authoritative storage key, or Web Lock
+  ownership changes through a separate high-risk architecture decision.
+- Artifact reproducibility is independently designed and proven at the
+  artifact-byte level.

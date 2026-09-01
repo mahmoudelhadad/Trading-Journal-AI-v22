@@ -1,3 +1,28 @@
+# Unreleased checkpoint — Replay v5 Forward-Only Persistence / Roll-Forward Recovery
+
+Package semantic version remains **1.10.0**. This is a documentation-only
+closure of accepted local architecture evidence; it changes no production
+behavior and does not claim push, release, deployment, tagging, version bump,
+or an operational recovery drill.
+
+## Summary
+
+- Formally accepted schema v5 as a forward-only Replay persistence boundary:
+  v1-v5 remain readable by the current application, only v5 is writable, and
+  the first real mutation upgrades the complete owner envelope without
+  rewrite-on-read.
+- Added direct compatibility and recovery evidence anchored to source/test
+  commit `8ddcb16fb21ed7c825d9f2168ef83542107ea67d`.
+- Characterized released-v1.10 fail-closed behavior against valid v5 as schema
+  incompatibility and Replay availability loss, not corruption or data loss.
+- Proved stale-writer races fail closed and raw v5 bytes remain preserved.
+- Confirmed Replay remains excluded from portable Backup/Restore scope.
+- Completed Layer 1 architecture evidence. The Layer 2 operational recovery
+  drill remains deliberately deferred to future Production Acceptance against
+  an exact release-candidate SHA and has not been performed.
+
+---
+
 # Unreleased checkpoint — Replay Protective Auto-Bracket UX / Atomic Entry + SL + TP
 
 Package semantic version remains **1.10.0**. This is completed local,

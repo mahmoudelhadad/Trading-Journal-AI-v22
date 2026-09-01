@@ -4,68 +4,83 @@
 
 ## Phase
 
-Replay Protective Auto-Bracket UX / Atomic Entry + SL + TP
+REPLAY v5 FORWARD-ONLY PERSISTENCE / ROLL-FORWARD RECOVERY
 
 Risk tier:
 
-LOW — documentation-only closure
+LOW — documentation-only closure of accepted HIGH-risk architecture evidence
 
 Status:
 
 **COMPLETE**
 
-Package semantic version remains **1.10.0**.
+Package semantic version remains **1.10.0**. This closure changes no production
+behavior. No push, release, deployment, tag, version bump, or Layer 2 recovery
+drill occurred.
 
-This records implemented, independently certified, and manually accepted local
-work only. No version bump, push, release, deployment, or tagging occurred.
+## Layer 1 — Recovery Architecture Evidence
 
-## Closure Identity
+**COMPLETE**
 
-Accepted executable commit:
-`91b278e736af4a56274b2abab95f61d2a75823cf`
+Source/test evidence commit:
+`8ddcb16fb21ed7c825d9f2168ef83542107ea67d`
 
 Commit subject:
-`feat(replay): add atomic auto-bracket entry`
+`test(replay): prove v5 forward recovery boundary`
 
-- Automated verification: **PASS** — TypeScript 0 errors; ESLint 0 errors with
-  7 established warnings; tests 3050 passing across 69 files, 0 failed.
-- Independent Final Closure: **PASS**.
-- Manual Browser Acceptance: **PASS**.
-- Commit Authorization: **PASS**.
+- Exactly three test files changed; production code remained byte-identical.
+- 20 direct Gate A proof cases passed.
+- 12 controlled mutations killed their intended tests.
+- Focused verification: 3 files / 540 tests PASS.
+- Full verification: 69 files / 3070 tests PASS.
+- TypeScript: 0 errors.
+- ESLint: 0 errors / 7 established warnings.
+- Build: 1061 modules PASS.
+- `git diff --check`: PASS.
+- Independent Final Closure: PASS.
+- Commit Authorization: PASS.
 
-## Delivered Capability
+Layer 1 proves persistence/schema behavior, released-v1.10 characterization,
+stale old/new writer fencing, v5 byte preservation, and Backup/Restore
+exclusion. It does not perform deployment recovery.
 
-- Auto-Bracket v1 is available only for Flat Market Entry. It atomically
-  persists the Entry, mandatory Stop Loss, and mandatory Take Profit through
-  one session revision and one verified envelope write, or persists none of
-  them. No optimistic naked position is published.
-- Stop Loss and Take Profit are configured only as positive whole-tick offsets.
-  Their prices are derived only from the captured canonical Market fill. A
-  captured fill that is off tick is rejected for protected entry rather than
-  rounded or replaced with another reference price.
-- Exact compound recovery classifies the Entry plus both contiguous protective
-  CREATED events before stale-revision rejection. Later FILLED/CANCELLED
-  protective history and later Exit actions preserve recovery of that original
-  compound command.
-- Auto-Bracket configuration is shared ephemeral Replay-workspace state across
-  Quick Trade, the Trading Panel, and chart context Market Entry. It is not
-  durable session state.
-- Risk Stop Anchor remains independent, analytics-only metadata. Existing
-  protective drag/cancel and Step/Play/forward-GoTo/Exit lifecycle behavior is
-  reused after the atomic entry succeeds.
+## Accepted Architecture
 
-## Preserved Boundaries and Deferred Scope
+- The application reads Replay schemas v1 through v5; only v5 is writable.
+  Compatible reads and no-ops do not migrate. The first real persisted mutation
+  rewrites the complete owner envelope as v5.
+- V5 is forward-only. After v5 is written, v1.10 cannot functionally reopen the
+  Replay envelope. Its fail-closed rejection is availability loss/schema
+  incompatibility, not corruption or data loss; raw v5 bytes remain preserved.
+- Recovery uses a separately tested v5-compatible roll-forward hotfix. No
+  downgrade, event/frontier stripping, dual-write, storage-key split, fallback
+  application, incident UI, or Replay Backup/Restore expansion is permitted.
+  The same Replay storage key and Web Lock remain authoritative.
+- This is an explicitly accepted release-architecture risk. `v1.11.0` remains
+  only a recommendation at this checkpoint.
 
-- Protected Scale-In remains unavailable.
-- Schema v5 remains the writable session language. No schema bump, migration,
-  `bracketId`, OCO field, or new event kind was introduced.
-- Durable bracket/OCO linkage, partial protective quantities, trailing stops,
-  protected Scale-In orchestration, executable conversion of Risk Stop Anchor,
-  terminal protective-history UI, cloud or multi-device conflict resolution,
-  and broker execution or order routing remain deferred.
-- Package/version/release/deployment work remains out of scope.
+## Layer 2 — Future Release Recovery Drill
 
-## Next Checkpoint
+**DEFERRED TO FUTURE PRODUCTION ACCEPTANCE**
 
-Not yet selected. The current roadmap and durable documentation do not identify
-an exact successor checkpoint, and no new scope starts automatically.
+Layer 2 may occur only after a future Release Preparation/release-candidate
+commit has an exact full SHA. It belongs after deployment and before annotated
+tag authorization. Its recovery anchor is that exact candidate SHA; after
+Production Acceptance and Gate D, the annotated tag must peel to the same
+accepted SHA. Rebuilding that SHA is treated as functionally source-identical
+only after application version/build identity and Replay behavior verify; no
+byte-identical artifact claim is made.
+
+The drill must prove candidate Production identity, write-free hydration, a
+real v5 write, stale-v1 fencing, exact v1.10 fail-closed behavior, compatible
+redeployment of the pinned SHA, complete session/history/frontier recovery,
+write-free recovery hydration, a subsequent valid v5 mutation, failed
+deployment followed by compatible recovery, and measured recovery time. The
+internal target is <=30 minutes under normal infrastructure conditions; this
+is not a user-facing SLA. Failure blocks release/tag progression and permits no
+destructive fallback.
+
+## Next Permitted Activity
+
+Rerun POST-v1.10 RELEASE-SCOPE RECONCILIATION from the new HEAD. This closure
+does not authorize Release Preparation or begin another checkpoint.

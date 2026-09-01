@@ -4,83 +4,86 @@
 
 ## Phase
 
-REPLAY v5 FORWARD-ONLY PERSISTENCE / ROLL-FORWARD RECOVERY
+v1.11.0 — REPLAY CONDITIONAL ORDERS, PROTECTIVE AUTOMATION & ADVANCED CHART
+CONTROLS
 
 Risk tier:
 
-LOW — documentation-only closure of accepted HIGH-risk architecture evidence
+HIGH — consolidated release train includes forward-only Replay persistence and
+conditional execution semantics
 
-Status:
+Accepted target version: **1.11.0**.
 
-**COMPLETE**
+Accepted release title:
+**Replay Conditional Orders, Protective Automation & Advanced Chart Controls**
 
-Package semantic version remains **1.10.0**. This closure changes no production
-behavior. No push, release, deployment, tag, version bump, or Layer 2 recovery
-drill occurred.
+Released baseline: **v1.10.0** /
+`875a4729c991f5a156893ba5de621c1cdfd6bd8c`.
 
-## Layer 1 — Recovery Architecture Evidence
+Release Preparation baseline:
+`0617c4fae6414f51a9e064ae1c8af2f4eb59c58a`, the accepted post-v1.10
+reconciliation baseline.
 
-**COMPLETE**
+Package and lockfile metadata are prepared as **1.11.0**. Package version is
+release-candidate metadata, not proof of release. Release Preparation began as
+documentation/version-only and made no product semantic changes. Localhost
+Manual Acceptance subsequently found a pending-order semantic-side validation
+defect. Its explicitly authorized narrow remediation passed independent review,
+is part of the frozen v1.11.0 release candidate, and enabled Manual Acceptance
+to resume; no unrelated product scope was added.
 
-Source/test evidence commit:
-`8ddcb16fb21ed7c825d9f2168ef83542107ea67d`
+## Prepared Release Scope
 
-Commit subject:
-`test(replay): prove v5 forward recovery boundary`
+- Responsive Replay transport, Select-Bar scissors workflow, New York Replay
+  time readout, candlestick appearance, chart settings, scale/label/high-low,
+  canvas/grid/text, tick-aware price formatting, and optional OHLC display.
+- Buy Limit, Sell Limit, Buy Stop, and Sell Stop with append-only lifecycle,
+  canonical 1-minute trigger authority, atomic pending fill plus Entry,
+  deterministic forward resolution, durable frontier, product reachability,
+  cancellation, and atomic-identity price replacement.
+- Stop Loss and Take Profit with append-only lifecycle, canonical scanning,
+  atomic execution, sibling arbitration/cancellation, protected manual-Exit
+  arbitration, product/chart reachability, and drag-and-drop through atomic
+  identity replacement.
+- Flat-only Auto-Bracket Entry with mandatory tick-based Stop Loss and Take
+  Profit persisted atomically with Entry.
+- Replay schema v1-v5 reads, v5-only writes, no read-time migration,
+  stale-writer capability fencing, and a forward-only v5 persistence boundary.
 
-- Exactly three test files changed; production code remained byte-identical.
-- 20 direct Gate A proof cases passed.
-- 12 controlled mutations killed their intended tests.
-- Focused verification: 3 files / 540 tests PASS.
-- Full verification: 69 files / 3070 tests PASS.
-- TypeScript: 0 errors.
-- ESLint: 0 errors / 7 established warnings.
-- Build: 1061 modules PASS.
-- `git diff --check`: PASS.
-- Independent Final Closure: PASS.
-- Commit Authorization: PASS.
+## Recovery Architecture
 
-Layer 1 proves persistence/schema behavior, released-v1.10 characterization,
-stale old/new writer fencing, v5 byte preservation, and Backup/Restore
-exclusion. It does not perform deployment recovery.
+The previous **REPLAY v5 FORWARD-ONLY PERSISTENCE / ROLL-FORWARD RECOVERY**
+checkpoint is **COMPLETE**. Its durable source/test evidence is anchored at
+`8ddcb16fb21ed7c825d9f2168ef83542107ea67d` and its documentation closure at
+`0617c4fae6414f51a9e064ae1c8af2f4eb59c58a`. Layer 1 proves
+persistence/schema behavior, released-v1.10 characterization, stale-writer
+fencing, v5 byte preservation, and Replay Backup/Restore exclusion; it does
+not prove deployment recovery.
 
-## Accepted Architecture
+Layer 2 operational recovery is a required release-acceptance contract inside
+Production Acceptance against the exact release-candidate SHA deployed to
+Production and before annotated-tag authorization. That exact SHA is the
+recovery anchor; rebuilding its source requires application version/build
+identity and Replay behavior verification and does not imply byte-identical
+artifact reproduction.
 
-- The application reads Replay schemas v1 through v5; only v5 is writable.
-  Compatible reads and no-ops do not migrate. The first real persisted mutation
-  rewrites the complete owner envelope as v5.
-- V5 is forward-only. After v5 is written, v1.10 cannot functionally reopen the
-  Replay envelope. Its fail-closed rejection is availability loss/schema
-  incompatibility, not corruption or data loss; raw v5 bytes remain preserved.
-- Recovery uses a separately tested v5-compatible roll-forward hotfix. No
-  downgrade, event/frontier stripping, dual-write, storage-key split, fallback
-  application, incident UI, or Replay Backup/Restore expansion is permitted.
-  The same Replay storage key and Web Lock remain authoritative.
-- This is an explicitly accepted release-architecture risk. `v1.11.0` remains
-  only a recommendation at this checkpoint.
+The operational drill must prove the complete v5-compatible roll-forward path.
+The <=30-minute recovery target remains an internal release-acceptance objective
+under normal infrastructure conditions, not a user-facing SLA. Downgrade is not
+an accepted recovery mechanism: after v5 persistence, v1.10 is not functional
+Replay recovery, and product defects require a separately tested,
+v5-compatible roll-forward. Failure permits no destructive fallback.
 
-## Layer 2 — Future Release Recovery Drill
+## Intentional Limits
 
-**DEFERRED TO FUTURE PRODUCTION ACCEPTANCE**
+- Protected Scale-In remains unavailable.
+- Risk Stop Anchor remains analytics-only and is not executable protection.
+- No partial protective quantities, durable bracket/OCO identity, or trailing
+  stops are released.
+- Replay sessions remain outside portable Backup/Restore scope.
+- Broker integrations remain read-only import/sync and the website never routes
+  or executes broker orders.
 
-Layer 2 may occur only after a future Release Preparation/release-candidate
-commit has an exact full SHA. It belongs after deployment and before annotated
-tag authorization. Its recovery anchor is that exact candidate SHA; after
-Production Acceptance and Gate D, the annotated tag must peel to the same
-accepted SHA. Rebuilding that SHA is treated as functionally source-identical
-only after application version/build identity and Replay behavior verify; no
-byte-identical artifact claim is made.
-
-The drill must prove candidate Production identity, write-free hydration, a
-real v5 write, stale-v1 fencing, exact v1.10 fail-closed behavior, compatible
-redeployment of the pinned SHA, complete session/history/frontier recovery,
-write-free recovery hydration, a subsequent valid v5 mutation, failed
-deployment followed by compatible recovery, and measured recovery time. The
-internal target is <=30 minutes under normal infrastructure conditions; this
-is not a user-facing SLA. Failure blocks release/tag progression and permits no
-destructive fallback.
-
-## Next Permitted Activity
-
-Rerun POST-v1.10 RELEASE-SCOPE RECONCILIATION from the new HEAD. This closure
-does not authorize Release Preparation or begin another checkpoint.
+The annotated `v1.11.0` Git tag is the authoritative canonical release marker
+and is permitted only for the exact Production-accepted release SHA after all
+required Production Acceptance, including Layer 2 operational recovery.

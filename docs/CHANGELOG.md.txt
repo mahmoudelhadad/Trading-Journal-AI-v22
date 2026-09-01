@@ -1,3 +1,106 @@
+# v1.11.0 — Replay Conditional Orders, Protective Automation & Advanced Chart Controls
+
+Package semantic version: **1.11.0**.
+
+Release type:
+NEW USER-FACING CAPABILITY AND FORWARD-ONLY REPLAY PERSISTENCE BOUNDARY
+
+Risk tier:
+HIGH
+
+Release marker definition:
+ANNOTATED `v1.11.0` TAG
+
+The Git tag reference is authoritative for the canonical release marker. This
+release requires the accepted release content and contracts described below;
+package version alone does not define canonical release identity.
+
+## Summary
+
+v1.11 consolidates the complete post-v1.10 Replay train: responsive navigation
+and advanced chart presentation, durable pending Entry orders, automated
+Stop Loss and Take Profit protection, atomic Flat-only Auto-Bracket Entry, and
+the schema-v5 capability and recovery boundary needed to preserve those
+append-only conditional-order semantics.
+
+## Delivered scope
+
+### Replay transport and advanced chart controls
+
+- Completed responsive Replay transport and the Select-Bar scissors workflow,
+  with a New York Replay time readout under the established IANA timezone rules.
+- Added candlestick appearance controls and a complete chart-settings shell,
+  including price-scale, label, high/low, canvas, grid, and text settings.
+- Added tick-aware price formatting and an optional OHLC status display without
+  changing canonical 1-minute market-data authority or derived-timeframe rules.
+
+### Pending Entry orders
+
+- Added Buy Limit, Sell Limit, Buy Stop, and Sell Stop with an append-only
+  lifecycle, durable placement and cancellation, and durable price editing by
+  atomic order-identity replacement rather than mutable history.
+- Pending triggers are decided from canonical 1-minute bars, not chart state.
+  A fill atomically appends pending resolution plus Entry, with deterministic
+  forward resolution and a durable monotonic conditional-order frontier.
+- Pending placement is reachable from the Replay chart context menu. Step, Play,
+  and forward GoTo share the same canonical resolution path.
+
+### Protective automation
+
+- Added append-only Stop Loss and Take Profit CREATED, CANCELLED, and FILLED
+  lifecycles, canonical protective scanning, and atomic protective execution.
+- Same-bar sibling arbitration is deterministic; a winning protective fill
+  atomically cancels its working sibling. Protected manual Exit is arbitrated
+  against canonical conditional history so an earlier trigger wins.
+- Protective placement and exact cancellation are reachable from product and
+  chart surfaces. Drag-and-drop price replacement uses atomic identity
+  replacement, preserves durable-current authority, and keeps preview state
+  transient until the verified write succeeds.
+- Added Flat-only Auto-Bracket Market Entry: one atomic transaction persists
+  Entry plus mandatory tick-based Stop Loss and Take Profit, or persists none.
+  The captured canonical fill is the sole price authority for bracket prices.
+
+### Persistence and recovery boundary
+
+- Replay reads schemas v1 through v5 and writes v5 only. Compatible hydration
+  and no-op operations do not migrate; the first real mutation rewrites the
+  complete owner envelope at the forward-only v5 boundary.
+- Stale writers that cannot preserve v5 semantics fail closed before write.
+  Released-v1.10 characterization proves that valid v5 bytes remain preserved
+  even though v1.10 cannot functionally reopen Replay after a v5 write.
+- Layer 1 architecture, characterization, mutation, and recovery evidence
+  establishes the compatible-recovery design. Release acceptance for v5
+  requires an operational compatible-recovery exercise against the exact
+  deployed release SHA before final release tagging, with an internal recovery
+  objective of no more than 30 minutes under normal infrastructure conditions.
+  Recovery uses a separately tested v5-compatible roll-forward, never a
+  destructive downgrade, and does not imply byte-identical artifact
+  reproduction.
+
+## Intentional limits and preserved boundaries
+
+- Protected Scale-In remains unavailable. Risk Stop Anchor remains
+  analytics-only metadata and is not executable protection.
+- No partial protective quantities, durable bracket/OCO identity, or trailing
+  stops are introduced.
+- Replay sessions remain outside portable Backup/Restore scope.
+- Broker and platform integrations remain read-only import/sync for journaling
+  and analytics; the website never executes or routes broker orders.
+- Historically correct v1.10 statements that pending and protective behavior
+  was deferred remain scoped to v1.10 and are not rewritten by this release.
+
+## Versioning and migration
+
+- Package semantic version: **1.10.0 → 1.11.0** in `package.json` and the two
+  root-project version fields in `package-lock.json`.
+- No dependency was added, removed, or changed, and no dependency resolution or
+  integrity value was regenerated.
+- The Replay persistence boundary advances forward to v5 as described above;
+  Journal, historical-market-data, Backup/Restore, synchronization, Supabase,
+  and cloud storage contracts are unchanged.
+
+---
+
 # Unreleased checkpoint — Replay v5 Forward-Only Persistence / Roll-Forward Recovery
 
 Package semantic version remains **1.10.0**. This is a documentation-only

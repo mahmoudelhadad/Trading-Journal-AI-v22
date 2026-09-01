@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useUserStorage } from '@contexts/UserStorageContext.js';
 import {
-  canonicalActionEqual, createBacktestSession, deriveMarketEntryProtectionPrices, projectBacktestSession, sameSessionSeries,
+  canonicalActionEqual, createBacktestSession, deriveMarketEntryProtectionPrices, isPendingOrderPriceSemanticallyValid,
+  projectBacktestSession, sameSessionSeries,
   validateBacktestSession, validateInitialStop,
   workingPendingOrders,
   type MarketEntryWithProtection, type PendingOrderFill, type PendingOrderPlacement, type PendingOrderReplacement,
@@ -1626,12 +1627,13 @@ export function useReplaySessions(
       },
       snapshot,
     )) return;
-    const capture = runtime.beginPendingOrderCommand(sessionAtClick.series);
+    const capture = runtime.beginExecutionCommand(sessionAtClick.series);
     if (!capture.ok) { setError(`Pending order unavailable: ${capture.reason}.`); return; }
     // C — the frozen semantic cursor. Every guard below and the durable CREATED
     // event use this one value; nothing is ever recomputed from a later snapshot.
     const progress = { ...capture.progress };
     const cursorUtcMs = progress.cursorUtcMs;
+    const capturedReferencePrice = capture.fill.price;
     cancelPendingCheckpoint(); setPending(true); setError(null);
     const generation = ownerGeneration.current;
     const selection = selectionAuthority.current;
@@ -1687,7 +1689,10 @@ export function useReplaySessions(
     if (rejected !== null) { converge(fresh, rejected); return; }
 
     const orderId = crypto.randomUUID();
-    const order: PendingOrderPlacement = { orderId, type, price, quantity };
+    const order: PendingOrderPlacement = { orderId, type, price, quantity, capturedReferencePrice };
+    if (!isPendingOrderPriceSemanticallyValid(type, price, capturedReferencePrice)) {
+      converge(fresh, resultMessage('invalid_order')); return;
+    }
     let expectedRevision = fresh.revision;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const operation = repository.placePendingOrder(sessionId, expectedRevision, order, progress, new Date().toISOString());
@@ -2527,12 +2532,13 @@ export function useReplaySessions(
      * The domain and the repository stay defensive about it anyway.
      */
     if (candidatePrice === orderAtClick.price) return;
-    const capture = runtime.beginPendingOrderCommand(sessionAtClick.series);
+    const capture = runtime.beginExecutionCommand(sessionAtClick.series);
     if (!capture.ok) { setError(`Pending order unavailable: ${capture.reason}.`); return; }
     // E — the frozen semantic edit cursor. Certification targets exactly this
     // value, and BOTH canonical events carry exactly this instant.
     const progress = { ...capture.progress };
     const editCursorUtcMs = progress.cursorUtcMs;
+    const capturedReferencePrice = capture.fill.price;
     cancelPendingCheckpoint(); setPending(true); setError(null);
     const generation = ownerGeneration.current;
     const selection = selectionAuthority.current;
@@ -2540,7 +2546,9 @@ export function useReplaySessions(
     const sessionId = sessionAtClick.sessionId;
     const orderId = orderAtClick.orderId;
     const newOrderId = crypto.randomUUID();
-    const replacement: PendingOrderReplacement = { orderId, newOrderId, price: candidatePrice };
+    const replacement: PendingOrderReplacement = {
+      orderId, newOrderId, price: candidatePrice, capturedReferencePrice,
+    };
     const isCurrent = () => generation === ownerGeneration.current
       && selection === selectionAuthority.current
       && activeRef.current?.sessionId === sessionId;
@@ -2668,6 +2676,10 @@ export function useReplaySessions(
         converge(session, resultMessage('behind_frontier')); return;
       }
       if (editCursorUtcMs === session.conditionalOrderFrontierUtcMs) {
+        if (!isPendingOrderPriceSemanticallyValid(
+          working[0].type, candidatePrice, capturedReferencePrice)) {
+          converge(session, resultMessage('invalid_order')); return;
+        }
         await replaceDirect(session, attempt); return;
       }
       await certifyThenReplace(session, working[0], attempt);
@@ -2719,6 +2731,10 @@ export function useReplaySessions(
         converge(commit.session,
           'The pending order had already filled before the new price; the fill was applied and no price change was recorded.');
         return;
+      }
+      if (!isPendingOrderPriceSemanticallyValid(
+        order.type, candidatePrice, capturedReferencePrice)) {
+        converge(session, resultMessage('invalid_order')); return;
       }
       recordScannedThrough(scannedThrough.current, sessionId, order.orderId, editCursorUtcMs);
       const advanced = await repository.advanceConditionalOrderFrontier(

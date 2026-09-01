@@ -2002,9 +2002,14 @@ describe('B2e-b1 legacy v1 upgrade', () => {
 
 const PLACE_ORDER_ID = '5e000000-0000-4000-8000-0000000000e5';
 const OTHER_ORDER_ID = '5e000000-0000-4000-8000-0000000000f6';
-const placement = (overrides: Partial<PendingOrderPlacement> = {}): PendingOrderPlacement => ({
-  orderId: PLACE_ORDER_ID, type: 'buy_stop', price: 100.25, quantity: 2, ...overrides,
-});
+const placement = (overrides: Partial<PendingOrderPlacement> = {}): PendingOrderPlacement => {
+  const terms = { orderId: PLACE_ORDER_ID, type: 'buy_stop' as PendingOrderType, price: 100.25, quantity: 2, ...overrides };
+  return {
+    ...terms,
+    capturedReferencePrice: overrides.capturedReferencePrice
+      ?? (terms.type === 'buy_limit' || terms.type === 'sell_stop' ? terms.price + 1 : terms.price - 1),
+  };
+};
 /** A projection-only fixture: `projectBacktestSession` never validates. */
 const historySession = (
   orderEvents: readonly PendingOrderEvent[], actions: readonly BacktestAction[] = [],
@@ -2061,6 +2066,25 @@ describe('B2e-b2 combined mutation high-water', () => {
 });
 
 describe('B2e-b2 pending order placement', () => {
+  it('enforces the strict canonical-reference side matrix, including equality refusal', () => {
+    const matrix = [
+      ['buy_limit', 99.75, 100.25],
+      ['sell_limit', 100.25, 99.75],
+      ['buy_stop', 100.25, 99.75],
+      ['sell_stop', 99.75, 100.25],
+    ] as const;
+    for (const [type, validPrice, invalidPrice] of matrix) {
+      expect(appendPendingOrderCreated(session(), placement({
+        type, price: validPrice, capturedReferencePrice: 100,
+      }), progress(), ISO).orderEvents).toHaveLength(1);
+      for (const price of [invalidPrice, 100]) {
+        expect(() => appendPendingOrderCreated(session(), placement({
+          type, price, capturedReferencePrice: 100,
+        }), progress(), ISO), `${type} @ ${price}`).toThrow('invalid_order');
+      }
+    }
+  });
+
   it('appends exactly one CREATED event stamped with the persisted cursor', () => {
     const placed = appendPendingOrderCreated(session(), placement(), progress(), ISO);
     expect(placed.orderEvents).toEqual([{
@@ -2705,7 +2729,32 @@ describe('B2e-e atomic pending-order price replacement', () => {
   const REPLACEMENT_ORDER_ID = '5e000000-0000-4000-8000-0000000000e6';
   const workingSession = () => appendPendingOrderCreated(session(), placement(), progress(), ISO);
   const replacement = (overrides: Partial<PendingOrderReplacement> = {}): PendingOrderReplacement => ({
-    orderId: PLACE_ORDER_ID, newOrderId: REPLACEMENT_ORDER_ID, price: 101.5, ...overrides,
+    orderId: PLACE_ORDER_ID, newOrderId: REPLACEMENT_ORDER_ID, price: 101.5,
+    capturedReferencePrice: 100, ...overrides,
+  });
+
+  it('enforces the strict canonical-reference replacement matrix for all four preserved types', () => {
+    const matrix = [
+      ['buy_limit', 99.75, 100.25],
+      ['sell_limit', 100.25, 99.75],
+      ['buy_stop', 100.25, 99.75],
+      ['sell_stop', 99.75, 100.25],
+    ] as const;
+    for (const [type, validPrice, invalidPrice] of matrix) {
+      const originalPrice = type === 'buy_limit' || type === 'sell_stop' ? 99.5 : 100.5;
+      const working = appendPendingOrderCreated(session(), placement({
+        type, price: originalPrice, quantity: 7, capturedReferencePrice: 100,
+      }), progress(), ISO);
+      const valid = appendPendingOrderReplaced(working, replacement({
+        price: validPrice, capturedReferencePrice: 100,
+      }), progress(), ISO);
+      expect(valid.orderEvents[2]).toMatchObject({ type, price: validPrice, quantity: 7 });
+      for (const price of [invalidPrice, 100]) {
+        expect(() => appendPendingOrderReplaced(working, replacement({
+          price, capturedReferencePrice: 100,
+        }), progress(), ISO), `${type} @ ${price}`).toThrow('invalid_order');
+      }
+    }
   });
 
   it('appends CANCELLED O1 then CREATED O2 at exactly the same instant', () => {
@@ -2760,9 +2809,10 @@ describe('B2e-e atomic pending-order price replacement', () => {
     for (const type of ['buy_limit', 'sell_limit', 'buy_stop', 'sell_stop'] as PendingOrderType[]) {
       for (const quantity of [1, 7]) {
         const working = appendPendingOrderCreated(session(), placement({ type, quantity }), progress(), ISO);
-        const replaced = appendPendingOrderReplaced(working, replacement(), progress(), ISO);
+        const price = type === 'buy_limit' || type === 'sell_stop' ? 99.5 : 101.5;
+        const replaced = appendPendingOrderReplaced(working, replacement({ price }), progress(), ISO);
         expect(replaced.orderEvents[2]).toEqual({
-          kind: 'created', orderId: REPLACEMENT_ORDER_ID, eventUtcMs: T0, type, price: 101.5, quantity,
+          kind: 'created', orderId: REPLACEMENT_ORDER_ID, eventUtcMs: T0, type, price, quantity,
         });
       }
     }

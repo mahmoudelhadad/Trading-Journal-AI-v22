@@ -115,7 +115,9 @@ describe('Auto-Bracket repository atomicity and exact recovery', () => {
     expect(behind.storage.writes).toBe(behindWrites);
 
     const pending = setup(); await pending.repository.createSession(makeSession());
-    await pending.repository.placePendingOrder(SID, 1, { orderId: PROTECTIVE_ID, type: 'buy_limit', price: 99, quantity: 1 }, progress(), ISO);
+    await pending.repository.placePendingOrder(SID, 1, {
+      orderId: PROTECTIVE_ID, type: 'buy_limit', price: 99, quantity: 1, capturedReferencePrice: 100,
+    }, progress(), ISO);
     const pendingWrites = pending.storage.writes;
     expect(await pending.repository.enterMarketWithProtection(SID, 2, makeSession().series, command(), ISO))
       .toMatchObject({ ok: false, code: 'invalid_order' });
@@ -623,6 +625,7 @@ describe('B2e-f3a.2 — repository durable protective trigger', () => {
     expect((await h.repository.saveProgress(SID, 6, progress(PROTECTIVE_T + 120_000), ISO)).ok).toBe(true);
     expect((await h.repository.placePendingOrder(SID, 7, {
       orderId: 'a2000000-0000-4000-8000-000000000004', type: 'buy_stop', price: 101, quantity: 1,
+      capturedReferencePrice: 100,
     }, progress(PROTECTIVE_T + 120_000), ISO)).ok).toBe(true);
     const writes = h.storage.writes;
     expect(await h.repository.resolveProtectiveTrigger(SID, 4, command, ISO))
@@ -1799,9 +1802,14 @@ describe('B2e-b1 — cross-bundle storage contract', () => {
 
 const OID = '5e000000-0000-4000-8000-0000000000e5';
 const OID_2 = '5e000000-0000-4000-8000-0000000000f6';
-const order = (overrides: Partial<PendingOrderPlacement> = {}): PendingOrderPlacement => ({
-  orderId: OID, type: 'buy_stop', price: 100.25, quantity: 2, ...overrides,
-});
+const order = (overrides: Partial<PendingOrderPlacement> = {}): PendingOrderPlacement => {
+  const terms = { orderId: OID, type: 'buy_stop' as PendingOrderPlacement['type'], price: 100.25, quantity: 2, ...overrides };
+  return {
+    ...terms,
+    capturedReferencePrice: overrides.capturedReferencePrice
+      ?? (terms.type === 'buy_limit' || terms.type === 'sell_stop' ? terms.price + 1 : terms.price - 1),
+  };
+};
 /** A stored active session with exactly one working pending order. */
 const withWorkingOrder = async (h: ReturnType<typeof setup>) => {
   expect((await h.repository.createSession(makeSession())).ok).toBe(true);
@@ -1812,6 +1820,47 @@ const storedSession = (h: ReturnType<typeof setup>) =>
   JSON.parse(h.storage.values.get(h.key)!).sessions[SID] as BacktestSession;
 
 describe('B2e-b2 — repository place command', () => {
+  it('enforces the full strict-side matrix and semantic refusals write no bytes or revision', async () => {
+    const matrix = [
+      ['buy_limit', 99.75, 100.25],
+      ['sell_limit', 100.25, 99.75],
+      ['buy_stop', 100.25, 99.75],
+      ['sell_stop', 99.75, 100.25],
+    ] as const;
+    for (const [type, validPrice, invalidPrice] of matrix) {
+      const valid = setup(); await valid.repository.createSession(makeSession());
+      expect((await valid.repository.placePendingOrder(SID, 1, order({
+        type, price: validPrice, capturedReferencePrice: 100,
+      }), progress(), ISO)).ok).toBe(true);
+      for (const price of [invalidPrice, 100]) {
+        const h = setup(); await h.repository.createSession(makeSession());
+        const beforeBytes = h.storage.values.get(h.key);
+        const beforeWrites = h.storage.writes;
+        expect(await h.repository.placePendingOrder(SID, 1, order({
+          type, price, capturedReferencePrice: 100,
+        }), progress(), ISO)).toMatchObject({ ok: false, code: 'invalid_order' });
+        expect(h.storage.values.get(h.key), `${type} @ ${price}`).toBe(beforeBytes);
+        expect(h.storage.writes).toBe(beforeWrites);
+        expect(storedSession(h).revision).toBe(1);
+      }
+    }
+  });
+
+  it('recovers only semantically equivalent placement evidence and never persists the reference', async () => {
+    const h = setup(); await h.repository.createSession(makeSession());
+    const command = order({ type: 'buy_stop', price: 100.25, capturedReferencePrice: 100 });
+    expect((await h.repository.placePendingOrder(SID, 1, command, progress(), ISO)).ok).toBe(true);
+    const bytes = h.storage.values.get(h.key); const writes = h.storage.writes;
+    expect(await h.repository.placePendingOrder(SID, 1, command, progress(), ISO))
+      .toMatchObject({ ok: true, idempotent: true });
+    expect(await h.repository.placePendingOrder(SID, 1, {
+      ...command, capturedReferencePrice: 101,
+    }, progress(), ISO)).toMatchObject({ ok: false, code: 'invalid_order' });
+    expect(h.storage.values.get(h.key)).toBe(bytes);
+    expect(h.storage.writes).toBe(writes);
+    expect(JSON.parse(bytes!).sessions[SID].orderEvents[0]).not.toHaveProperty('capturedReferencePrice');
+  });
+
   it('persists exactly one CREATED event, one revision and the supplied progress', async () => {
     const h = setup();
     await h.repository.createSession(makeSession());
@@ -3007,13 +3056,46 @@ describe('B2e-c4 — v1/v2/v3 byte language', () => {
 describe('B2e-e — repository replace command', () => {
   const OID_3 = '5e000000-0000-4000-8000-0000000000a7';
   const replacement = (overrides: Partial<PendingOrderReplacement> = {}): PendingOrderReplacement => ({
-    orderId: OID, newOrderId: OID_2, price: 101.5, ...overrides,
+    orderId: OID, newOrderId: OID_2, price: 101.5,
+    capturedReferencePrice: 100, ...overrides,
   });
   /** A stored working order whose frontier already equals the edit instant. */
   const readyToReplace = async (h: ReturnType<typeof setup>) => {
     await withWorkingOrder(h);
     return h;
   };
+
+  it('enforces the full replacement matrix and invalid/equal commands write no bytes or revision', async () => {
+    const matrix = [
+      ['buy_limit', 99.75, 100.25],
+      ['sell_limit', 100.25, 99.75],
+      ['buy_stop', 100.25, 99.75],
+      ['sell_stop', 99.75, 100.25],
+    ] as const;
+    for (const [type, validPrice, invalidPrice] of matrix) {
+      const originalPrice = type === 'buy_limit' || type === 'sell_stop' ? 99.5 : 100.5;
+      const valid = setup(); await valid.repository.createSession(makeSession());
+      expect((await valid.repository.placePendingOrder(SID, 1, order({
+        type, price: originalPrice, capturedReferencePrice: 100,
+      }), progress(), ISO)).ok).toBe(true);
+      expect((await valid.repository.replacePendingOrder(SID, 2, replacement({
+        price: validPrice, capturedReferencePrice: 100,
+      }), progress(), ISO)).ok).toBe(true);
+      for (const price of [invalidPrice, 100]) {
+        const h = setup(); await h.repository.createSession(makeSession());
+        expect((await h.repository.placePendingOrder(SID, 1, order({
+          type, price: originalPrice, capturedReferencePrice: 100,
+        }), progress(), ISO)).ok).toBe(true);
+        const beforeBytes = h.storage.values.get(h.key); const beforeWrites = h.storage.writes;
+        expect(await h.repository.replacePendingOrder(SID, 2, replacement({
+          price, capturedReferencePrice: 100,
+        }), progress(), ISO)).toMatchObject({ ok: false, code: 'invalid_order' });
+        expect(h.storage.values.get(h.key), `${type} @ ${price}`).toBe(beforeBytes);
+        expect(h.storage.writes).toBe(beforeWrites);
+        expect(storedSession(h).revision).toBe(2);
+      }
+    }
+  });
 
   it('writes the atomic pair once, burning exactly one revision', async () => {
     const h = await readyToReplace(setup());
@@ -3040,8 +3122,10 @@ describe('B2e-e — repository replace command', () => {
       expect((await h.repository.createSession(makeSession())).ok).toBe(true);
       expect((await h.repository.placePendingOrder(SID, 1,
         order({ type, quantity: 5, price: type.endsWith('limit') ? 99.5 : 100.25 }), progress(), ISO)).ok).toBe(true);
-      expect((await h.repository.replacePendingOrder(SID, 2, replacement(), progress(), ISO)).ok).toBe(true);
-      expect(storedSession(h).orderEvents[2]).toMatchObject({ type, quantity: 5, price: 101.5 });
+      const price = type === 'buy_limit' || type === 'sell_stop' ? 99.25 : 101.5;
+      expect((await h.repository.replacePendingOrder(
+        SID, 2, replacement({ price }), progress(), ISO)).ok).toBe(true);
+      expect(storedSession(h).orderEvents[2]).toMatchObject({ type, quantity: 5, price });
     }
   });
 
@@ -3145,6 +3229,19 @@ describe('B2e-e — repository replace command', () => {
     expect(h.storage.writes).toBe(writes);
     expect(storedSession(h).revision).toBe(3);
     expect(storedSession(h).orderEvents).toHaveLength(3);
+  });
+
+  it('does not classify a landed replacement as exact recovery under divergent invalid reference evidence', async () => {
+    const h = await readyToReplace(setup());
+    const command = replacement({ price: 101.5, capturedReferencePrice: 100 });
+    expect((await h.repository.replacePendingOrder(SID, 2, command, progress(), ISO)).ok).toBe(true);
+    const bytes = h.storage.values.get(h.key); const writes = h.storage.writes;
+    expect(await h.repository.replacePendingOrder(SID, 2, {
+      ...command, capturedReferencePrice: 102,
+    }, progress(), ISO)).toMatchObject({ ok: false, code: 'invalid_order' });
+    expect(h.storage.values.get(h.key)).toBe(bytes);
+    expect(h.storage.writes).toBe(writes);
+    expect(JSON.parse(bytes!).sessions[SID].orderEvents[2]).not.toHaveProperty('capturedReferencePrice');
   });
 
   it('recovers BEFORE the revision check and BEFORE both frontier guards', async () => {

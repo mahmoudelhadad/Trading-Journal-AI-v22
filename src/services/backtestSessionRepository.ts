@@ -5,7 +5,7 @@ import {
   appendPendingOrderFill, appendPendingOrderReplaced, buildPendingFillEntryAction, canonicalActionEqual,
   appendProtectiveOrderCancelled, appendProtectiveOrderCreated, appendProtectiveOrderReplaced, appendProtectiveTrigger,
   buildCertifiedManualExitAction, buildMarketEntryWithProtectionAction, buildProtectiveTriggerExitAction,
-  canonicalProtectiveDecisionEqual, isUuid, projectBacktestSession,
+  canonicalProtectiveDecisionEqual, isPendingOrderPriceSemanticallyValid, isUuid, projectBacktestSession,
   deriveMarketEntryProtectionPrices, resolvePendingFillDecision, resolveProtectiveTriggerDecision, sameSessionSeries,
   upgradeLegacyBacktestSession, upgradeLegacyBacktestSessionV2,
   upgradeLegacyBacktestSessionV3, upgradeLegacyBacktestSessionV4,
@@ -973,8 +973,13 @@ export function createBacktestSessionRepository(
         if (existing !== undefined) {
           const sameTerms = existing.kind === 'created' && existing.eventUtcMs === progress.cursorUtcMs
             && existing.type === order.type && existing.price === order.price && existing.quantity === order.quantity;
-          return sameTerms ? { ok: true, value: cloneSession(persisted), idempotent: true } : failPlace('id_collision');
+          if (!sameTerms) return failPlace('id_collision');
+          return order.capturedReferencePrice !== undefined && isPendingOrderPriceSemanticallyValid(
+            order.type, order.price, order.capturedReferencePrice)
+            ? { ok: true, value: cloneSession(persisted), idempotent: true } : failPlace('invalid_order');
         }
+        if (order.capturedReferencePrice === undefined || !isPendingOrderPriceSemanticallyValid(
+          order.type, order.price, order.capturedReferencePrice)) return failPlace('invalid_order');
         // Only a genuinely NEW placement is fenced. Equality is legal.
         if (progress.cursorUtcMs < persisted.conditionalOrderFrontierUtcMs) {
           return failPlace('behind_frontier', 'The Replay cursor is behind resolved pending-order history.');
@@ -1125,8 +1130,13 @@ export function createBacktestSessionRepository(
             && recreated.quantity === created.quantity;
           // Our uuid is present under terms we did not command. That is a real
           // identity conflict and is never reported as this caller's success.
-          return landed ? { ok: true, value: cloneSession(persisted), idempotent: true } : failReplace('id_collision');
+          if (!landed) return failReplace('id_collision');
+          return replacement.capturedReferencePrice !== undefined && isPendingOrderPriceSemanticallyValid(
+            created.type, replacement.price, replacement.capturedReferencePrice)
+            ? { ok: true, value: cloneSession(persisted), idempotent: true } : failReplace('invalid_order');
         }
+        if (replacement.capturedReferencePrice === undefined || !isPendingOrderPriceSemanticallyValid(
+          created.type, replacement.price, replacement.capturedReferencePrice)) return failReplace('invalid_order');
         // Not our landed pair, so O1 must genuinely still be the working order.
         // Terminal and unknown orders alike simply are not working, and this
         // command never substitutes whatever is working in O1's place.

@@ -166,7 +166,7 @@ import {
   appendPendingOrderFill, appendPendingOrderReplaced, appendProtectiveOrderCreated,
   appendProtectiveOrderReplaced, appendProtectiveTrigger,
   appendProtectiveOrderCancelled,
-  canonicalActionEqual, createBacktestSession,
+  canonicalActionEqual, createBacktestSession, isPendingOrderPriceSemanticallyValid,
   projectBacktestSession, sameSessionSeries,
   validateBacktestSession,
   workingPendingOrders,
@@ -547,6 +547,10 @@ class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderC
     const hook = this.placeHook; if (hook !== undefined) hook(clone(order));
     const queued = this.placeQueue.shift(); if (queued) return queued;
     const current = this.sessions.find((item) => item.sessionId === sessionId)!;
+    if (order.capturedReferencePrice === undefined || !isPendingOrderPriceSemanticallyValid(
+      order.type, order.price, order.capturedReferencePrice)) {
+      return { ok: false as const, code: 'invalid_order' as const, message: 'invalid_order' };
+    }
     // The exact-terms recovery the real command decides ahead of BOTH the
     // frontier guard and the revision check. Reproduced here because a retry
     // reusing one orderId depends on exactly that ordering.
@@ -610,6 +614,10 @@ class RepositoryStub implements BacktestSessionRepository, BacktestPendingOrderC
     const created = current.orderEvents.find(
       (event): event is PendingOrderCreatedEvent => event.kind === 'created' && event.orderId === replacement.orderId);
     if (created === undefined) return { ok: false as const, code: 'invalid_order' as const, message: 'invalid_order' };
+    if (replacement.capturedReferencePrice === undefined || !isPendingOrderPriceSemanticallyValid(
+      created.type, replacement.price, replacement.capturedReferencePrice)) {
+      return { ok: false as const, code: 'invalid_order' as const, message: 'invalid_order' };
+    }
     const terminal = current.orderEvents.find((event) => event.kind !== 'created' && event.orderId === replacement.orderId);
     const ours = current.orderEvents.filter((event) => event.orderId === replacement.newOrderId);
     if (ours.length > 0) {
@@ -4430,7 +4438,9 @@ describe('B2e-c4 — canonical-opportunity certification', () => {
     // A CREATE landing inside that interval — after the no-close proof and
     // before the target would publish — is admitted, because C >= F.
     const placed = await h.repository.placePendingOrder(
-      SID, storedRevision(h), { orderId: OID, type: 'buy_limit', price: ORDER_PRICE, quantity: 1 },
+      SID, storedRevision(h), {
+        orderId: OID, type: 'buy_limit', price: ORDER_PRICE, quantity: 1, capturedReferencePrice: 101,
+      },
       { cursorUtcMs: T0 + 80_000, displayTimeframe: '1m', speed: 1 }, ISO,
     );
     expect(placed.ok).toBe(true);
@@ -4707,7 +4717,7 @@ describe('B2e-c4 — concurrent completion during certification', () => {
  * identity, the cursor, the revision and every canonical event.
  */
 describe('B2e-d placePendingOrder', () => {
-  const PRICE = 20_000.25;
+  const PRICE = 99.75;
 
   /** A flat, order-free session whose frontier sits at its own creation cursor. */
   const flatSession = (cursorUtcMs = T0) => createBacktestSession({
@@ -4722,20 +4732,33 @@ describe('B2e-d placePendingOrder', () => {
     return h;
   }
 
+  it('rejects a BUY LIMIT above the captured canonical 1-minute reference without a repository call', async () => {
+    const h = await mountFlat();
+    await h.setSnapshot({ bars: [{ t: T0 - 60_000, o: 100, h: 101, l: 99, c: 100, v: 1 }] });
+    const before = structuredClone(h.repository.sessions[0]);
+    await act(async () => { await h.state().placePendingOrder('buy_limit', 100.25, 1); });
+    expect(h.repository.placeCalls).toHaveLength(0);
+    expect(h.repository.sessions[0]).toEqual(before);
+    expect(h.state().activeSession!.revision).toBe(before.revision);
+    expect(h.state().safetyBlocked).toBe(false);
+    await h.unmount();
+  });
+
   it('places each of the four types with the cursor, identity and side it owns', async () => {
     const types: PendingOrderPlacement['type'][] = ['buy_limit', 'sell_limit', 'buy_stop', 'sell_stop'];
     for (const type of types) {
       const h = await mountFlat();
-      await act(async () => { await h.state().placePendingOrder(type, PRICE, 3); });
+      const price = type === 'buy_limit' || type === 'sell_stop' ? 99.75 : 100.25;
+      await act(async () => { await h.state().placePendingOrder(type, price, 3); });
       const call = h.repository.placeCalls[0];
-      expect(call.order).toMatchObject({ type, price: PRICE, quantity: 3 });
+      expect(call.order).toMatchObject({ type, price, quantity: 3, capturedReferencePrice: 100 });
       // The controller minted the identity; the surface supplied none.
       expect(call.order.orderId).toMatch(/^[0-9a-f-]{36}$/);
       // The cursor is the CAPTURED one, never re-read from a later snapshot.
       expect(call.progress).toEqual({ cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 });
       const working = workingPendingOrders(h.state().activeSession!);
       expect(working).toHaveLength(1);
-      expect(working[0]).toMatchObject({ type, price: PRICE, quantity: 3, createdAtUtcMs: T0 });
+      expect(working[0]).toMatchObject({ type, price, quantity: 3, createdAtUtcMs: T0 });
       await h.unmount();
     }
   });
@@ -4744,7 +4767,7 @@ describe('B2e-d placePendingOrder', () => {
     const h = await mountFlat();
     h.runtime.pause.mockClear(); h.runtime.releaseCanonicalCommand.mockClear();
     await act(async () => { await h.state().placePendingOrder('buy_limit', PRICE, 1); });
-    expect(h.runtime.pendingCaptures).toBe(1);
+    expect(h.runtime.executionCaptures).toBe(1);
     expect(h.runtime.releaseCanonicalCommand).toHaveBeenCalled();
     expect(h.runtime.pause).toHaveBeenCalled();
     expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
@@ -4820,10 +4843,13 @@ describe('B2e-d placePendingOrder', () => {
 
   it('retries stale_revision ONCE with the SAME orderId and no second order', async () => {
     const h = await mountFlat();
+    h.repository.placeHook = () => { h.runtime.fillPrice = 200; };
     h.repository.placeQueue = [Promise.resolve({ ok: false as const, code: 'stale_revision' as const, message: 'stale_revision' })];
     await act(async () => { await h.state().placePendingOrder('buy_limit', PRICE, 1); });
     expect(h.repository.placeCalls).toHaveLength(2);
     expect(h.repository.placeCalls[1].order.orderId).toBe(h.repository.placeCalls[0].order.orderId);
+    expect(h.repository.placeCalls.map((call) => call.order.capturedReferencePrice)).toEqual([100, 100]);
+    expect(h.runtime.executionCaptures).toBe(1);
     expect(workingPendingOrders(h.state().activeSession!)).toHaveLength(1);
     expect(h.state().safetyBlocked).toBe(false);
     await h.unmount();
@@ -5638,6 +5664,26 @@ describe('B2e-e replacePendingOrderPrice', () => {
     cancelledOrderSession(), { orderId: OID_3, type: 'buy_limit', price: 101, quantity: 1 },
     { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, '2026-08-14T12:05:00.000Z');
 
+  it('rejects a SELL LIMIT replacement below the captured canonical 1-minute reference without a repository call', async () => {
+    const placed = appendPendingOrderCreated(
+      createBacktestSession({
+        sessionId: SID, series: session().series,
+        progress: { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, createdAt: ISO,
+      }),
+      { orderId: OID, type: 'sell_limit', price: 101, quantity: 1 },
+      { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, ISO,
+    );
+    const h = await mountWithOrder([placed]);
+    await h.setSnapshot({ bars: [{ t: T0 - 60_000, o: 100, h: 101, l: 99, c: 100, v: 1 }] });
+    const before = structuredClone(h.repository.sessions[0]);
+    await act(async () => { await h.state().replacePendingOrderPrice(OID, 99.75); });
+    expect(h.repository.replaceCalls).toHaveLength(0);
+    expect(h.repository.sessions[0]).toEqual(before);
+    expect(h.state().activeSession!.revision).toBe(before.revision);
+    expect(h.state().safetyBlocked).toBe(false);
+    await h.unmount();
+  });
+
   it('replaces DIRECTLY when E === F, with no scan and no frontier write', async () => {
     const h = await mountWithOrder([orderSession(T0, T0)]);
     h.reader.reads.length = 0; h.repository.frontierCalls.length = 0;
@@ -5692,10 +5738,10 @@ describe('B2e-e replacePendingOrderPrice', () => {
   it('does nothing at all for the price the order already carries', async () => {
     const h = await mountWithOrder([orderSession(T0, T0)]);
     const before = h.repository.sessions.find((item) => item.sessionId === SID)!.revision;
-    const captures = h.runtime.pendingCaptures;
+    const captures = h.runtime.executionCaptures;
     await act(async () => { await h.state().replacePendingOrderPrice(OID, ORDER_PRICE); });
     expect(h.repository.replaceCalls).toHaveLength(0);
-    expect(h.runtime.pendingCaptures).toBe(captures);      // no canonical command acquired
+    expect(h.runtime.executionCaptures).toBe(captures);    // no canonical command acquired
     expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
     expect(h.repository.sessions.find((item) => item.sessionId === SID)!.revision).toBe(before);
     expect(h.state().error).toBeNull();
@@ -5705,6 +5751,7 @@ describe('B2e-e replacePendingOrderPrice', () => {
   it('E > F, no trigger: SCANS, advances F through E, RECLASSIFIES, then replaces', async () => {
     const h = await mountWithOrder([orderSession(T0, T0)], FLAT_BARS);
     await h.setSnapshot({ nowUtcMs: T0 + 180_000 });
+    h.repository.frontierHook = () => { h.runtime.fillPrice = 200; };
     h.reader.reads.length = 0; h.repository.frontierCalls.length = 0;
     await act(async () => { await h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
     expect(h.reader.reads.length).toBeGreaterThan(0);
@@ -5714,9 +5761,24 @@ describe('B2e-e replacePendingOrderPrice', () => {
     // The certification write happened BEFORE the replacement, never after.
     expect(h.repository.replaceCalls).toHaveLength(1);
     expect(h.repository.replaceCalls[0].progress.cursorUtcMs).toBe(T0 + 180_000);
+    expect(h.repository.replaceCalls[0].replacement.capturedReferencePrice).toBe(100);
+    expect(h.runtime.executionCaptures).toBe(1);
     const fresh = h.state().activeSession!;
     expect(fresh.conditionalOrderFrontierUtcMs).toBeGreaterThanOrEqual(T0 + 180_000);
     expect(workingPendingOrders(fresh)[0].price).toBe(NEW_PRICE);
+    expect(h.state().safetyBlocked).toBe(false);
+    await h.unmount();
+  });
+
+  it('E > F scans first, then rejects an invalid side without a frontier or replacement write', async () => {
+    const h = await mountWithOrder([orderSession(T0, T0)], FLAT_BARS);
+    await h.setSnapshot({ nowUtcMs: T0 + 180_000 });
+    const before = structuredClone(h.repository.sessions[0]);
+    await act(async () => { await h.state().replacePendingOrderPrice(OID, 100.25); });
+    expect(h.reader.reads.length).toBeGreaterThan(0);
+    expect(h.repository.frontierCalls).toHaveLength(0);
+    expect(h.repository.replaceCalls).toHaveLength(0);
+    expect(h.repository.sessions[0]).toEqual(before);
     expect(h.state().safetyBlocked).toBe(false);
     await h.unmount();
   });
@@ -5757,6 +5819,18 @@ describe('B2e-e replacePendingOrderPrice', () => {
     expect(h.runtime.resumeCalls).toHaveLength(1);
     expect(h.runtime.getSnapshot().playState).toBe('paused');
     expect(h.runtime.getSnapshot().canonicalBarrier).toBeNull();
+    expect(h.state().safetyBlocked).toBe(false);
+    await h.unmount();
+  });
+
+  it('E > F lets an old-order fill win before rejecting the new price side', async () => {
+    const h = await mountWithOrder([orderSession(T0, T0)], PENDING_BARS);
+    await h.setSnapshot({ nowUtcMs: T0 + 180_000 });
+    await act(async () => { await h.state().replacePendingOrderPrice(OID, 100.25); });
+    expect(h.repository.fillCalls).toHaveLength(1);
+    expect(h.repository.replaceCalls).toHaveLength(0);
+    expect(h.state().activeSession!.orderEvents.some((event) => event.kind === 'filled')).toBe(true);
+    expect(h.state().activeSession!.orderEvents.some((event) => event.kind === 'cancelled')).toBe(false);
     expect(h.state().safetyBlocked).toBe(false);
     await h.unmount();
   });
@@ -6007,12 +6081,13 @@ describe('B2e-e replacePendingOrderPrice', () => {
         { cursorUtcMs: T0, displayTimeframe: '1m', speed: 1 }, ISO,
       );
       const h = await mountWithOrder([placed]);
-      await act(async () => { await h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
+      const price = type === 'buy_limit' || type === 'sell_stop' ? 99.5 : 100.5;
+      await act(async () => { await h.state().replacePendingOrderPrice(OID, price); });
       // The command surface carries neither, so neither can be changed by it.
       expect(Object.keys(h.repository.replaceCalls[0].replacement).sort())
-        .toEqual(['newOrderId', 'orderId', 'price']);
+        .toEqual(['capturedReferencePrice', 'newOrderId', 'orderId', 'price']);
       expect(workingPendingOrders(h.state().activeSession!)[0])
-        .toMatchObject({ type, quantity: 4, price: NEW_PRICE });
+        .toMatchObject({ type, quantity: 4, price });
       await h.unmount();
     }
   });
@@ -6085,7 +6160,9 @@ describe('B2e-e replacePendingOrderPrice', () => {
   it('hard-fails id_collision when OUR O2 uuid landed at a divergent PRICE', async () => {
     const h = await mountWithOrder([orderSession(T0, T0)]);
     recoverInto(h, (replacement, current) =>
-      appendPendingOrderReplaced(current, { ...replacement, price: 101 }, PROGRESS_T0, ISO));
+      appendPendingOrderReplaced(current, {
+        ...replacement, price: 101, capturedReferencePrice: undefined,
+      }, PROGRESS_T0, ISO));
     await act(async () => { await h.state().replacePendingOrderPrice(OID, NEW_PRICE); });
     expectCollision(h, 'price');
     await h.unmount();

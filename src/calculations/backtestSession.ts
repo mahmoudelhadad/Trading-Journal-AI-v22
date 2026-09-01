@@ -72,13 +72,16 @@ const FULL_HISTORY_CURSOR_UTC_MS = Number.MAX_SAFE_INTEGER;
 
 /**
  * The canonical terms a place command supplies. The creation instant is NOT
- * among them: it is derived from the progress persisted with the command.
+ * among them: it is derived from the progress persisted with the command. The
+ * captured reference is admission evidence only and is never copied to CREATED.
  */
 export interface PendingOrderPlacement {
   orderId: string;
   type: PendingOrderType;
   price: number;
   quantity: number;
+  /** Frozen canonical 1-minute reference; command evidence, never persisted. */
+  capturedReferencePrice?: number;
 }
 
 /** Stable caller-owned identity and immutable terms for one protective leg. */
@@ -157,12 +160,13 @@ export interface CertifiedManualExit {
 /**
  * The canonical terms a pending-order PRICE REPLACEMENT command supplies.
  *
- * Deliberately THREE fields. The order TYPE and QUANTITY are absent because a
+ * Deliberately FOUR fields. The order TYPE and QUANTITY are absent because a
  * replacement preserves them by definition, and accepting either would let a
  * caller silently re-type or re-size an order under the name of a price edit.
  * Both are read from O1's own durable CREATED event instead. The replacement
  * instant is absent for the same reason it is absent from a placement: it is
- * derived from the progress persisted with the command.
+ * derived from the progress persisted with the command. The captured reference
+ * is admission evidence only and is never copied to O2's CREATED event.
  *
  * `newOrderId` is minted ONCE by the caller and replayed verbatim, which is what
  * makes an interrupted replacement recoverable.
@@ -173,6 +177,19 @@ export interface PendingOrderReplacement {
   /** O2 — the brand-new identity the replacement order is created under. */
   newOrderId: string;
   price: number;
+  /** Frozen canonical 1-minute reference; command evidence, never persisted. */
+  capturedReferencePrice?: number;
+}
+
+/** Strict pending-entry side semantics against one frozen canonical reference. */
+export function isPendingOrderPriceSemanticallyValid(
+  type: PendingOrderType, price: number, capturedReferencePrice: number,
+): boolean {
+  if (!Number.isFinite(price) || !Number.isFinite(capturedReferencePrice)
+    || capturedReferencePrice <= 0) return false;
+  return type === 'buy_limit' || type === 'sell_stop'
+    ? price < capturedReferencePrice
+    : price > capturedReferencePrice;
 }
 
 /**
@@ -1533,8 +1550,9 @@ export function appendProtectiveOrderReplaced(
  *
  * The CREATED instant is the Replay cursor being persisted with the command:
  * a pending order is never stamped with a wall clock and never carries a second
- * timestamp of its own. Series identity, side and market data are not inputs —
- * the session owns the first, the order type the second, and neither the third.
+ * timestamp of its own. Series identity and side are not inputs — the session
+ * owns the first and the order type the second. The captured canonical close is
+ * command-only admission evidence and never becomes durable event state.
  *
  * The order price is validated, never rounded or snapped: a malformed canonical
  * price is a rejected command, not something to repair.
@@ -1548,7 +1566,9 @@ export function appendPendingOrderCreated(
   const { tickSize } = getFuturesInstrument(session.series.root);
   if (!isUuid(order.orderId) || !(PENDING_ORDER_TYPES as readonly string[]).includes(order.type)
     || !Number.isFinite(order.price) || order.price <= 0 || !isTickAligned(order.price, tickSize)
-    || !Number.isSafeInteger(order.quantity) || order.quantity < 1) throw new Error('invalid_order');
+    || !Number.isSafeInteger(order.quantity) || order.quantity < 1
+    || (order.capturedReferencePrice !== undefined && !isPendingOrderPriceSemanticallyValid(
+      order.type, order.price, order.capturedReferencePrice))) throw new Error('invalid_order');
   if (session.orderEvents.some((event) => event.orderId === order.orderId)) throw new Error('invalid_order');
   // The released canonical-history guard keeps precedence: a cursor behind the
   // execution/order high-water is 'rewound' exactly as it always was.
@@ -1664,6 +1684,8 @@ export function appendPendingOrderReplaced(
   // Defence in depth over the caller's own no-op gate: a replacement that
   // changes nothing is not a command, and must not burn a revision.
   if (replacement.price === created.price) throw new Error('invalid_order');
+  if (replacement.capturedReferencePrice !== undefined && !isPendingOrderPriceSemanticallyValid(
+    created.type, replacement.price, replacement.capturedReferencePrice)) throw new Error('invalid_order');
   if (projectBacktestSession(session, progress.cursorUtcMs).rewound) throw new Error('rewound');
   // O1 must be THE durable working order. Terminal and unknown orders alike
   // simply are not working, and no mutable status exists to resurrect one.

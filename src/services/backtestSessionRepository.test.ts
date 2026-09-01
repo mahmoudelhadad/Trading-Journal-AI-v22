@@ -3505,3 +3505,323 @@ describe('B2e-f3a.3 durable certified manual Exit repository', () => {
     expect(h.storage.writes).toBe(writes + 1);
   });
 });
+
+// ─── Gate A — Replay v5 forward-only persistence / roll-forward recovery ───
+
+/**
+ * released-v1.10 characterization
+ *
+ * This deliberately small harness is derived from released v1.10.0 commit
+ * 875a4729c991f5a156893ba5de621c1cdfd6bd8c. It preserves that bundle's
+ * parse-before-write ordering, exact schema-1 capability gate, shared key and
+ * shared lock. It is intentionally not implemented with the current decoder
+ * and does not copy the old repository, hook, or UI subsystem.
+ */
+const releasedV110ProgressWriter = (
+  storage: Pick<RawStorage, 'getItem' | 'setItem'>,
+  key: string,
+  ownerUserId: string,
+  sessionId: string,
+  expectedRevision: number,
+  nextCursorUtcMs: number,
+): { ok: true } | { ok: false; code: 'corrupt' | 'unsupported_schema' | 'owner_mismatch' | 'stale_revision' } => {
+  const raw = storage.getItem(key);
+  if (raw === null) return { ok: false, code: 'corrupt' };
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { return { ok: false, code: 'corrupt' }; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { ok: false, code: 'corrupt' };
+  const envelope = parsed as { schemaVersion?: unknown; ownerUserId?: unknown; sessions?: unknown };
+  if (envelope.schemaVersion !== 1) return { ok: false, code: 'unsupported_schema' };
+  if (envelope.ownerUserId !== ownerUserId) return { ok: false, code: 'owner_mismatch' };
+  if (!envelope.sessions || typeof envelope.sessions !== 'object' || Array.isArray(envelope.sessions)) {
+    return { ok: false, code: 'corrupt' };
+  }
+  const sessions = envelope.sessions as Record<string, Record<string, unknown>>;
+  const session = sessions[sessionId];
+  if (!session || session.schemaVersion !== 1 || session.sessionId !== sessionId) return { ok: false, code: 'corrupt' };
+  if (session.revision !== expectedRevision) return { ok: false, code: 'stale_revision' };
+  sessions[sessionId] = {
+    ...session,
+    cursorUtcMs: nextCursorUtcMs,
+    displayTimeframe: '5m',
+    speed: 2,
+    updatedAt: '2026-08-14T12:10:00.000Z',
+    revision: expectedRevision + 1,
+  };
+  storage.setItem(key, JSON.stringify(envelope));
+  return { ok: true };
+};
+
+const gate = () => {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  return { promise, resolve };
+};
+
+const serializedExclusiveLock = () => {
+  let tail: Promise<void> = Promise.resolve();
+  return async <T>(_name: string, task: () => Promise<T>): Promise<T> => {
+    const predecessor = tail;
+    const release = gate();
+    tail = release.promise;
+    await predecessor;
+    try { return await task(); } finally { release.resolve(); }
+  };
+};
+
+const gateAVersionSession = (version: 1 | 2 | 3 | 4 | 5) => {
+  if (version === 1) return f1V1Session({ cursorUtcMs: T0, revision: 1 });
+  if (version === 2) return f1V2Session({ cursorUtcMs: T0, revision: 1 });
+  if (version === 3) return f1V3Session({ cursorUtcMs: T0, pendingOrderFrontierUtcMs: T0, revision: 1 });
+  return { ...f1V4Session({ cursorUtcMs: T0, conditionalOrderFrontierUtcMs: T0, revision: 1 }), schemaVersion: version };
+};
+
+const installGateAEnvelope = (h: ReturnType<typeof setup>, version: 1 | 2 | 3 | 4 | 5) => {
+  const raw = f1Envelope(version, gateAVersionSession(version));
+  h.storage.values.set(h.key, raw);
+  return raw;
+};
+
+const createRichGateALegacy = async () => {
+  const h = setup();
+  expect((await h.repository.createSession(makeSession())).ok).toBe(true);
+  expect((await h.repository.createSession({
+    ...makeSession(), sessionId: OTHER_SID,
+    series: { ...makeSession().series, root: 'ES' },
+  })).ok).toBe(true);
+  expect((await h.repository.placePendingOrder(SID, 1, order(), progress(), ISO)).ok).toBe(true);
+  expect((await h.repository.cancelPendingOrder(SID, 2, OID, progress(), ISO)).ok).toBe(true);
+  expect((await h.repository.appendAction(SID, 3, action(), progress(), ISO)).ok).toBe(true);
+  expect((await h.repository.createProtectiveOrder(SID, 4, protectiveCreation(), progress(), ISO)).ok).toBe(true);
+  expect((await h.repository.advanceConditionalOrderFrontier(SID, 5, T0 + 60_000)).ok).toBe(true);
+  const current = JSON.parse(h.storage.values.get(h.key)!) as {
+    schemaVersion: number; ownerUserId: string; sessions: Record<string, Record<string, unknown>>;
+  };
+  const legacy: {
+    schemaVersion: number; ownerUserId: string; sessions: Record<string, Record<string, unknown>>;
+  } = {
+    ...current,
+    schemaVersion: 4,
+    sessions: Object.fromEntries(Object.entries(current.sessions).map(([id, value]) => [id, { ...value, schemaVersion: 4 }])),
+  };
+  const raw = JSON.stringify(legacy);
+  h.storage.values.set(h.key, raw);
+  h.storage.writes = 0;
+  return { h, raw, legacy };
+};
+
+describe('Gate A — Replay v5 forward-only persistence and roll-forward recovery', () => {
+  it('Gate A 01 — released-v1.10 characterization accepts the frozen source-proven v1 envelope fixture', () => {
+    const h = setup();
+    const raw = installGateAEnvelope(h, 1);
+    expect(raw).toBe(JSON.stringify({
+      schemaVersion: 1, ownerUserId: OWNER, sessions: { [SID]: gateAVersionSession(1) },
+    }));
+    expect(releasedV110ProgressWriter(h.storage, h.key, OWNER, SID, 1, T0 + 60_000)).toEqual({ ok: true });
+    expect(h.storage.writes).toBe(1);
+    expect(JSON.parse(h.storage.values.get(h.key)!)).toMatchObject({
+      schemaVersion: 1,
+      sessions: { [SID]: { schemaVersion: 1, revision: 2, cursorUtcMs: T0 + 60_000 } },
+    });
+  });
+
+  it('Gate A 02 — directly decodes v1, v2, v3, v4 and v5 into canonical v5 sessions', async () => {
+    for (const version of [1, 2, 3, 4, 5] as const) {
+      const h = setup(); installGateAEnvelope(h, version);
+      const result = await h.repository.listSessions();
+      expect(result.ok && result.value[0], `v${version}`).toMatchObject({ schemaVersion: 5, sessionId: SID });
+    }
+  });
+
+  it('Gate A 03 — ordinary compatible reads of every supported version perform zero writes and preserve exact bytes', async () => {
+    for (const version of [1, 2, 3, 4, 5] as const) {
+      const h = setup(); const raw = installGateAEnvelope(h, version);
+      expect((await h.repository.listSessions()).ok, `v${version}`).toBe(true);
+      expect(h.storage.writes, `v${version}`).toBe(0);
+      expect(h.storage.values.get(h.key), `v${version}`).toBe(raw);
+    }
+  });
+
+  it('Gate A 04 — the first real v1 mutation performs exactly one complete schema-v5 owner-envelope write', async () => {
+    const h = setup(); installGateAEnvelope(h, 1);
+    expect((await h.repository.saveProgress(SID, 1, progress(T0 + 60_000), ISO)).ok).toBe(true);
+    const envelope = JSON.parse(h.storage.values.get(h.key)!);
+    expect(h.storage.writes).toBe(1);
+    expect(envelope).toMatchObject({
+      schemaVersion: 5, ownerUserId: OWNER,
+      sessions: { [SID]: { schemaVersion: 5, revision: 2 } },
+    });
+    expect(Object.keys(envelope).sort()).toEqual(['ownerUserId', 'schemaVersion', 'sessions']);
+  });
+
+  it('Gate A 05 — every untouched session survives a legacy-to-v5 owner-envelope mutation exactly', async () => {
+    const { h, legacy } = await createRichGateALegacy();
+    const untouched = structuredClone(legacy.sessions[OTHER_SID]);
+    expect((await h.repository.saveProgress(SID, 6, progress(T0 + 60_000), ISO)).ok).toBe(true);
+    const written = JSON.parse(h.storage.values.get(h.key)!);
+    expect(written.sessions[OTHER_SID]).toEqual({ ...untouched, schemaVersion: 5 });
+  });
+
+  it('Gate A 06 — pending-order history survives legacy-to-v5 mutation and fresh reload exactly', async () => {
+    const { h, legacy } = await createRichGateALegacy();
+    const pending = structuredClone(legacy.sessions[SID].orderEvents);
+    expect(pending).toEqual([
+      { kind: 'created', orderId: OID, eventUtcMs: T0, type: 'buy_stop', price: 100.25, quantity: 2 },
+      { kind: 'cancelled', orderId: OID, eventUtcMs: T0 },
+    ]);
+    expect((await h.repository.saveProgress(SID, 6, progress(T0 + 60_000), ISO)).ok).toBe(true);
+    const reload = createBacktestSessionRepository(h.scope, { runExclusive: immediate });
+    const listed = await reload.listSessions();
+    expect(listed.ok && listed.value.find((item) => item.sessionId === SID)?.orderEvents).toEqual(pending);
+  });
+
+  it('Gate A 07 — protective-order history survives legacy-to-v5 mutation and fresh reload exactly', async () => {
+    const { h, legacy } = await createRichGateALegacy();
+    const protection = structuredClone(legacy.sessions[SID].protectionEvents);
+    expect(protection).toEqual([{
+      kind: 'CREATED', protectiveOrderId: PROTECTIVE_ID, tradeId: TID,
+      eventUtcMs: T0, type: 'stop_loss', price: 99.75, capturedReferencePrice: 100.13,
+    }]);
+    expect((await h.repository.saveProgress(SID, 6, progress(T0 + 60_000), ISO)).ok).toBe(true);
+    const listed = await createBacktestSessionRepository(h.scope, { runExclusive: immediate }).listSessions();
+    expect(listed.ok && listed.value.find((item) => item.sessionId === SID)?.protectionEvents).toEqual(protection);
+  });
+
+  it('Gate A 08 — conditionalOrderFrontierUtcMs survives without loss or regression', async () => {
+    const { h } = await createRichGateALegacy();
+    expect((await h.repository.saveProgress(SID, 6, progress(T0 + 120_000), ISO)).ok).toBe(true);
+    const stored = JSON.parse(h.storage.values.get(h.key)!).sessions[SID];
+    expect(stored.conditionalOrderFrontierUtcMs).toBe(T0 + 60_000);
+    expect(stored.conditionalOrderFrontierUtcMs).toBeGreaterThanOrEqual(T0 + 60_000);
+  });
+
+  it('Gate A 09 — released-v1.10 characterization rejects valid v5 before any write and preserves exact bytes', () => {
+    const h = setup(); const raw = installGateAEnvelope(h, 5);
+    expect(releasedV110ProgressWriter(h.storage, h.key, OWNER, SID, 1, T0 + 60_000))
+      .toEqual({ ok: false, code: 'unsupported_schema' });
+    expect(h.storage.writes).toBe(0);
+    expect(h.storage.values.get(h.key)).toBe(raw);
+  });
+
+  it('Gate A 10 — old-writer-first lock ordering preserves its landed v1 mutation after the current writer re-reads', async () => {
+    const h = setup(); installGateAEnvelope(h, 1);
+    const lock = serializedExclusiveLock(); const entered = gate(); const releaseOld = gate();
+    const old = lock(BACKTEST_SESSIONS_LOCK_NAME, async () => {
+      entered.resolve(); await releaseOld.promise;
+      return releasedV110ProgressWriter(h.storage, h.key, OWNER, SID, 1, T0 + 60_000);
+    });
+    await entered.promise;
+    const currentRepository = createBacktestSessionRepository(h.scope, { runExclusive: lock });
+    const current = currentRepository.advanceConditionalOrderFrontier(SID, 2, T0 + 120_000);
+    releaseOld.resolve();
+    expect(await old).toEqual({ ok: true });
+    expect(await current).toMatchObject({ ok: true });
+    const final = JSON.parse(h.storage.values.get(h.key)!).sessions[SID];
+    expect(final).toMatchObject({
+      schemaVersion: 5, revision: 3, cursorUtcMs: T0 + 60_000,
+      displayTimeframe: '5m', speed: 2, conditionalOrderFrontierUtcMs: T0 + 120_000,
+    });
+  });
+
+  it('Gate A 11 — v5-writer-first lock ordering makes the old writer fail closed with zero follow-up write', async () => {
+    const h = setup(); installGateAEnvelope(h, 1);
+    const lock = serializedExclusiveLock(); const entered = gate(); const releaseCurrent = gate();
+    const currentRepository = createBacktestSessionRepository(h.scope, { runExclusive: async (name, task) => lock(name, async () => {
+      entered.resolve(); await releaseCurrent.promise; return task();
+    }) });
+    const current = currentRepository.saveProgress(SID, 1, progress(T0 + 60_000), ISO);
+    await entered.promise;
+    const old = lock(BACKTEST_SESSIONS_LOCK_NAME, async () =>
+      releasedV110ProgressWriter(h.storage, h.key, OWNER, SID, 2, T0 + 120_000));
+    releaseCurrent.resolve();
+    expect(await current).toMatchObject({ ok: true });
+    expect(await old).toEqual({ ok: false, code: 'unsupported_schema' });
+    const finalRaw = h.storage.values.get(h.key)!;
+    expect(h.storage.writes).toBe(1);
+    expect(JSON.parse(finalRaw)).toMatchObject({ schemaVersion: 5, sessions: { [SID]: { revision: 2 } } });
+  });
+
+  it('Gate A 12 — unsupported schema, corrupt storage and owner mismatch preserve bytes and perform zero writes', async () => {
+    for (const [raw, code] of [
+      [JSON.stringify({ schemaVersion: 6, ownerUserId: OWNER, sessions: {} }), 'unsupported_schema'],
+      ['{not-json', 'corrupt'],
+      [JSON.stringify({ schemaVersion: 5, ownerUserId: OTHER, sessions: {} }), 'owner_mismatch'],
+    ] as const) {
+      const h = setup(); h.storage.values.set(h.key, raw);
+      expect(await h.repository.listSessions()).toMatchObject({ ok: false, code });
+      expect(await h.repository.saveProgress(SID, 1, progress(), ISO)).toMatchObject({ ok: false, code });
+      expect(h.storage.writes).toBe(0);
+      expect(h.storage.values.get(h.key)).toBe(raw);
+    }
+  });
+
+  it('Gate A 14 — a current compatible reader hydrates valid v5 with zero mutation', async () => {
+    const h = setup(); const raw = installGateAEnvelope(h, 5);
+    const listed = await h.repository.listSessions();
+    expect(listed).toMatchObject({ ok: true, value: [{ schemaVersion: 5, sessionId: SID }] });
+    expect(h.storage.writes).toBe(0);
+    expect(h.storage.values.get(h.key)).toBe(raw);
+  });
+
+  it('Gate A 15 — fresh repository reload preserves actions, histories, frontier, revisions and identities', async () => {
+    const { h, legacy } = await createRichGateALegacy();
+    expect((await h.repository.saveProgress(SID, 6, progress(T0 + 60_000), ISO)).ok).toBe(true);
+    const listed = await createBacktestSessionRepository(h.scope, { runExclusive: immediate }).listSessions();
+    expect(listed.ok).toBe(true);
+    if (!listed.ok) return;
+    const reloaded = listed.value.find((item) => item.sessionId === SID)!;
+    expect(reloaded).toMatchObject({
+      schemaVersion: 5, sessionId: SID, revision: 7,
+      conditionalOrderFrontierUtcMs: T0 + 60_000,
+    });
+    expect(reloaded.actions).toEqual(legacy.sessions[SID].actions);
+    expect(reloaded.orderEvents).toEqual(legacy.sessions[SID].orderEvents);
+    expect(reloaded.protectionEvents).toEqual(legacy.sessions[SID].protectionEvents);
+    expect(reloaded.actions[0]).toMatchObject({ actionId: AID, tradeId: TID, sessionId: SID });
+  });
+
+  it('Gate A 17 — owner, session and series isolation survive legacy-to-v5 mutation and reload', async () => {
+    const { h, legacy } = await createRichGateALegacy();
+    const otherScope = createUserStorageScope(OTHER, h.storage);
+    const otherKey = otherScope.physicalKey(BACKTEST_SESSIONS_STORAGE_KEY);
+    const otherRaw = JSON.stringify({ schemaVersion: 5, ownerUserId: OTHER, sessions: {} });
+    h.storage.values.set(otherKey, otherRaw);
+    expect((await h.repository.saveProgress(SID, 6, progress(T0 + 60_000), ISO)).ok).toBe(true);
+    const listed = await createBacktestSessionRepository(h.scope, { runExclusive: immediate }).listSessions();
+    expect(listed.ok && listed.value.map((item) => item.sessionId).sort()).toEqual([OTHER_SID, SID].sort());
+    expect(listed.ok && listed.value.find((item) => item.sessionId === OTHER_SID)?.series)
+      .toEqual(legacy.sessions[OTHER_SID].series);
+    expect(h.storage.values.get(otherKey)).toBe(otherRaw);
+    expect(JSON.parse(h.storage.values.get(h.key)!).ownerUserId).toBe(OWNER);
+  });
+
+  it('Gate A 18 — the Replay storage key remains the exact released cross-bundle literal', () => {
+    expect(BACKTEST_SESSIONS_STORAGE_KEY).toBe('fxj_v4_backtest_sessions');
+  });
+
+  it('Gate A 19 — the shared Web Lock remains the exact released cross-bundle literal and is exercised', async () => {
+    const h = setup(); const observed: string[] = [];
+    const repository = createBacktestSessionRepository(h.scope, {
+      runExclusive: async (name, task) => { observed.push(name); return task(); },
+    });
+    expect((await repository.createSession(makeSession())).ok).toBe(true);
+    expect(BACKTEST_SESSIONS_LOCK_NAME).toBe('trading-journal-ai-backtest-sessions:mutation:v1');
+    expect(observed).toEqual(['trading-journal-ai-backtest-sessions:mutation:v1']);
+  });
+
+  it('Gate A 20 — a real post-v5-hydration mutation stays v5 and preserves all durable history and frontier', async () => {
+    const { h } = await createRichGateALegacy();
+    expect((await h.repository.saveProgress(SID, 6, progress(T0 + 60_000), ISO)).ok).toBe(true);
+    const beforeRaw = h.storage.values.get(h.key)!;
+    const before = JSON.parse(beforeRaw).sessions[SID];
+    expect((await h.repository.saveProgress(SID, 7, progress(T0 + 120_000), '2026-08-14T12:12:00.000Z')).ok).toBe(true);
+    const afterEnvelope = JSON.parse(h.storage.values.get(h.key)!);
+    const after = afterEnvelope.sessions[SID];
+    expect(afterEnvelope.schemaVersion).toBe(5);
+    expect(after).toMatchObject({ schemaVersion: 5, revision: 8, conditionalOrderFrontierUtcMs: T0 + 60_000 });
+    expect(after.actions).toEqual(before.actions);
+    expect(after.orderEvents).toEqual(before.orderEvents);
+    expect(after.protectionEvents).toEqual(before.protectionEvents);
+    expect(after).not.toHaveProperty('pendingOrderFrontierUtcMs');
+  });
+});

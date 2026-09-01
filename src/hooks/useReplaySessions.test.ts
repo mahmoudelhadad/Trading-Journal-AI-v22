@@ -6558,3 +6558,33 @@ describe('protective product create/cancel API', () => {
     await h.unmount();
   });
 });
+
+describe('Gate A — unsupported-schema controller hydration', () => {
+  it('Gate A 13 — pauses and safety-blocks unsupported-schema hydration without exposing sessions or mutating', async () => {
+    const repository = new RepositoryStub([session()]);
+    repository.listQueue.push(Promise.resolve({
+      ok: false, code: 'unsupported_schema', message: 'Stored Replay sessions use an unsupported schema.',
+    }));
+    const h = await mountController([session()], repository);
+
+    expect(h.state()).toMatchObject({
+      hydrated: true,
+      pending: false,
+      safetyBlocked: true,
+      sessions: [],
+      activeSession: null,
+      error: 'Stored Replay-session data uses an unsupported schema.',
+    });
+    expect(h.runtime.pause).toHaveBeenCalledTimes(1);
+    expect(h.runtime.getSnapshot().playState).toBe('paused');
+    expect(h.runtime.setSessionSafetyBlock).toHaveBeenLastCalledWith(true);
+    expect(repository.listCalls).toBe(1);
+    expect(repository.createCalls).toEqual([]);
+    expect(repository.saveCalls).toEqual([]);
+    expect(repository.appendCalls).toEqual([]);
+    expect(repository.completeCalls).toEqual([]);
+    expect(repository.placeCalls).toEqual([]);
+    expect(repository.protectiveCreateCalls).toEqual([]);
+    await h.unmount();
+  });
+});

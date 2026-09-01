@@ -446,3 +446,26 @@ describe('v1.2 trade backup compatibility', () => {
     expect(restored[1].legs).toEqual(legs);
   });
 });
+
+describe('Gate A — Replay exclusion from Backup and Restore', () => {
+  it('Gate A 16 — Backup output and Restore remain directly free of Replay-session data', async () => {
+    const replayRaw = JSON.stringify({
+      schemaVersion: 5,
+      ownerUserId: '12345678-1234-4123-8123-1234567890ab',
+      sessions: { replay: { durable: 'must-not-enter-backup-or-restore' } },
+    });
+    const built = await buildBackup();
+    expect(built.data).not.toHaveProperty('backtestSessions');
+    expect(JSON.stringify(built)).not.toContain('fxj_v4_backtest_sessions');
+    expect(JSON.stringify(built)).not.toContain('must-not-enter-backup-or-restore');
+
+    const result = await restoreBackup(backup({
+      backtestSessions: JSON.parse(replayRaw),
+      fxj_v4_backtest_sessions: replayRaw,
+    }));
+    expect(result).toEqual({ success: true, restoredKeys: [] });
+    expect(harness.saves).toEqual([]);
+    expect(harness.values).not.toHaveProperty('backtestSessions');
+    expect(harness.values).not.toHaveProperty('fxj_v4_backtest_sessions');
+  });
+});

@@ -144,7 +144,7 @@ function useFollowerReviewTables(isLeaderTab: boolean, enabled: boolean): Set<st
 // ─── Component ─────────────────────────────────────────────────────────
 
 export function SyncConflictReview() {
-  const { storage, database } = useUserStorage();
+  const { storage, database, scope } = useUserStorage();
   const enabled = isSyncEngineEnabled();
   const { isLeaderTab, escalations } = useLeaderEscalations(enabled);
   const followerReviewTables = useFollowerReviewTables(isLeaderTab, enabled);
@@ -191,7 +191,7 @@ export function SyncConflictReview() {
     try {
       const resolutionStores = createAllTier2ResolutionStores(database);
       const localStores = createAllLocalStores(database);
-      const transports = createAllTransports();
+      const transports = createAllTransports(scope.userId);
       const scheduler = getScheduler();
       const failedTables: SyncTableName[] = [];
 

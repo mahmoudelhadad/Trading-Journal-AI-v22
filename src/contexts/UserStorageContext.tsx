@@ -27,9 +27,9 @@ export function UserStorageProvider({ scope, children }: { scope: UserStorageSco
 
   useEffect(() => {
     if (!isSyncEngineEnabled()) return;
-    startSyncEngine(buildSyncEngineDependencies(value.database));
+    startSyncEngine(buildSyncEngineDependencies(value.database, value.scope.userId));
     return () => stopSyncEngine();
-  }, [value.database]);
+  }, [value.database, value.scope.userId]);
 
   return <UserStorageContext.Provider value={value}>{children}</UserStorageContext.Provider>;
 }

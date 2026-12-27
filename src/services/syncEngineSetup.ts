@@ -46,6 +46,9 @@ export function buildSyncEngineDependencies(database: ScopedLocalDatabase, userI
   const tier2AdmissionStores = {} as Record<SyncTableName, Tier2AdmissionStore>;
 
   for (const table of SYNC_TABLE_ORDER) {
+    // Older clients could save a stale view after advancing the cursor.
+    // On startup, recover only absent live rows. Never replace a local edit.
+    let checkMissing = table === 'accounts' || table === 'trades';
     tables[table] = {
       pushStore: localStores[table].pushStore,
       pushTransport: {
@@ -60,7 +63,39 @@ export function buildSyncEngineDependencies(database: ScopedLocalDatabase, userI
       pullStore: localStores[table].pullStore,
       pullTransport: {
         async fetchPage(cursor, size) {
-          const result = await transports[table].pullTransport.fetchPage(cursor, size);
+          const transport = transports[table].pullTransport;
+          if (checkMissing && cursor.updatedAt !== null) {
+            let scan: { updatedAt: string | null; id: string | null } = { updatedAt: null, id: null };
+            for (;;) {
+              const page = await transport.fetchPage(scan, size);
+              if (page.kind === 'failure') {
+                errors.set(table + ' download', page.error);
+                return page;
+              }
+              const { rows, isLastPage } = page.page;
+              const local = table === 'accounts'
+                ? (await database.loadAccounts()) ?? []
+                : await database.loadTrades();
+              const ids = new Set(local.map(row => row.syncId));
+              const keys = new Set(local.map(row => String('_tid' in row ? row._tid : row.id)));
+              for (const row of rows) {
+                const key = String(table === 'accounts' ? row.content.id : row.content._tid);
+                if (row.deletedAt || ids.has(row.id) || keys.has(key)) continue;
+                await localStores[table].pullStore.upsertRecord(row.id, row.content, {
+                  syncStatus: 'synced', baseUpdatedAt: row.updatedAt, deletedAt: null,
+                });
+                keys.add(key);
+              }
+              if (isLastPage || !rows.length) break;
+              const last = rows[rows.length - 1];
+              if (scan.id === last.id && scan.updatedAt === last.updatedAt) {
+                return { kind: 'failure', error: 'Cloud pagination stalled' };
+              }
+              scan = { id: last.id, updatedAt: last.updatedAt };
+            }
+          }
+          checkMissing = false;
+          const result = await transport.fetchPage(cursor, size);
           const key = table + ' download';
           if (result.kind === 'success') errors.delete(key);
           else errors.set(key, result.error);

@@ -171,6 +171,21 @@ describe('scoped sync engine', () => {
     expect(cloud).toHaveLength(1);
   });
 
+  it('recovers missing history behind a saved cursor without replacing local rows', async () => {
+    const cloud = mockCloud();
+    const updatedAt = '2026-01-02T00:00:00.000Z';
+    cloud.push({ id: 'missing', updatedAt, content: { _tid: 2 }, deletedAt: null });
+    cloud.push({ id: 'other-id', updatedAt, content: { _tid: 1 }, deletedAt: null });
+    const device = makeScopedDatabase([pendingTrade('local')]);
+    const cursor = { id: 'later', updatedAt: '2026-01-03T00:00:00.000Z' };
+    const deps = buildSyncEngineDependencies(device.database, 'account-a');
+    await deps.tables.trades.pullStore.advanceCursor(cursor);
+    await deps.tables.trades.pullTransport.fetchPage(cursor, 100);
+    expect(device.readTrades().map(t => t.syncId)).toEqual(['local', 'missing']);
+    expect(device.readTrades()[0].syncStatus).toBe('dirty');
+    expect(await deps.tables.trades.pullStore.getCursor()).toEqual(cursor);
+  });
+
   it('drops the scheduler on logout and creates a fresh one for the next account', () => {
     mockCloud();
     const start = () => startSyncEngine({

@@ -56,6 +56,7 @@ import { getScheduler } from '@sync/syncEngine.js';
 import { isLeader, onTier2StateChange, type Tier2State } from '@sync/crossTabCoordinator.js';
 import type { SyncTableName, TierTwoRule, TierTwoEscalation } from '@sync/scheduler.js';
 import { createAllLocalStores, createAllTier2ResolutionStores } from '@services/syncStores.js';
+import { useUserStorage } from '@contexts/UserStorageContext.js';
 import { createAllTransports } from '@services/syncTransport.js';
 import { resolveUploadLocalData, resolveUseCloudData } from '@sync/tier2Resolution.js';
 import { downloadBackup } from '@services/backupService.js';
@@ -141,6 +142,7 @@ function useFollowerReviewTables(isLeaderTab: boolean): Set<string> {
 // ─── Component ─────────────────────────────────────────────────────────
 
 export function SyncConflictReview() {
+  const { storage, database } = useUserStorage();
   const { isLeaderTab, escalations } = useLeaderEscalations();
   const followerReviewTables = useFollowerReviewTables(isLeaderTab);
 
@@ -162,7 +164,7 @@ export function SyncConflictReview() {
     setBusy(true);
     setError(null);
     try {
-      const resolutionStores = createAllTier2ResolutionStores();
+      const resolutionStores = createAllTier2ResolutionStores(database);
       const scheduler = getScheduler();
       for (const table of tables) {
         await resolveUploadLocalData(resolutionStores[table]);
@@ -185,7 +187,7 @@ export function SyncConflictReview() {
     setError(null);
     try {
       const resolutionStores = createAllTier2ResolutionStores();
-      const localStores = createAllLocalStores();
+      const localStores = createAllLocalStores(database);
       const transports = createAllTransports();
       const scheduler = getScheduler();
       const failedTables: SyncTableName[] = [];
@@ -226,7 +228,7 @@ export function SyncConflictReview() {
   // error surface — a failed backup-before-you-decide download is
   // exactly the kind of thing the user needs to see here.
   function handleDownloadBackup() {
-    downloadBackup().catch((err) => setError(err instanceof Error ? err.message : String(err)));
+    downloadBackup({ storage, database }).catch((err) => setError(err instanceof Error ? err.message : String(err)));
   }
 
   function handleCancel() {

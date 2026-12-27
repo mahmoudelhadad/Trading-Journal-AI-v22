@@ -19,9 +19,19 @@ jobs:
   verify-and-build:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      # Reserved invalid domain for client initialization in tests and builds.
+      VITE_SUPABASE_URL: https://ci-placeholder.invalid
+      VITE_SUPABASE_ANON_KEY: ci-placeholder-not-a-secret
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+        with:
+          fetch-depth: 0
+
+      - name: Check changes for whitespace errors
+        run: git diff --check origin/main...HEAD
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -37,7 +47,3 @@ jobs:
 
       - name: Production build
         run: npm run build
-        env:
-          # Build-only placeholders: this workflow never deploys or calls Supabase.
-          VITE_SUPABASE_URL: https://ci-placeholder.invalid
-          VITE_SUPABASE_ANON_KEY: ci-placeholder-not-a-secret

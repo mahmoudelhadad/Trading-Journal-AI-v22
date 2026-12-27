@@ -1,7 +1,9 @@
-import React, { createContext, useContext, useState } from 'react';
+import React, { createContext, useContext, useEffect, useState } from 'react';
 import { createStorageService } from '@services/storage.js';
 import { createScopedLocalDatabase } from '@services/localDatabase.js';
 import { runSyncMetadataStampingPass } from '@sync/stamp.js';
+import { buildSyncEngineDependencies, isSyncEngineEnabled } from '@services/syncEngineSetup.js';
+import { startSyncEngine, stopSyncEngine } from '@sync/syncEngine.js';
 import type { UserStorageScope } from '@services/storageNamespace.js';
 
 export interface UserStorageContextValue {
@@ -22,6 +24,13 @@ export function UserStorageProvider({ scope, children }: { scope: UserStorageSco
       database: createScopedLocalDatabase(storage),
     });
   });
+
+  useEffect(() => {
+    if (!isSyncEngineEnabled()) return;
+    startSyncEngine(buildSyncEngineDependencies(value.database, value.scope.userId));
+    return () => stopSyncEngine();
+  }, [value.database, value.scope.userId]);
+
   return <UserStorageContext.Provider value={value}>{children}</UserStorageContext.Provider>;
 }
 

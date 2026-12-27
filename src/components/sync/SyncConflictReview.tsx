@@ -56,9 +56,11 @@ import { getScheduler } from '@sync/syncEngine.js';
 import { isLeader, onTier2StateChange, type Tier2State } from '@sync/crossTabCoordinator.js';
 import type { SyncTableName, TierTwoRule, TierTwoEscalation } from '@sync/scheduler.js';
 import { createAllLocalStores, createAllTier2ResolutionStores } from '@services/syncStores.js';
+import { useUserStorage } from '@contexts/UserStorageContext.js';
 import { createAllTransports } from '@services/syncTransport.js';
 import { resolveUploadLocalData, resolveUseCloudData } from '@sync/tier2Resolution.js';
 import { downloadBackup } from '@services/backupService.js';
+import { isSyncEngineEnabled } from '@services/syncEngineSetup.js';
 
 const POLL_INTERVAL_MS = 2000;
 
@@ -92,11 +94,12 @@ const indicatorStyle: React.CSSProperties = {
 
 // ─── Leader-tab state (polled — see file header) ──────────────────────
 
-function useLeaderEscalations() {
+function useLeaderEscalations(enabled: boolean) {
   const [isLeaderTab, setIsLeaderTab] = useState(false);
   const [escalations, setEscalations] = useState<TierTwoEscalation[]>([]);
 
   useEffect(() => {
+    if (!enabled) return;
     let cancelled = false;
     function poll() {
       if (cancelled) return;
@@ -110,18 +113,18 @@ function useLeaderEscalations() {
       cancelled = true;
       clearInterval(intervalId);
     };
-  }, []);
+  }, [enabled]);
 
   return { isLeaderTab, escalations };
 }
 
 // ─── Follower-tab passive indicator (broadcast-driven, §5.3) ──────────
 
-function useFollowerReviewTables(isLeaderTab: boolean): Set<string> {
+function useFollowerReviewTables(isLeaderTab: boolean, enabled: boolean): Set<string> {
   const [reviewTables, setReviewTables] = useState<Set<string>>(new Set());
 
   useEffect(() => {
-    if (isLeaderTab) return;
+    if (!enabled || isLeaderTab) return;
     const unsubscribe = onTier2StateChange((state: Tier2State) => {
       if (!state.table) return;
       const table = state.table;
@@ -133,7 +136,7 @@ function useFollowerReviewTables(isLeaderTab: boolean): Set<string> {
       });
     });
     return unsubscribe;
-  }, [isLeaderTab]);
+  }, [isLeaderTab, enabled]);
 
   return reviewTables;
 }
@@ -141,8 +144,10 @@ function useFollowerReviewTables(isLeaderTab: boolean): Set<string> {
 // ─── Component ─────────────────────────────────────────────────────────
 
 export function SyncConflictReview() {
-  const { isLeaderTab, escalations } = useLeaderEscalations();
-  const followerReviewTables = useFollowerReviewTables(isLeaderTab);
+  const { storage, database, scope } = useUserStorage();
+  const enabled = isSyncEngineEnabled();
+  const { isLeaderTab, escalations } = useLeaderEscalations(enabled);
+  const followerReviewTables = useFollowerReviewTables(isLeaderTab, enabled);
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -162,12 +167,12 @@ export function SyncConflictReview() {
     setBusy(true);
     setError(null);
     try {
-      const resolutionStores = createAllTier2ResolutionStores();
+      const resolutionStores = createAllTier2ResolutionStores(database);
       const scheduler = getScheduler();
       for (const table of tables) {
         await resolveUploadLocalData(resolutionStores[table]);
         scheduler?.resolveTierTwoReview(table);
-        scheduler?.requestImmediatePush(table);
+        await scheduler?.requestImmediatePush(table);
       }
       setSuccessNotice(
         `✅ Local changes for ${tables.map((t) => TABLE_LABELS[t]).join(', ')} will be uploaded. Sync resumes automatically.`,
@@ -184,9 +189,9 @@ export function SyncConflictReview() {
     setBusy(true);
     setError(null);
     try {
-      const resolutionStores = createAllTier2ResolutionStores();
-      const localStores = createAllLocalStores();
-      const transports = createAllTransports();
+      const resolutionStores = createAllTier2ResolutionStores(database);
+      const localStores = createAllLocalStores(database);
+      const transports = createAllTransports(scope.userId);
       const scheduler = getScheduler();
       const failedTables: SyncTableName[] = [];
 
@@ -226,7 +231,7 @@ export function SyncConflictReview() {
   // error surface — a failed backup-before-you-decide download is
   // exactly the kind of thing the user needs to see here.
   function handleDownloadBackup() {
-    downloadBackup().catch((err) => setError(err instanceof Error ? err.message : String(err)));
+    downloadBackup({ storage, database }).catch((err) => setError(err instanceof Error ? err.message : String(err)));
   }
 
   function handleCancel() {

@@ -33,13 +33,7 @@
  * note on the relocation. The resolver is its only consumer now.
  */
 
-import {
-  loadTrades, saveTrades,
-  loadAccounts, saveAccounts,
-  loadLists, saveLists, removeLists,
-  loadSettings, saveSettings, removeSettings,
-  cursors,
-} from '@services/localDatabase.js';
+import type { ScopedLocalDatabase } from '@services/localDatabase.js';
 import {
   createCollectionStores,
   createSingletonStores,
@@ -55,51 +49,51 @@ import type { Account } from '@apptypes/account.js';
 
 // ─── Per-table store bundles ──────────────────────────────────────────
 
-export function createTradesStores(): LocalStoreBundle {
+export function createTradesStores(database: ScopedLocalDatabase): LocalStoreBundle {
   return createCollectionStores<RawTrade>(
     'trades',
-    () => loadTrades(),
-    (items) => saveTrades(items),
-    cursors,
+    () => database.loadTrades(),
+    (items) => database.saveTrades(items),
+    database.cursors,
   );
 }
 
-export function createAccountsStores(): LocalStoreBundle {
+export function createAccountsStores(database: ScopedLocalDatabase): LocalStoreBundle {
   return createCollectionStores<Account>(
     'accounts',
     // `loadAccounts()` returns null for "nothing saved yet" (unchanged
     // contract, both backends) — normalized to [] here exactly as before.
-    async () => (await loadAccounts()) ?? [],
-    (items) => saveAccounts(items),
-    cursors,
+    async () => (await database.loadAccounts()) ?? [],
+    (items) => database.saveAccounts(items),
+    database.cursors,
   );
 }
 
-export function createListsStores(): LocalStoreBundle {
+export function createListsStores(database: ScopedLocalDatabase): LocalStoreBundle {
   return createSingletonStores(
     'lists',
-    () => loadLists() as Promise<SingletonRecord<Record<string, unknown>> | null>,
-    (record) => saveLists(record),
-    cursors,
+    () => database.loadLists() as Promise<SingletonRecord<Record<string, unknown>> | null>,
+    (record) => database.saveLists(record),
+    database.cursors,
   );
 }
 
-export function createSettingsStores(): LocalStoreBundle {
+export function createSettingsStores(database: ScopedLocalDatabase): LocalStoreBundle {
   return createSingletonStores(
     'settings',
-    () => loadSettings() as Promise<SingletonRecord<Record<string, unknown>> | null>,
-    (record) => saveSettings(record),
-    cursors,
+    () => database.loadSettings() as Promise<SingletonRecord<Record<string, unknown>> | null>,
+    (record) => database.saveSettings(record),
+    database.cursors,
   );
 }
 
 /** All four tables' store bundles, in §6.3's fixed table order. Convenience for Phase 5d's `SyncEngineDependencies` assembly. */
-export function createAllLocalStores(): Record<SyncTableName, LocalStoreBundle> {
+export function createAllLocalStores(database: ScopedLocalDatabase): Record<SyncTableName, LocalStoreBundle> {
   return {
-    trades: createTradesStores(),
-    accounts: createAccountsStores(),
-    lists: createListsStores(),
-    settings: createSettingsStores(),
+    trades: createTradesStores(database),
+    accounts: createAccountsStores(database),
+    lists: createListsStores(database),
+    settings: createSettingsStores(database),
   };
 }
 
@@ -111,42 +105,42 @@ export function createAllLocalStores(): Record<SyncTableName, LocalStoreBundle> 
 // (services/localDatabase.ts, Phase 6f), injected into src/sync/'s
 // generic factories.
 
-export function createTradesTier2ResolutionStore(): Tier2ResolutionStore {
+export function createTradesTier2ResolutionStore(database: ScopedLocalDatabase): Tier2ResolutionStore {
   return createCollectionTier2ResolutionStore<RawTrade>(
-    () => loadTrades(),
-    (items) => saveTrades(items),
+    () => database.loadTrades(),
+    (items) => database.saveTrades(items),
   );
 }
 
-export function createAccountsTier2ResolutionStore(): Tier2ResolutionStore {
+export function createAccountsTier2ResolutionStore(database: ScopedLocalDatabase): Tier2ResolutionStore {
   return createCollectionTier2ResolutionStore<Account>(
-    async () => (await loadAccounts()) ?? [],
-    (items) => saveAccounts(items),
+    async () => (await database.loadAccounts()) ?? [],
+    (items) => database.saveAccounts(items),
   );
 }
 
-export function createListsTier2ResolutionStore(): Tier2ResolutionStore {
+export function createListsTier2ResolutionStore(database: ScopedLocalDatabase): Tier2ResolutionStore {
   return createSingletonTier2ResolutionStore(
-    () => loadLists() as Promise<SingletonRecord<Record<string, unknown>> | null>,
-    (record) => saveLists(record),
-    () => removeLists(),
+    () => database.loadLists() as Promise<SingletonRecord<Record<string, unknown>> | null>,
+    (record) => database.saveLists(record),
+    () => database.removeLists(),
   );
 }
 
-export function createSettingsTier2ResolutionStore(): Tier2ResolutionStore {
+export function createSettingsTier2ResolutionStore(database: ScopedLocalDatabase): Tier2ResolutionStore {
   return createSingletonTier2ResolutionStore(
-    () => loadSettings() as Promise<SingletonRecord<Record<string, unknown>> | null>,
-    (record) => saveSettings(record),
-    () => removeSettings(),
+    () => database.loadSettings() as Promise<SingletonRecord<Record<string, unknown>> | null>,
+    (record) => database.saveSettings(record),
+    () => database.removeSettings(),
   );
 }
 
 /** All four tables' Tier 2 resolution stores, in §6.3's fixed table order. */
-export function createAllTier2ResolutionStores(): Record<SyncTableName, Tier2ResolutionStore> {
+export function createAllTier2ResolutionStores(database: ScopedLocalDatabase): Record<SyncTableName, Tier2ResolutionStore> {
   return {
-    trades: createTradesTier2ResolutionStore(),
-    accounts: createAccountsTier2ResolutionStore(),
-    lists: createListsTier2ResolutionStore(),
-    settings: createSettingsTier2ResolutionStore(),
+    trades: createTradesTier2ResolutionStore(database),
+    accounts: createAccountsTier2ResolutionStore(database),
+    lists: createListsTier2ResolutionStore(database),
+    settings: createSettingsTier2ResolutionStore(database),
   };
 }

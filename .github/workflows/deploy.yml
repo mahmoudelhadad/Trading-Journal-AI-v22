@@ -74,6 +74,8 @@ jobs:
       - name: Build
         run: npm run build
         env:
+          VITE_SYNC_ENGINE_ENABLED: 'true'
+          VITE_STORAGE_CUTOVER_ENABLED: 'false'
           VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}
           VITE_SUPABASE_ANON_KEY: ${{ secrets.VITE_SUPABASE_ANON_KEY }}
 

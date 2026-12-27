@@ -189,7 +189,7 @@ export function SyncConflictReview() {
     setBusy(true);
     setError(null);
     try {
-      const resolutionStores = createAllTier2ResolutionStores();
+      const resolutionStores = createAllTier2ResolutionStores(database);
       const localStores = createAllLocalStores(database);
       const transports = createAllTransports();
       const scheduler = getScheduler();

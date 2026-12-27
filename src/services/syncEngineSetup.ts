@@ -16,6 +16,7 @@
  */
 
 import { createAllLocalStores } from './syncStores.js';
+import type { ScopedLocalDatabase } from './localDatabase.js';
 import { createAllTransports } from './syncTransport.js';
 import { SYNC_TABLE_ORDER } from '@sync/scheduler.js';
 import type { SyncTableName, ReconciliationStore, Tier2AdmissionStore } from '@sync/scheduler.js';
@@ -27,8 +28,8 @@ import type { SyncEngineDependencies } from '@sync/syncEngine.js';
  * bundle (per table: push/pull transports) into the shape
  * `startSyncEngine()` requires.
  */
-export function buildSyncEngineDependencies(): SyncEngineDependencies {
-  const localStores = createAllLocalStores();
+export function buildSyncEngineDependencies(database: ScopedLocalDatabase): SyncEngineDependencies {
+  const localStores = createAllLocalStores(database);
   const transports = createAllTransports();
 
   const tables = {} as SyncEngineDependencies['tables'];

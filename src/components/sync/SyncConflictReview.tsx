@@ -60,7 +60,7 @@ import { useUserStorage } from '@contexts/UserStorageContext.js';
 import { createAllTransports } from '@services/syncTransport.js';
 import { resolveUploadLocalData, resolveUseCloudData } from '@sync/tier2Resolution.js';
 import { downloadBackup } from '@services/backupService.js';
-import { isSyncEngineEnabled } from '@services/syncEngineSetup.js';
+import { getSyncFailure, isSyncEngineEnabled } from '@services/syncEngineSetup.js';
 
 const POLL_INTERVAL_MS = 2000;
 
@@ -154,6 +154,7 @@ export function SyncConflictReview() {
   const [successNotice, setSuccessNotice] = useState<string | null>(null);
   const [dismissedKey, setDismissedKey] = useState<string | null>(null);
 
+  const failure = getSyncFailure(database);
   const tables = escalations.map((e) => e.table);
   const escalationKey = [...tables].sort().join(',');
 
@@ -174,6 +175,8 @@ export function SyncConflictReview() {
         scheduler?.resolveTierTwoReview(table);
         await scheduler?.requestImmediatePush(table);
       }
+      await scheduler?.requestCycle();
+      if (getSyncFailure(database)) return;
       setSuccessNotice(
         `✅ Local changes for ${tables.map((t) => TABLE_LABELS[t]).join(', ')} will be uploaded. Sync resumes automatically.`,
       );
@@ -210,7 +213,7 @@ export function SyncConflictReview() {
 
       if (failedTables.length > 0) {
         setError(
-          `Couldn't refresh from the cloud for ${failedTables.map((t) => TABLE_LABELS[t]).join(', ')}. Nothing was lost — try again.`,
+          `Couldn't refresh from the cloud for ${failedTables.map((t) => TABLE_LABELS[t]).join(', ')}. Check your backup before retrying.`,
         );
       } else {
         setSuccessNotice(
@@ -246,6 +249,7 @@ export function SyncConflictReview() {
 
   // ── Leader tab, nothing currently needs review ──
   if (escalations.length === 0) {
+    if (failure) return <div role="alert" style={{ ...indicatorStyle, color: C.red }}>Sync failed — {failure}</div>;
     if (!successNotice) return null;
     return (
       <div

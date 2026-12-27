@@ -28,9 +28,9 @@ import type { SyncEngineDependencies } from '@sync/syncEngine.js';
  * bundle (per table: push/pull transports) into the shape
  * `startSyncEngine()` requires.
  */
-export function buildSyncEngineDependencies(database: ScopedLocalDatabase): SyncEngineDependencies {
+export function buildSyncEngineDependencies(database: ScopedLocalDatabase, userId: string): SyncEngineDependencies {
   const localStores = createAllLocalStores(database);
-  const transports = createAllTransports();
+  const transports = createAllTransports(userId);
 
   const tables = {} as SyncEngineDependencies['tables'];
   const reconciliationStores = {} as Record<SyncTableName, ReconciliationStore>;

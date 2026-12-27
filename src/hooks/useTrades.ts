@@ -49,7 +49,8 @@
  * -> `dirty`) — a new trade is sync-eligible immediately.
  */
 
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { journalChanges } from '@services/journalChanges.js';
+import { useRef, useState, useEffect, useCallback, useMemo } from 'react';
 import { useUserStorage } from '@contexts/UserStorageContext.js';
 import { enrichTrades } from '@calculations/tradeCalc.js';
 import type { EnrichedTrade } from '@calculations/tradeCalc.js';
@@ -148,6 +149,11 @@ export function useTrades(accounts: Account[]): UseTradesReturn {
   // array the old synchronous initializer produced when storage held
   // nothing; the hydration effect replaces it with whatever was stored.
   const [storedTrades, setStoredTrades] = useState<RawTrade[]>([]);
+  const persisted = useRef(storedTrades);
+  useEffect(() => journalChanges.trades.subscribe(database, rows => {
+    persisted.current = rows;
+    setStoredTrades(rows);
+  }), [database]);
   const [hydrated, setHydrated] = useState(false);
   /** Audit Issue #1 — see useSettings.ts for the full rationale. */
   const [loadFailed, setLoadFailed] = useState(false);
@@ -161,7 +167,10 @@ export function useTrades(accounts: Account[]): UseTradesReturn {
       .then((saved) => {
         if (cancelled) return;
         // Matches original: if (r && Array.isArray(r)) setRaw(r)
-        if (Array.isArray(saved)) setStoredTrades(saved as RawTrade[]);
+        if (saved) {
+          persisted.current = saved;
+          setStoredTrades(saved);
+        }
       })
       .catch((err) => {
         if (cancelled) return;
@@ -186,7 +195,9 @@ export function useTrades(accounts: Account[]): UseTradesReturn {
     // Phase 6g-1 (BD-1): a rejected save must not become a silent,
     // unhandled promise rejection — §3.4 requires it be surfaced to the
     // user as a distinct, blocking notice. See localPersistenceEvents.ts.
-    database.saveTrades(storedTrades).catch((err) => reportLocalPersistenceFailure('trades', err));
+    if (persisted.current === storedTrades) return;
+    persisted.current = storedTrades;
+    database.saveTrades(storedTrades).then(() => notifyLocalMutation('trades')).catch((err) => reportLocalPersistenceFailure('trades', err));
   }, [database, storedTrades, hydrated, loadFailed]);
 
   // ── Read-path filtering (§3.2, §9.2) ──────────────────────
@@ -215,7 +226,6 @@ export function useTrades(accounts: Account[]): UseTradesReturn {
   const addTrade = useCallback((trade: Omit<RawTradeContent, '_tid'>) => {
     const newTrade = { ...createSyncMetadata(), ...trade, _tid: Date.now() };
     setStoredTrades((prev) => [...prev, newTrade]);
-    notifyLocalMutation('trades');
   }, []);
 
   /**
@@ -233,7 +243,6 @@ export function useTrades(accounts: Account[]): UseTradesReturn {
     setStoredTrades((prev) =>
       prev.map((t) => (t._tid === trade._tid ? updated : t)),
     );
-    notifyLocalMutation('trades');
   }, []);
 
   /**
@@ -259,7 +268,6 @@ export function useTrades(accounts: Account[]): UseTradesReturn {
       const tombstoned: RawTrade = { ...withTombstone, ...refreshForLocalWrite(withTombstone, now) };
       return prev.map((t) => (t._tid === tid ? tombstoned : t));
     });
-    notifyLocalMutation('trades');
   }, []);
 
   /**
@@ -286,7 +294,6 @@ export function useTrades(accounts: Account[]): UseTradesReturn {
         return acc;
       }, []),
     );
-    notifyLocalMutation('trades');
   }, []);
 
   /**
@@ -297,7 +304,6 @@ export function useTrades(accounts: Account[]): UseTradesReturn {
     const now = new Date().toISOString();
     const stamped = trades.map((t) => stampIncomingRecord(t, now));
     setStoredTrades((prev) => [...prev, ...stamped]);
-    notifyLocalMutation('trades');
   }, []);
 
   return {

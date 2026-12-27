@@ -28,7 +28,16 @@ import type { SyncEngineDependencies } from '@sync/syncEngine.js';
  * bundle (per table: push/pull transports) into the shape
  * `startSyncEngine()` requires.
  */
+const failures = new WeakMap<ScopedLocalDatabase, Map<string, string>>();
+
+export function getSyncFailure(database: ScopedLocalDatabase): string {
+  const first = failures.get(database)?.entries().next().value;
+  return first ? first.join(': ') : '';
+}
+
 export function buildSyncEngineDependencies(database: ScopedLocalDatabase, userId: string): SyncEngineDependencies {
+  const errors = new Map<string, string>();
+  failures.set(database, errors);
   const localStores = createAllLocalStores(database);
   const transports = createAllTransports(userId);
 
@@ -39,9 +48,25 @@ export function buildSyncEngineDependencies(database: ScopedLocalDatabase, userI
   for (const table of SYNC_TABLE_ORDER) {
     tables[table] = {
       pushStore: localStores[table].pushStore,
-      pushTransport: transports[table].pushTransport,
+      pushTransport: {
+        async push(rows) {
+          const result = await transports[table].pushTransport.push(rows);
+          const key = table + ' upload';
+          if (result.kind === 'success') errors.delete(key);
+          else errors.set(key, result.error);
+          return result;
+        },
+      },
       pullStore: localStores[table].pullStore,
-      pullTransport: transports[table].pullTransport,
+      pullTransport: {
+        async fetchPage(cursor, size) {
+          const result = await transports[table].pullTransport.fetchPage(cursor, size);
+          const key = table + ' download';
+          if (result.kind === 'success') errors.delete(key);
+          else errors.set(key, result.error);
+          return result;
+        },
+      },
     };
     reconciliationStores[table] = localStores[table].reconciliationStore;
     tier2AdmissionStores[table] = localStores[table].tier2AdmissionStore;

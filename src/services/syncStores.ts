@@ -1,3 +1,4 @@
+import { journalChanges } from './journalChanges.js';
 /**
  * services/syncStores.ts
  *
@@ -53,7 +54,10 @@ export function createTradesStores(database: ScopedLocalDatabase): LocalStoreBun
   return createCollectionStores<RawTrade>(
     'trades',
     () => database.loadTrades(),
-    (items) => database.saveTrades(items),
+    async (items) => {
+      await database.saveTrades(items);
+      journalChanges.trades.publish(database, items);
+    },
     database.cursors,
   );
 }
@@ -64,7 +68,10 @@ export function createAccountsStores(database: ScopedLocalDatabase): LocalStoreB
     // `loadAccounts()` returns null for "nothing saved yet" (unchanged
     // contract, both backends) — normalized to [] here exactly as before.
     async () => (await database.loadAccounts()) ?? [],
-    (items) => database.saveAccounts(items),
+    async (items) => {
+      await database.saveAccounts(items);
+      journalChanges.accounts.publish(database, items);
+    },
     database.cursors,
   );
 }
@@ -108,14 +115,20 @@ export function createAllLocalStores(database: ScopedLocalDatabase): Record<Sync
 export function createTradesTier2ResolutionStore(database: ScopedLocalDatabase): Tier2ResolutionStore {
   return createCollectionTier2ResolutionStore<RawTrade>(
     () => database.loadTrades(),
-    (items) => database.saveTrades(items),
+    async (items) => {
+      await database.saveTrades(items);
+      journalChanges.trades.publish(database, items);
+    },
   );
 }
 
 export function createAccountsTier2ResolutionStore(database: ScopedLocalDatabase): Tier2ResolutionStore {
   return createCollectionTier2ResolutionStore<Account>(
     async () => (await database.loadAccounts()) ?? [],
-    (items) => database.saveAccounts(items),
+    async (items) => {
+      await database.saveAccounts(items);
+      journalChanges.accounts.publish(database, items);
+    },
   );
 }
 

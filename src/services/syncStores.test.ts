@@ -1,3 +1,4 @@
+import { journalChanges } from './journalChanges.js';
 import { describe, expect, it, vi } from 'vitest';
 import { createSchedulerCore } from '@sync/scheduler.js';
 import { getScheduler, startSyncEngine, stopSyncEngine } from '@sync/syncEngine.js';
@@ -155,7 +156,15 @@ describe('scoped sync engine', () => {
     expect(cloud).toHaveLength(1);
     expect(first.readTrades()[0].syncStatus).toBe('synced');
     expect(second.readTrades()).toEqual([]);
+    const display = vi.fn();
+    const otherDisplay = vi.fn();
+    const unsubscribe = journalChanges.trades.subscribe(second.database, display);
+    const stop = journalChanges.trades.subscribe(first.database, otherDisplay);
     await scheduler(second.database).requestCycle();
+    expect(display).toHaveBeenCalledWith(second.readTrades());
+    expect(otherDisplay).not.toHaveBeenCalled();
+    unsubscribe();
+    stop();
     expect(second.readTrades()).toMatchObject([
       { syncId: 'reviewed-trade', syncStatus: 'synced', _tid: 1 },
     ]);

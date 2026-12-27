@@ -1,11 +1,20 @@
-import { describe, expect, it } from 'vitest';
-import { createAllLocalStores } from './syncStores.js';
+import { describe, expect, it, vi } from 'vitest';
+import { createSchedulerCore } from '@sync/scheduler.js';
+import { getScheduler, startSyncEngine, stopSyncEngine } from '@sync/syncEngine.js';
+import { resolveUploadLocalData } from '@sync/tier2Resolution.js';
+import type { PulledRow } from '@sync/pullManager.js';
+import type { WirePushRow } from '@sync/pushManager.js';
+import { createAllTransports } from './syncTransport.js';
+import { buildSyncEngineDependencies } from './syncEngineSetup.js';
+import { createAllLocalStores, createAllTier2ResolutionStores } from './syncStores.js';
 import type { ScopedLocalDatabase } from './localDatabase.js';
 import type { RawTrade } from '@apptypes/trade.js';
 import type { Account } from '@apptypes/account.js';
 import type { SingletonRecord } from '@sync/record.js';
 import type { SyncTableName } from '@sync/scheduler.js';
 import type { TableCursorRow } from '@sync/localStores.js';
+
+vi.mock('./syncTransport.js', () => ({ createAllTransports: vi.fn() }));
 
 function makeScopedDatabase(seed: RawTrade[]) {
   let trades = seed;
@@ -98,5 +107,81 @@ describe('sync stores user scoping', () => {
       updatedAt: null,
       id: null,
     });
+  });
+});
+
+function mockCloud() {
+  const trades: PulledRow[] = [];
+  const updatedAt = '2026-01-02T00:00:00.000Z';
+  const transport = (rows: PulledRow[]) => ({
+    pushTransport: {
+      async push(batch: WirePushRow[]) {
+        const accepted = batch.map(({ cloudId, content, deletedAt }) => {
+          if (!cloudId) throw new Error('Expected a new trade');
+          rows.push({ id: cloudId, updatedAt, content, deletedAt });
+          return { syncId: cloudId, updatedAt };
+        });
+        return { kind: 'success' as const, rows: accepted };
+      },
+    },
+    pullTransport: {
+      async fetchPage() {
+        return { kind: 'success' as const, page: { rows: structuredClone(rows), isLastPage: true } };
+      },
+    },
+  });
+  vi.mocked(createAllTransports).mockReturnValue({
+    trades: transport(trades), accounts: transport([]), lists: transport([]), settings: transport([]),
+  });
+  return trades;
+}
+
+describe('scoped sync engine', () => {
+  it('blocks first upload until review, then pulls the trade on a clean device', async () => {
+    const cloud = mockCloud();
+    const first = makeScopedDatabase([pendingTrade('reviewed-trade')]);
+    const second = makeScopedDatabase([]);
+    const scheduler = (database: ScopedLocalDatabase) =>
+      createSchedulerCore({ ...buildSyncEngineDependencies(database), isLeader: () => true });
+    const source = scheduler(first.database);
+    await source.requestCycle();
+    expect(source.getTablesNeedingReview()).toContainEqual({ table: 'trades', rule: 1 });
+    expect(source.requestImmediatePush('trades')).toBeNull();
+    expect(cloud).toHaveLength(0);
+
+    await resolveUploadLocalData(createAllTier2ResolutionStores(first.database).trades);
+    source.resolveTierTwoReview('trades');
+    await source.requestImmediatePush('trades');
+    expect(cloud).toHaveLength(1);
+    expect(first.readTrades()[0].syncStatus).toBe('synced');
+    expect(second.readTrades()).toEqual([]);
+    await scheduler(second.database).requestCycle();
+    expect(second.readTrades()).toMatchObject([
+      { syncId: 'reviewed-trade', syncStatus: 'synced', _tid: 1 },
+    ]);
+    expect(cloud).toHaveLength(1);
+  });
+
+  it('drops the scheduler on logout and creates a fresh one for the next account', () => {
+    mockCloud();
+    const start = () => startSyncEngine({
+      ...buildSyncEngineDependencies(makeScopedDatabase([]).database),
+      lockProvider: { request: async () => {} },
+      broadcastChannelProvider: {
+        open: () => ({ postMessage: () => {}, onMessage: () => () => {}, close: () => {} }),
+      },
+    });
+    try {
+      start();
+      const previous = getScheduler();
+      expect(previous).not.toBeNull();
+      stopSyncEngine();
+      expect(getScheduler()).toBeNull();
+      start();
+      expect(getScheduler()).not.toBeNull();
+      expect(getScheduler()).not.toBe(previous);
+    } finally {
+      stopSyncEngine();
+    }
   });
 });

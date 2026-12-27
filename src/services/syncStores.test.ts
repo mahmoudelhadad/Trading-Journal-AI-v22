@@ -142,7 +142,7 @@ describe('scoped sync engine', () => {
     const first = makeScopedDatabase([pendingTrade('reviewed-trade')]);
     const second = makeScopedDatabase([]);
     const scheduler = (database: ScopedLocalDatabase) =>
-      createSchedulerCore({ ...buildSyncEngineDependencies(database), isLeader: () => true });
+      createSchedulerCore({ ...buildSyncEngineDependencies(database, 'account-a'), isLeader: () => true });
     const source = scheduler(first.database);
     await source.requestCycle();
     expect(source.getTablesNeedingReview()).toContainEqual({ table: 'trades', rule: 1 });
@@ -165,7 +165,7 @@ describe('scoped sync engine', () => {
   it('drops the scheduler on logout and creates a fresh one for the next account', () => {
     mockCloud();
     const start = () => startSyncEngine({
-      ...buildSyncEngineDependencies(makeScopedDatabase([]).database),
+      ...buildSyncEngineDependencies(makeScopedDatabase([]).database, 'account-a'),
       lockProvider: { request: async () => {} },
       broadcastChannelProvider: {
         open: () => ({ postMessage: () => {}, onMessage: () => () => {}, close: () => {} }),

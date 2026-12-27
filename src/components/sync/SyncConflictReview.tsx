@@ -172,7 +172,7 @@ export function SyncConflictReview() {
       for (const table of tables) {
         await resolveUploadLocalData(resolutionStores[table]);
         scheduler?.resolveTierTwoReview(table);
-        scheduler?.requestImmediatePush(table);
+        await scheduler?.requestImmediatePush(table);
       }
       setSuccessNotice(
         `✅ Local changes for ${tables.map((t) => TABLE_LABELS[t]).join(', ')} will be uploaded. Sync resumes automatically.`,

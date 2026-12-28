@@ -2,12 +2,11 @@ import { journalChanges } from './journalChanges.js';
 import { describe, expect, it, vi } from 'vitest';
 import { createSchedulerCore } from '@sync/scheduler.js';
 import { getScheduler, startSyncEngine, stopSyncEngine } from '@sync/syncEngine.js';
-import { resolveUploadLocalData } from '@sync/tier2Resolution.js';
 import type { PulledRow } from '@sync/pullManager.js';
 import type { WirePushRow } from '@sync/pushManager.js';
 import { createAllTransports } from './syncTransport.js';
 import { buildSyncEngineDependencies } from './syncEngineSetup.js';
-import { createAllLocalStores, createAllTier2ResolutionStores } from './syncStores.js';
+import { createAllLocalStores } from './syncStores.js';
 import type { ScopedLocalDatabase } from './localDatabase.js';
 import type { RawTrade } from '@apptypes/trade.js';
 import type { Account } from '@apptypes/account.js';
@@ -138,7 +137,19 @@ function mockCloud() {
 }
 
 describe('scoped sync engine', () => {
-  it('blocks first upload until review, then pulls the trade on a clean device', async () => {
+  it('keeps conflicting local history pending when a device has no cursor', async () => {
+    const cloud = mockCloud();
+    cloud.push({ id: 'existing', updatedAt: '2026-01-02T00:00:00.000Z', deletedAt: null, content: { _tid: 1 } });
+    const first = makeScopedDatabase([pendingTrade('local')]);
+    const source = createSchedulerCore({ ...buildSyncEngineDependencies(first.database, 'account-a'), isLeader: () => true });
+    await source.requestCycle();
+    expect(source.getTablesNeedingReview()).toContainEqual({ table: 'trades', rule: 1 });
+    expect(source.requestImmediatePush('trades')).toBeNull();
+    expect(cloud).toHaveLength(1);
+    expect(first.readTrades()[0].syncId).toBe('local');
+  });
+
+  it('uploads automatically and pulls on a clean device without confirmation', async () => {
     const cloud = mockCloud();
     const first = makeScopedDatabase([pendingTrade('reviewed-trade')]);
     const second = makeScopedDatabase([]);
@@ -146,13 +157,7 @@ describe('scoped sync engine', () => {
       createSchedulerCore({ ...buildSyncEngineDependencies(database, 'account-a'), isLeader: () => true });
     const source = scheduler(first.database);
     await source.requestCycle();
-    expect(source.getTablesNeedingReview()).toContainEqual({ table: 'trades', rule: 1 });
-    expect(source.requestImmediatePush('trades')).toBeNull();
-    expect(cloud).toHaveLength(0);
-
-    await resolveUploadLocalData(createAllTier2ResolutionStores(first.database).trades);
-    source.resolveTierTwoReview('trades');
-    await source.requestImmediatePush('trades');
+    expect(source.getTablesNeedingReview()).toEqual([]);
     expect(cloud).toHaveLength(1);
     expect(first.readTrades()[0].syncStatus).toBe('synced');
     expect(second.readTrades()).toEqual([]);

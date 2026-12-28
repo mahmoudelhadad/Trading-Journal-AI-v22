@@ -80,7 +80,10 @@ export function createListsStores(database: ScopedLocalDatabase): LocalStoreBund
   return createSingletonStores(
     'lists',
     () => database.loadLists() as Promise<SingletonRecord<Record<string, unknown>> | null>,
-    (record) => database.saveLists(record),
+    async (record) => {
+      await database.saveLists(record);
+      journalChanges.lists.publish(database, record);
+    },
     database.cursors,
   );
 }
@@ -89,7 +92,10 @@ export function createSettingsStores(database: ScopedLocalDatabase): LocalStoreB
   return createSingletonStores(
     'settings',
     () => database.loadSettings() as Promise<SingletonRecord<Record<string, unknown>> | null>,
-    (record) => database.saveSettings(record),
+    async (record) => {
+      await database.saveSettings(record);
+      journalChanges.settings.publish(database, record);
+    },
     database.cursors,
   );
 }
@@ -135,7 +141,10 @@ export function createAccountsTier2ResolutionStore(database: ScopedLocalDatabase
 export function createListsTier2ResolutionStore(database: ScopedLocalDatabase): Tier2ResolutionStore {
   return createSingletonTier2ResolutionStore(
     () => database.loadLists() as Promise<SingletonRecord<Record<string, unknown>> | null>,
-    (record) => database.saveLists(record),
+    async (record) => {
+      await database.saveLists(record);
+      journalChanges.lists.publish(database, record);
+    },
     () => database.removeLists(),
   );
 }
@@ -143,7 +152,10 @@ export function createListsTier2ResolutionStore(database: ScopedLocalDatabase): 
 export function createSettingsTier2ResolutionStore(database: ScopedLocalDatabase): Tier2ResolutionStore {
   return createSingletonTier2ResolutionStore(
     () => database.loadSettings() as Promise<SingletonRecord<Record<string, unknown>> | null>,
-    (record) => database.saveSettings(record),
+    async (record) => {
+      await database.saveSettings(record);
+      journalChanges.settings.publish(database, record);
+    },
     () => database.removeSettings(),
   );
 }

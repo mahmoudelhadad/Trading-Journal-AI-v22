@@ -152,7 +152,7 @@ export function SyncConflictReview() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successNotice, setSuccessNotice] = useState<string | null>(null);
-  const [dismissedKey, setDismissedKey] = useState<string | null>(null);
+  const [openedKey, setOpenedKey] = useState<string | null>(null);
 
   const failure = getSyncFailure(database);
   const tables = escalations.map((e) => e.table);
@@ -180,7 +180,7 @@ export function SyncConflictReview() {
       setSuccessNotice(
         `✅ Local changes for ${tables.map((t) => TABLE_LABELS[t]).join(', ')} will be uploaded. Sync resumes automatically.`,
       );
-      setDismissedKey(null);
+      setOpenedKey(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -220,7 +220,7 @@ export function SyncConflictReview() {
           `✅ Local data for ${tables.map((t) => TABLE_LABELS[t]).join(', ')} was replaced with the cloud's version. ` +
           `The rest of the screen will reflect this after you reload the page, or automatically once a future update adds live sync to the UI.`,
         );
-        setDismissedKey(null);
+        setOpenedKey(null);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -238,7 +238,7 @@ export function SyncConflictReview() {
   }
 
   function handleCancel() {
-    setDismissedKey(escalationKey);
+    setOpenedKey(null);
   }
 
   // ── Follower tab: passive, non-interactive indicator only (§5.3) ──
@@ -262,10 +262,10 @@ export function SyncConflictReview() {
   }
 
   // ── Leader tab, user cancelled for this exact escalation set ──
-  if (dismissedKey === escalationKey) {
+  if (openedKey !== escalationKey) {
     return (
-      <div style={{ ...indicatorStyle, cursor: 'pointer' }} onClick={() => setDismissedKey(null)}>
-        ⚠ Sync paused — {tables.map((t) => TABLE_LABELS[t]).join(', ')} need review. Click to resume.
+      <div style={{ ...indicatorStyle, cursor: 'pointer' }} onClick={() => setOpenedKey(escalationKey)}>
+        ⚠ Sync paused — {tables.map((t) => TABLE_LABELS[t]).join(', ')} need review. Click to review.
       </div>
     );
   }

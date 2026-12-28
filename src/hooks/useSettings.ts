@@ -30,7 +30,8 @@
  * hook is unaffected.
  */
 
-import { useState, useEffect, useCallback } from 'react';
+import { journalChanges } from '@services/journalChanges.js';
+import { useRef, useState, useEffect, useCallback } from 'react';
 import { useUserStorage } from '@contexts/UserStorageContext.js';
 import { createSyncMetadata, refreshForLocalWrite } from '@sync/record.js';
 import type { SingletonRecord } from '@sync/record.js';
@@ -206,6 +207,13 @@ export function useSettings(): UseSettingsReturn {
   const [record, setRecord] = useState<SingletonRecord<AppSettings>>(
     () => ({ ...createSyncMetadata(), data: DEFAULT_SETTINGS }),
   );
+  const persisted = useRef(record);
+  const acceptSaved = useCallback((saved: NonNullable<Awaited<ReturnType<typeof database.loadSettings>>>) => {
+    const next = { ...saved, data: { ...DEFAULT_SETTINGS, ...(saved.data as Partial<AppSettings>) } };
+    persisted.current = next;
+    setRecord(next);
+  }, []);
+  useEffect(() => journalChanges.settings.subscribe(database, acceptSaved), [database, acceptSaved]);
   const [hydrated, setHydrated] = useState(false);
   // Phase 6g-2 prerequisite (audit Issue #1). Tracks that the initial
   // READ failed, which is a different condition from "not yet loaded":
@@ -241,7 +249,7 @@ export function useSettings(): UseSettingsReturn {
       .then((saved) => {
         if (cancelled) return;
         if (saved) {
-          setRecord({ ...saved, data: { ...DEFAULT_SETTINGS, ...(saved.data as Partial<AppSettings>) } });
+          acceptSaved(saved);
         }
       })
       .catch((err) => {
@@ -253,7 +261,7 @@ export function useSettings(): UseSettingsReturn {
         if (!cancelled) setHydrated(true);
       });
     return () => { cancelled = true; };
-  }, [database]);
+  }, [database, acceptSaved]);
 
   // Persist whenever the record changes — but NEVER before hydration
   // finishes, which would write the placeholder above over real stored
@@ -270,7 +278,10 @@ export function useSettings(): UseSettingsReturn {
   useEffect(() => {
     if (!hydrated || loadFailed) return;
     // Phase 6g-1 (BD-1): see useTrades.ts for the full rationale.
-    database.saveSettings(record).catch((err) => reportLocalPersistenceFailure('settings', err));
+    // Hydration, defaults and cloud updates are not local edits.
+    if (persisted.current === record) return;
+    persisted.current = record;
+    database.saveSettings(record).then(() => notifyLocalMutation('settings')).catch((err) => reportLocalPersistenceFailure('settings', err));
   }, [database, record, hydrated, loadFailed]);
 
   const settings = record.data;
@@ -283,7 +294,6 @@ export function useSettings(): UseSettingsReturn {
       const withData = { ...r, data: { ...r.data, ...patch } };
       return { ...withData, ...refreshForLocalWrite(withData) };
     });
-    notifyLocalMutation('settings');
   }, []);
 
   const resetSettings = useCallback(() => {
@@ -291,7 +301,6 @@ export function useSettings(): UseSettingsReturn {
       const withData = { ...r, data: DEFAULT_SETTINGS };
       return { ...withData, ...refreshForLocalWrite(withData) };
     });
-    notifyLocalMutation('settings');
   }, []);
 
   return { settings, updateSettings, resetSettings, hydrated };

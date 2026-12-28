@@ -291,6 +291,7 @@ export interface TierTwoEscalation {
  * cursor and per-syncId lookups.
  */
 export interface Tier2AdmissionStore {
+  checkFirstUpload?: () => Promise<'safe' | 'conflict' | 'retry'>;
   hasRecordsWithNullBaseUpdatedAt(): Promise<boolean>;
 }
 
@@ -597,7 +598,13 @@ export function createSchedulerCore(deps: SchedulerCoreDependencies): SchedulerC
       const retentionStatus = evaluateRetentionWindowEscalation(lastServerObservedAt, cursor.updatedAt, config);
       const rule3Fires = retentionStatus === 'expired';
 
-      if (rule1Fires || rule3Fires) {
+      const check = deps.tier2AdmissionStores[table].checkFirstUpload;
+      const decision = rule1Fires && !rule3Fires && check ? await check() : 'conflict';
+      if (decision === 'retry') {
+        tables.push({ table, push: null, pull: null, error: 'Cloud check failed', skippedForReview: false });
+        continue;
+      }
+      if ((rule1Fires && decision === 'conflict') || rule3Fires) {
         markNeedingReview(table, rule1Fires ? 1 : 3);
         tables.push({ table, push: null, pull: null, error: null, skippedForReview: true });
         continue;

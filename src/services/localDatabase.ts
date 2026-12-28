@@ -330,11 +330,11 @@ type ScopedStorageService = ReturnType<typeof createStorageService>;
 export interface ScopedLocalDatabase {
   readonly backend: 'localstorage';
   loadTrades(): Promise<RawTrade[]>;
-  saveTrades(trades: RawTrade[]): Promise<void>;
+  saveTrades(trades: RawTrade[], baseline?: RawTrade[]): Promise<void>;
   loadAccounts(): Promise<Account[] | null>;
   saveAccounts(accounts: Account[]): Promise<void>;
   loadLists(): Promise<SingletonPayload | null>;
-  saveLists(record: SingletonPayload): Promise<void>;
+  saveLists(record: SingletonPayload, baseline?: SingletonPayload | null): Promise<void>;
   removeLists(): Promise<void>;
   loadSettings(): Promise<SingletonPayload | null>;
   saveSettings(record: SingletonPayload): Promise<void>;
@@ -359,11 +359,17 @@ export function createScopedLocalDatabase(storage: ScopedStorageService): Scoped
   return Object.freeze({
     backend: 'localstorage' as const,
     async loadTrades() { return journal ? journal.read().trades : storage.loadTrades() as RawTrade[]; },
-    async saveTrades(value: RawTrade[]) { if (journal) return journal.write({ trades: value }); storage.saveTrades(value); },
+    async saveTrades(value: RawTrade[], baseline?: RawTrade[]) {
+      if (journal) return journal.write({ trades: value }, baseline && { trades: baseline });
+      storage.saveTrades(value);
+    },
     async loadAccounts() { return storage.loadAccounts() as Account[] | null; },
     async saveAccounts(value: Account[]) { storage.saveAccounts(value); },
     async loadLists() { return journal ? journal.read().lists : storage.loadLists() as SingletonPayload | null; },
-    async saveLists(value: SingletonPayload) { if (journal) return journal.write({ lists: value }); storage.saveLists(value); },
+    async saveLists(value: SingletonPayload, baseline?: SingletonPayload | null) {
+      if (journal) return journal.write({ lists: value }, baseline === undefined ? undefined : { lists: baseline });
+      storage.saveLists(value);
+    },
     async removeLists() { if (journal) return journal.write({ lists: null }); storage.storageRemove(STORAGE_KEYS.LISTS); },
     async loadSettings() { return storage.loadSettings() as SingletonPayload | null; },
     async saveSettings(value: SingletonPayload) { storage.saveSettings(value); },

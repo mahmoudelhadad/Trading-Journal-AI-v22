@@ -3,7 +3,10 @@ import { createStorageService } from '@services/storage.js';
 import { createScopedLocalDatabase } from '@services/localDatabase.js';
 import { runSyncMetadataStampingPass } from '@sync/stamp.js';
 import { buildSyncEngineDependencies, isSyncEngineEnabled } from '@services/syncEngineSetup.js';
-import { startSyncEngine, stopSyncEngine } from '@sync/syncEngine.js';
+import { journalKey, type JournalScope } from '@services/journalStorage.js';
+import { journalChanges } from '@services/journalChanges.js';
+import { reportLocalPersistenceFailure } from '@services/localPersistenceEvents.js';
+import { getScheduler, startSyncEngine, stopSyncEngine } from '@sync/syncEngine.js';
 import type { UserStorageScope } from '@services/storageNamespace.js';
 
 export interface UserStorageContextValue {
@@ -32,6 +35,41 @@ export function UserStorageProvider({ scope, children }: { scope: UserStorageSco
     startSyncEngine(buildSyncEngineDependencies(value.database, value.scope.userId));
     return () => stopSyncEngine();
   }, [value.database, value.scope]);
+
+  useEffect(() => {
+    const { scope, database } = value;
+    const journal = (scope as Partial<JournalScope>).journal;
+    if (!journal) return;
+    const key = journalKey(scope);
+    const refresh = () => {
+      try {
+        // Storage events can be delayed, coalesced or out of order. Never
+        // apply event.newValue or promote a stale UI to a whole-store writer.
+        const { trades, lists } = journal.fresh();
+        journalChanges.trades.publish(database, trades);
+        if (lists) journalChanges.lists.publish(database, lists);
+        if (isSyncEngineEnabled() && (trades.some(t => t.syncStatus === 'dirty' || t.syncStatus === 'pending_delete')
+          || lists?.syncStatus === 'dirty')) {
+          // requestCycle already coalesces calls and ignores non-leaders.
+          void getScheduler()?.requestCycle();
+        }
+      } catch (error) {
+        reportLocalPersistenceFailure('journal', error);
+      }
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === key || event.key === key + ':active' || event.key === null) refresh();
+    };
+    const onVisible = () => { if (document.visibilityState === 'visible') refresh(); };
+    window.addEventListener('storage', onStorage);
+    window.addEventListener('pageshow', refresh);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.removeEventListener('storage', onStorage);
+      window.removeEventListener('pageshow', refresh);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [value]);
 
   return <UserStorageContext.Provider value={value}>{children}</UserStorageContext.Provider>;
 }

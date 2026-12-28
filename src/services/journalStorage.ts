@@ -12,15 +12,134 @@ type Snapshot = {
   trades: RawTrade[];
   lists: Lists | null;
 };
+type Patch = { trades: RawTrade[] } | { lists: Lists | null };
+const equal = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+function indexRows(rows: RawTrade[]) {
+  const byId = new Map(rows.map(row => [row.syncId, row]));
+  if (byId.size !== rows.length || new Set(rows.map(t => Math.trunc(t._tid))).size !== rows.length) {
+    throw new Error('Duplicate journal identity. Keep a recovery copy and review the conflicting trades.');
+  }
+  return byId;
+}
+
+// Allow an acknowledgement to advance the server version without rolling it
+// back when an editor started before that acknowledgement.
+function reconcile<T extends RawTrade | Lists>(base: T, edit: T, current: T): T {
+  if (base.syncId !== edit.syncId || current.syncId !== base.syncId) throw new Error(conflict);
+  if (equal(base, current) || equal(edit, current)) return edit;
+  const metadata = {
+    baseUpdatedAt: current.baseUpdatedAt, syncStatus: current.syncStatus,
+    consecutiveFailures: current.consecutiveFailures, lastError: current.lastError,
+    nextEligibleAttemptAt: current.nextEligibleAttemptAt,
+  };
+  if (!equal({ ...base, ...metadata }, current)) throw new Error(conflict);
+  return { ...edit, ...metadata, syncStatus: edit.syncStatus };
+}
+
+// Only the UI supplies a baseline. Replacement/restore and cloud writers
+// cannot turn a stale whole collection into a deletion of unseen records.
+function mergeEdits(base: Patch, edit: Patch, current: Snapshot): Patch {
+  if ('lists' in base && 'lists' in edit) {
+    if (equal(current.lists, base.lists)) return edit;
+    if (!base.lists || !edit.lists || !current.lists) throw new Error(conflict);
+    return { lists: reconcile(base.lists, edit.lists, current.lists) };
+  }
+  if (!('trades' in base && 'trades' in edit)) throw new Error(conflict);
+  const before = indexRows(base.trades);
+  const after = indexRows(edit.trades);
+  const live = indexRows(current.trades);
+  for (const [id, old] of before) {
+    const next = after.get(id);
+    if (equal(next, old)) continue;
+    const latest = live.get(id);
+    if (!next) {
+      if (latest && !equal(latest, old)) throw new Error(conflict);
+      live.delete(id);
+    } else {
+      if (!latest || latest._tid !== next._tid || old._tid !== next._tid) throw new Error(conflict);
+      live.set(id, reconcile(old, next, latest));
+    }
+  }
+  const unseen = current.trades.filter(t => !before.has(t.syncId));
+  for (const [id, added] of after) {
+    if (before.has(id)) continue;
+    if (live.has(id)) {
+      if (!equal(live.get(id), added)) throw new Error(conflict);
+      continue;
+    }
+    if (unseen.some(t => !t.deletedAt && t.accountId === added.accountId && t.date === added.date
+      && t.symbol === added.symbol && t.direction === added.direction && Number(t.entryPrice) === Number(added.entryPrice))) {
+      throw new Error('Possible duplicate added in another tab. Review the saved trade before retrying.');
+    }
+    live.set(id, added);
+  }
+  const trades = [...live.values()];
+  indexRows(trades);
+  return { trades };
+}
+
 export type JournalScope = UserStorageScope & {
   journal: {
     read(): Snapshot;
-    write(change: { trades: RawTrade[] } | { lists: Lists | null }): Promise<void>;
+    fresh(): Snapshot;
+    write(change: Patch, baseline?: Patch): Promise<void>;
   };
 };
 type Exclusive = <T>(name: string, run: () => Promise<T>) => Promise<T>;
+// Chromium may grant a Web Lock before the previous renderer's storage
+// notification arrives. Publish a temporary checksum under the same lock.
+// No journal content or additional persistent keys are needed.
+async function checksum(value: string | null) {
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(value)));
+  return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
 async function exclusive<T>(name: string, run: () => Promise<T>): Promise<T> {
-  return await navigator.locks.request(name, { mode: 'exclusive' }, run);
+  return navigator.locks.request(name, { mode: 'exclusive' }, async () => {
+    const prefix = name + ':recent:';
+    const held = (await navigator.locks.query()).held ?? [];
+    let sequence = 0;
+    let digest = '';
+    for (const lock of held) {
+      if (!lock.name?.startsWith(prefix)) continue;
+      const [version, hash] = lock.name.slice(prefix.length).split(':');
+      if (Number(version) > sequence) {
+        sequence = Number(version);
+        digest = hash;
+      }
+    }
+    const read = () => localStorage.getItem(name);
+    // Each async digest yields to queued storage events. Fail closed if
+    // visibility still lags instead of writing from a stale renderer.
+    for (let i = 0; digest; i++) {
+      const seen = read();
+      if (await checksum(seen) === digest && read() === seen) break;
+      if (i >= 15) throw new Error(conflict);
+    }
+    const before = read();
+    const result = await run();
+    const after = read();
+    if (after !== before) {
+      const witness = prefix + (sequence + 1) + ':' + await checksum(after);
+      await new Promise<void>((resolve, reject) => {
+        // This lock carries only the checksum. It never protects work.
+        // It ends when superseded by the next writer or its tab closes.
+        void navigator.locks.request(witness, () => new Promise<void>(() => {
+          resolve();
+        })).catch(reject);
+      });
+      // Retire only this journal's obsolete checksum markers while still
+      // holding the exclusive journal lock. Otherwise closing the newest
+      // writer could expose an older checksum and block the next save.
+      for (const lock of held) {
+        if (lock.name?.startsWith(prefix)) {
+          await navigator.locks.request(lock.name, { steal: true }, () => {});
+        }
+      }
+    }
+    return result;
+  });
 }
 const conflict = 'Journal changed in another tab. Save a copy of your pending edits and reload.';
 const legacyConflict = 'An older app changed the previous journal. Both copies are retained. Close older tabs and review both copies before continuing.';
@@ -115,23 +234,54 @@ export function openJournal(
       if (raw.getItem(marker) !== '2') throw new Error(invalid);
     }
     verify();
-    function read(): Snapshot {
-      verify();
+    function fresh(): Snapshot {
+      verifyLegacy();
       if (raw.getItem(marker) !== '2') throw new Error(invalid);
-      return JSON.parse(expected!);
+      const encoded = raw.getItem(key);
+      if (encoded === null) throw new Error(invalid);
+      const data: Snapshot = JSON.parse(encoded);
+      check(data, owner);
+      if (data.source !== source) throw new Error(legacyConflict);
+      return data;
+    }
+    function read(): Snapshot {
+      const data = fresh();
+      expected = JSON.stringify(data);
+      return data;
     }
     const pending: PendingJournal = {};
+    const failedBase: Partial<Record<keyof PendingJournal, Patch>> = {};
     const journal = {
-      read,
-      write(change: { trades: RawTrade[] } | { lists: Lists | null }) {
+      read, fresh,
+      write(change: Patch, baseline?: Patch) {
         const patch = structuredClone(change);
-        return lock(key, async () => commit({ ...read(), ...patch })).then(() => {
-          const field = 'trades' in patch ? 'trades' : 'lists';
-          if (field in pending) {
+        const base = baseline && structuredClone(baseline);
+        const observed = expected;
+        const field = 'trades' in patch ? 'trades' : 'lists';
+        // A subsequent optimistic render may already include an unsaved edit.
+        // Diff it from the last durable baseline, not the failed render.
+        const attempt = () => base ? failedBase[field] ?? base : undefined;
+        return lock(key, async () => {
+          const current = fresh();
+          if (!base && raw.getItem(key) !== observed) {
+            const stale = new Error(conflict);
+            stale.name = 'JournalWriteConflict';
+            throw stale;
+          }
+          const original = attempt();
+          const delta = original ? mergeEdits(original, patch, current) : patch;
+          expected = JSON.stringify(current);
+          commit({ ...current, ...delta });
+        }).then(() => {
+          if (field in pending && (base || equal(pending[field], (patch as PendingJournal)[field]))) {
+            delete failedBase[field];
             delete pending[field];
             onPending?.({ ...pending });
           }
         }, error => {
+          if (!base && error instanceof Error && error.name === 'JournalWriteConflict') throw error;
+          if (base) failedBase[field] ??= base;
+          if (!base && failedBase[field]) throw error;
           Object.assign(pending, patch);
           onPending?.({ ...pending });
           throw error;

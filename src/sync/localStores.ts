@@ -147,6 +147,20 @@ const METADATA_KEYS = [
   'consecutiveFailures', 'nextEligibleAttemptAt', 'lastError', 'conflictResolutionLog',
 ] as const satisfies readonly (keyof SyncMetadata)[];
 
+// A durable compare can fail after a successful network response. Only
+// replay the local decision, reloading identity/content on each attempt.
+// A quota or failed readback is never a reason to retry.
+async function persistAcknowledgement(decide: () => Promise<void>) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await decide();
+      return;
+    } catch (error) {
+      if (attempt >= 4 || !(error instanceof Error) || error.name !== 'JournalWriteConflict') throw error;
+    }
+  }
+}
+
 /** Splits a stamped collection element into its metadata and opaque business content. */
 function splitMetadata<T extends SyncMetadata>(record: T): { metadata: SyncMetadata; content: Record<string, unknown> } {
   const metadata = {} as SyncMetadata;
@@ -175,12 +189,17 @@ export function createCollectionStores<T extends SyncMetadata>(
   save: (items: T[]) => MaybePromise<void>,
   cursors: CursorRowAccess,
 ): LocalStoreBundle {
+  // Bind acknowledgements to the exact trade sent, not just its ID.
+  const sent = new Map<string, string>();
+  const signature = (row: T) => JSON.stringify([row.deletedAt, splitMetadata(row).content]);
   const pushStore: PushRecordStore = {
     async getPendingRecords(): Promise<PushableRecord[]> {
       const items = await load();
+      sent.clear();
       return items
         .filter((r) => r.syncStatus === 'dirty' || r.syncStatus === 'pending_delete')
         .map((r) => {
+          if (table === 'trades') sent.set(r.syncId, signature(r));
           const { metadata, content } = splitMetadata(r);
           return {
             syncId: metadata.syncId,
@@ -195,15 +214,25 @@ export function createCollectionStores<T extends SyncMetadata>(
         });
     },
     async applyPatch(syncId: string, patch: PushMetadataPatch): Promise<void> {
-      const items = await load();
-      const idx = items.findIndex((r) => r.syncId === syncId);
-      if (idx === -1) return; // record no longer exists locally — nothing to patch
-      items[idx] = { ...items[idx], ...patch };
-      await save(items);
+      await persistAcknowledgement(async () => {
+        const items = await load();
+        const idx = items.findIndex(r => r.syncId === syncId);
+        if (idx === -1) return;
+        const current = items[idx];
+        const changed = sent.has(syncId) && sent.get(syncId) !== signature(current);
+        if (changed && !patch.baseUpdatedAt) return;
+        // A response for the old content advances only the server base.
+        items[idx] = changed ? { ...current, baseUpdatedAt: patch.baseUpdatedAt! } : { ...current, ...patch };
+        await save(items);
+      });
     },
     async purge(syncId: string): Promise<void> {
-      const items = await load();
-      await save(items.filter((r) => r.syncId !== syncId));
+      await persistAcknowledgement(async () => {
+        const items = await load();
+        const current = items.find(r => r.syncId === syncId);
+        if (current && sent.has(syncId) && sent.get(syncId) !== signature(current)) return;
+        await save(items.filter(r => r.syncId !== syncId));
+      });
     },
   };
 
@@ -316,9 +345,11 @@ export function createSingletonStores(
   save: (record: SingletonRecord<Record<string, unknown>>) => MaybePromise<void>,
   cursors: CursorRowAccess,
 ): LocalStoreBundle {
+  let sent: string | undefined;
   const pushStore: PushRecordStore = {
     async getPendingRecords(): Promise<PushableRecord[]> {
       const rec = await load();
+      sent = table === 'lists' && rec ? JSON.stringify(rec.data) : undefined;
       if (!rec || (rec.syncStatus !== 'dirty' && rec.syncStatus !== 'pending_delete')) return [];
       return [{
         syncId: rec.syncId,
@@ -332,9 +363,15 @@ export function createSingletonStores(
       }];
     },
     async applyPatch(syncId: string, patch: PushMetadataPatch): Promise<void> {
-      const rec = await load();
-      if (!rec || rec.syncId !== syncId) return;
-      await save({ ...rec, ...patch });
+      await persistAcknowledgement(async () => {
+        const rec = await load();
+        if (!rec || rec.syncId !== syncId) return;
+        if (sent !== undefined && sent !== JSON.stringify(rec.data)) {
+          if (patch.baseUpdatedAt) await save({ ...rec, baseUpdatedAt: patch.baseUpdatedAt });
+          return;
+        }
+        await save({ ...rec, ...patch });
+      });
     },
     async purge(): Promise<void> {
       // §9.1: Lists/Settings are singleton-per-user rows, never

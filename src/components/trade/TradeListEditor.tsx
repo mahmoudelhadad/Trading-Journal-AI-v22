@@ -10,6 +10,8 @@ const row = { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' as
 export function TradeListEditor({ lists, save, cancel }: {
   lists: ListsState; save: (next: ListsState) => void; cancel: () => void;
 }) {
+  const [opened] = useState(() => JSON.stringify(lists));
+  const changed = opened !== JSON.stringify(lists);
   const [draft, setDraft] = useState(lists);
   const [key, select] = useState('IntraDaySetup');
   const [name, setName] = useState('');
@@ -51,9 +53,10 @@ export function TradeListEditor({ lists, save, cancel }: {
         <strong style={{ fontSize: 15 }}>Edit dropdown lists</strong>
         <div style={row}>
           <button style={button} onClick={cancel}>Cancel</button>
-          <button disabled={pending} style={{ ...button, opacity: pending ? 0.5 : 1, background: C.blue, color: '#fff' }} onClick={() => save(draft)}>Save lists</button>
+          <button disabled={pending || changed} style={{ ...button, opacity: pending || changed ? 0.5 : 1, background: C.blue, color: '#fff' }} onClick={() => save(draft)}>Save lists</button>
         </div>
       </div>
+      {changed && <p role="alert" style={{ color: C.red }}>Lists changed while editing. Copy your changes, cancel and reopen to review the latest values.</p>}
       {pending && <p role="status">Add or clear the typed text before saving.</p>}
       <p style={{ color: C.dim }}>Changes apply to future entries. Existing trade values are kept. Symbol and Account are required.</p>
       <div style={{ ...row, marginBlock: 14 }}>

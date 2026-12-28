@@ -66,3 +66,82 @@ it('syncs labels and selections through the scheduler, both mappers and a fresh 
   expect((await reloaded.db.loadLists())?.data).toEqual(data);
   expect((await reloaded.db.loadLists())?.syncStatus).toBe('synced');
 });
+
+it('lets an already open leader push a follower batch and return acknowledgements without reopening', async () => {
+  rows.clear();
+  const leader = await device();
+  const follower = await device(leader.map);
+  await leader.scheduler.requestCycle();
+  const batch = Array.from({ length: 8 }, (_, i) => ({
+    ...createEmptyTrade('a'), ...createSyncMetadata(), _tid: 200 + i, symbol: 'MNQ', entryPrice: String(100 + i),
+  }));
+  await follower.db.saveTrades(batch);
+  await follower.db.saveLists({ ...createSyncMetadata(), data: { Session: ['London'] } });
+  expect((await leader.db.loadTrades()).map(t => t._tid)).toEqual([200,201,202,203,204,205,206,207]);
+  await leader.scheduler.requestCycle();
+  await leader.scheduler.requestCycle();
+  expect(rows.get('trades')).toHaveLength(8);
+  expect(rows.get('lists')).toHaveLength(1);
+  expect((await follower.db.loadTrades()).filter(t => t.syncStatus === 'synced')).toHaveLength(8);
+  expect((await follower.db.loadLists())?.syncStatus).toBe('synced');
+});
+
+it('does not acknowledge a later edit as uploaded when an earlier push returns', async () => {
+  const { db } = await device();
+  const first = { ...createEmptyTrade('a'), ...createSyncMetadata(), _tid: 91, notes: 'initial' };
+  await db.saveTrades([first]);
+  const store = buildSyncEngineDependencies(db, owner).tables.trades.pushStore;
+  await store.getPendingRecords();
+  await db.saveTrades([{ ...first, notes: 'newer' }]);
+  await store.applyPatch(first.syncId, { syncStatus: 'synced', baseUpdatedAt: '2026-12-28T01:00:00Z' });
+  expect(await db.loadTrades()).toMatchObject([{ notes: 'newer', syncStatus: 'dirty', baseUpdatedAt: '2026-12-28T01:00:00Z' }]);
+});
+
+it('retired lock waiters yield leadership to the next live tab', async () => {
+  const coordinator = await import('@sync/crossTabCoordinator.js');
+  const queue: Array<() => Promise<void>> = [];
+  const lockProvider = { request: async (_: string, hold: () => Promise<void>) => { queue.push(hold); } };
+  const broadcastChannelProvider = { open: () => ({ onMessage: vi.fn(), postMessage: vi.fn(), close: vi.fn() }) };
+  const retired = vi.fn();
+  try {
+    coordinator.start({ lockProvider, broadcastChannelProvider, onBecameLeader: retired });
+    coordinator.stop();
+    coordinator.start({ lockProvider, broadcastChannelProvider });
+    const stale = queue[0]();
+    expect(retired).not.toHaveBeenCalled();
+    await stale;
+    const active = queue[1]();
+    expect(coordinator.isLeader()).toBe(true);
+    coordinator.stop();
+    await active;
+  } finally { coordinator.stop(); }
+});
+
+it('does not resend a successful upload when another tab appends during acknowledgement', async () => {
+  rows.clear();
+  const map = new Map<string, string>();
+  const writer = await device(map);
+  const first = { ...createEmptyTrade('a'), ...createSyncMetadata(), _tid: 10, symbol: 'MNQ', entryPrice: '10' };
+  const second = { ...first, ...createSyncMetadata(), _tid: 11, entryPrice: '11' };
+  await writer.db.saveTrades([first]);
+  const raw = {
+    getItem: (k: string) => map.get(k) ?? null,
+    setItem: (k: string, v: string) => { map.set(k, v); },
+    removeItem: (k: string) => { map.delete(k); },
+  };
+  let race = false;
+  const scope = await openJournal(createUserStorageScope(owner, raw), raw, async (_key, run) => {
+    if (race) {
+      race = false;
+      await writer.db.saveTrades([first, second], [first]);
+    }
+    return run();
+  });
+  const db = createScopedLocalDatabase(createStorageService(scope));
+  const leader = createSchedulerCore({ ...buildSyncEngineDependencies(db, owner), isLeader: () => true });
+  race = true;
+  await leader.requestCycle();
+  await leader.requestCycle();
+  expect(rows.get('trades')?.map(row => row.tid)).toEqual([10,11]);
+  expect((await writer.db.loadTrades()).map(t => t.syncStatus)).toEqual(['synced','synced']);
+});

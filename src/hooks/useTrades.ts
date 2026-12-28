@@ -150,10 +150,16 @@ export function useTrades(accounts: Account[]): UseTradesReturn {
   // nothing; the hydration effect replaces it with whatever was stored.
   const [storedTrades, setStoredTrades] = useState<RawTrade[]>([]);
   const persisted = useRef(storedTrades);
-  useEffect(() => journalChanges.trades.subscribe(database, rows => {
-    persisted.current = rows;
-    setStoredTrades(rows);
-  }), [database]);
+  const incoming = useRef(new WeakSet<RawTrade[]>());
+  const writing = useRef(false);
+  const receive = useCallback((rows: RawTrade[]) => {
+    if (writing.current) return;
+    incoming.current.add(rows);
+    const previous = persisted.current;
+    // An already queued local action must be saved before repainting.
+    setStoredTrades(prev => prev === previous || incoming.current.has(prev) ? rows : prev);
+  }, []);
+  useEffect(() => journalChanges.trades.subscribe(database, receive), [database, receive]);
   const [hydrated, setHydrated] = useState(false);
   /** Audit Issue #1 — see useSettings.ts for the full rationale. */
   const [loadFailed, setLoadFailed] = useState(false);
@@ -196,9 +202,18 @@ export function useTrades(accounts: Account[]): UseTradesReturn {
     // unhandled promise rejection — §3.4 requires it be surfaced to the
     // user as a distinct, blocking notice. See localPersistenceEvents.ts.
     if (persisted.current === storedTrades) return;
+    const baseline = persisted.current;
     persisted.current = storedTrades;
-    database.saveTrades(storedTrades).then(() => notifyLocalMutation('trades')).catch((err) => reportLocalPersistenceFailure('trades', err));
-  }, [database, storedTrades, hydrated, loadFailed]);
+    if (incoming.current.has(storedTrades)) return;
+    writing.current = true;
+    database.saveTrades(storedTrades, baseline).then(async () => {
+      notifyLocalMutation('trades');
+      const latest = await database.loadTrades();
+      if (persisted.current !== storedTrades) return;
+      writing.current = false;
+      receive(latest);
+    }).catch(err => reportLocalPersistenceFailure('trades', err));
+  }, [database, storedTrades, hydrated, loadFailed, receive]);
 
   // ── Read-path filtering (§3.2, §9.2) ──────────────────────
   // A tombstoned trade (deletedAt set) is excluded here, immediately,

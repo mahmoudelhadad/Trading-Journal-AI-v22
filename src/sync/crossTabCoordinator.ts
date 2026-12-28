@@ -145,6 +145,7 @@ const DEFAULT_LOCK_NAME = 'trading-journal-ai:sync-leadership';
 const DEFAULT_CHANNEL_NAME = 'trading-journal-ai:sync-coordination';
 
 let started = false;
+let generation = 0;
 let leader = false;
 let releaseLeadership: (() => void) | null = null;
 let port: BroadcastPort | null = null;
@@ -188,7 +189,10 @@ export function start(options: StartOptions = {}): void {
   // Fire-and-forget: the returned promise only settles once
   // leadership is released (stop(), or the browser's own cleanup on
   // tab close/crash) — this function must not await it.
+  const ticket = ++generation;
   void lockProvider.request(lockName, () => {
+    // Web Locks may grant a queued request after sign-out or StrictMode cleanup.
+    if (!started || ticket !== generation) return Promise.resolve();
     return new Promise<void>((resolve) => {
       releaseLeadership = resolve;
       leader = true;

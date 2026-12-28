@@ -138,10 +138,16 @@ export function useLists(): UseListsReturn {
     () => ({ ...createSyncMetadata(), data: mergeLists(null) }),
   );
   const persisted = useRef(record);
-  const acceptSaved = useCallback((saved: NonNullable<Awaited<ReturnType<typeof database.loadLists>>>) => {
+  type Saved = Awaited<ReturnType<typeof database.loadLists>>;
+  const baseline = useRef<Saved>(null);
+  const incoming = useRef(new WeakMap<typeof record, Saved>());
+  const writing = useRef(false);
+  const acceptSaved = useCallback((saved: NonNullable<Saved>) => {
+    if (writing.current) return;
     const next = { ...(saved as SingletonRecord<ListsState>), data: mergeLists(saved.data as Partial<ListsState>) };
-    persisted.current = next;
-    setRecord(next);
+    incoming.current.set(next, saved);
+    const previous = persisted.current;
+    setRecord(prev => prev === previous || incoming.current.has(prev) ? next : prev);
   }, []);
   useEffect(() => journalChanges.lists.subscribe(database, acceptSaved), [database, acceptSaved]);
   const [hydrated, setHydrated] = useState(false);
@@ -181,8 +187,21 @@ export function useLists(): UseListsReturn {
     // Hydration, defaults and cloud updates are not local edits.
     if (persisted.current === record) return;
     persisted.current = record;
-    database.saveLists(record).then(() => notifyLocalMutation('lists')).catch((err) => reportLocalPersistenceFailure('lists', err));
-  }, [database, record, hydrated, loadFailed]);
+    if (incoming.current.has(record)) {
+      baseline.current = incoming.current.get(record) ?? null;
+      return;
+    }
+    const original = baseline.current;
+    baseline.current = record;
+    writing.current = true;
+    database.saveLists(record, original).then(async () => {
+      notifyLocalMutation('lists');
+      const latest = await database.loadLists();
+      if (persisted.current !== record) return;
+      writing.current = false;
+      if (latest) acceptSaved(latest);
+    }).catch(err => reportLocalPersistenceFailure('lists', err));
+  }, [database, record, hydrated, loadFailed, acceptSaved]);
 
   const lists = record.data;
   const saveLists = useCallback((data: ListsState) => {

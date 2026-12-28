@@ -44,6 +44,7 @@ import React, { useState, useCallback, useEffect } from 'react';
 import { TradeTable } from '@components/trade/TradeTable.js';
 import { TradeForm } from '@components/trade/TradeForm.js';
 import { ConfirmDialog } from '@components/ui/ConfirmDialog.js';
+import { isStamped } from '@sync/record.js';
 import type { EnrichedTrade } from '@calculations/tradeCalc.js';
 import type { RawTrade, RawTradeContent } from '@hooks/useTrades.js';
 import type { Account } from '@hooks/useAccounts.js';
@@ -190,7 +191,13 @@ export function RawPage({
     (trade: RawTradeContent) => {
       if (editingTrade) {
         // Matches: setRaw(p => p.map(x => x._tid===editT._tid ? {...t,_tid:editT._tid} : x))
-        updateTrade({ ...editingTrade, ...trade, _tid: editingTrade._tid } as RawTrade);
+        const latest = trades.find(t => t._tid === editingTrade._tid);
+        if (!latest || !isStamped(latest) || !isStamped(editingTrade) || latest.syncId !== editingTrade.syncId || latest.localUpdatedAt !== editingTrade.localUpdatedAt) {
+          window.alert('This trade changed or is no longer visible. Copy your edits and reopen the latest trade before saving.');
+          return;
+        }
+        updateTrade({ ...latest, ...trade, _tid: latest._tid, syncId: latest.syncId,
+          baseUpdatedAt: latest.baseUpdatedAt, deletedAt: latest.deletedAt } as RawTrade);
       } else {
         // Matches: setRaw(p => p.concat([{...t, _tid: Date.now()}]))
         addTrade(trade);
@@ -198,7 +205,7 @@ export function RawPage({
       setShowForm(false);
       setEditingTrade(null);
     },
-    [editingTrade, addTrade, updateTrade],
+    [editingTrade, trades, addTrade, updateTrade],
   );
 
   // Matches original delTrade(id) — the confirmation still lives HERE,

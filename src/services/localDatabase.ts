@@ -162,6 +162,7 @@ import { isCutoverComplete } from '@services/storageCutover.js';
 import { DEFAULT_CURSOR_ROW, type CursorRowAccess, type TableCursorRow } from '@sync/localStores.js';
 import type { SyncTableName } from '@sync/scheduler.js';
 import type { SingletonRecord } from '@sync/record.js';
+import type { JournalScope } from './journalStorage.js';
 import type { RawTrade } from '@apptypes/trade.js';
 import type { Account } from '@apptypes/account.js';
 import type { createStorageService } from '@services/storage.js';
@@ -343,6 +344,7 @@ export interface ScopedLocalDatabase {
 
 /** Phase 32B resolver: permanently LocalStorage-only for one captured user scope. */
 export function createScopedLocalDatabase(storage: ScopedStorageService): ScopedLocalDatabase {
+  const journal = (storage.scope as Partial<JournalScope>).journal;
   const scopedCursors: CursorRowAccess = {
     get(table: SyncTableName): TableCursorRow {
       const all = storage.loadSyncCursors() as Record<string, TableCursorRow>;
@@ -356,13 +358,13 @@ export function createScopedLocalDatabase(storage: ScopedStorageService): Scoped
   };
   return Object.freeze({
     backend: 'localstorage' as const,
-    async loadTrades() { return storage.loadTrades() as RawTrade[]; },
-    async saveTrades(value: RawTrade[]) { storage.saveTrades(value); },
+    async loadTrades() { return journal ? journal.read().trades : storage.loadTrades() as RawTrade[]; },
+    async saveTrades(value: RawTrade[]) { if (journal) return journal.write({ trades: value }); storage.saveTrades(value); },
     async loadAccounts() { return storage.loadAccounts() as Account[] | null; },
     async saveAccounts(value: Account[]) { storage.saveAccounts(value); },
-    async loadLists() { return storage.loadLists() as SingletonPayload | null; },
-    async saveLists(value: SingletonPayload) { storage.saveLists(value); },
-    async removeLists() { storage.storageRemove(STORAGE_KEYS.LISTS); },
+    async loadLists() { return journal ? journal.read().lists : storage.loadLists() as SingletonPayload | null; },
+    async saveLists(value: SingletonPayload) { if (journal) return journal.write({ lists: value }); storage.saveLists(value); },
+    async removeLists() { if (journal) return journal.write({ lists: null }); storage.storageRemove(STORAGE_KEYS.LISTS); },
     async loadSettings() { return storage.loadSettings() as SingletonPayload | null; },
     async saveSettings(value: SingletonPayload) { storage.saveSettings(value); },
     async removeSettings() { storage.storageRemove(STORAGE_KEYS.SETTINGS); },

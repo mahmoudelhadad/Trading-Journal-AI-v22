@@ -1,14 +1,4 @@
-/**
- * services/exportService.ts
- *
- * Phase 13 — Export Trades to CSV.
- *
- * Migrated VERBATIM from the original single-file app's exportCSV()
- * function. Same 23-column header order, same field formatting
- * (R to 3 decimals, $ values to 2 decimals, points to 2 decimals),
- * same CSV-quoting/escaping, same filename convention.
- */
-
+import { customKeys } from '@calculations/tradeLists.js';
 import type { EnrichedTrade } from '@calculations/tradeCalc.js';
 
 // ─── Types ───────────────────────────────────────────────────
@@ -16,9 +6,11 @@ import type { EnrichedTrade } from '@calculations/tradeCalc.js';
 export interface ExportOptions {
   /** 'all' or a specific account ID */
   accountId: string;
+  accounts?: { id: string; name: string }[];
+  lists?: Record<string, string[]>;
 }
 
-// ─── Column headers — copied verbatim ──────────────────────────
+// ─── Column headers — ──────────────────────────
 
 const EXPORT_HEADERS = [
   '#', 'Date', 'Symbol', 'Market', 'Direction', 'Size', 'Entry', 'SL', 'Target', 'Exit',
@@ -26,9 +18,18 @@ const EXPORT_HEADERS = [
   'Broker', 'Account', 'Duration', 'Commission', 'Notes',
 ];
 
-// ─── Row builder — copied verbatim ─────────────────────────────
+// ─── Row builder — ─────────────────────────────
 
-function buildRow(t: EnrichedTrade): (string | number)[] {
+const additional = {
+  'Account ID': 'accountId', 'Day/Swing': 'daySwing', 'Daily Setup': 'dailySetup',
+  Liquidity: 'liquidity', 'Intraday Setup': 'intraDaySetup', 'Intraday TF': 'intraDayTF',
+  'Link to Chart': 'linkToChart', 'Entry Time': 'entryTime', 'Exit Time': 'exitTime',
+  Rating: 'personalRating', 'Plan Followed': 'planFollowed', Emotions: 'emotions', Error: 'error',
+  'Be SL': 'beSL', 'Af SL': 'afSL', SL1: 'sl1', SL2: 'sl2', SL3: 'sl3',
+  TM1: 'tm1', TM2: 'tm2', TM3: 'tm3', TM4: 'tm4', TM5: 'tm5', TM6: 'tm6',
+} as const;
+
+function buildRow(t: EnrichedTrade, keys: string[], names: Map<string, string>): (string | number)[] {
   return [
     t._i, t.date ?? '', t.symbol ?? '', t.market ?? '', t.direction ?? '', t.positionSize ?? '',
     t.entryPrice ?? '', t.stopLoss ?? '', t.target ?? '', t.exitPrice ?? '',
@@ -38,22 +39,22 @@ function buildRow(t: EnrichedTrade): (string | number)[] {
     t._pts !== null ? t._pts.toFixed(2) : '',
     t._outcome, t.entrySetup ?? '', t.setupType ?? '', t.session ?? '',
     t.broker ?? '', t.account ?? '', t._dur ?? '', t.commission ?? '', t.notes ?? '',
+    ...Object.values(additional).map(field => t[field] ?? ''),
+    names.get(t.accountId ?? '') ?? '', t.listValues?.direction ?? t.direction ?? '',
+    t.legs?.length ? JSON.stringify(t.legs) : '',
+    ...keys.map(k => t.listValues?.[k] ?? ''),
   ];
 }
 
-// ─── CSV serialization — copied verbatim ───────────────────────
+// ─── CSV serialization — ───────────────────────
 
-/**
- * Build a CSV string for the given trades.
- * FORMULA: Header row + one row per trade, all fields double-quoted
- *          with internal quotes escaped as "" (RFC 4180).
- * SOURCE:  Migrated verbatim from the original app's exportCSV().
- */
-export function buildExportCSV(trades: EnrichedTrade[]): string {
-  const rows = trades.map(buildRow);
-  const lines = [EXPORT_HEADERS.join(',')].concat(
-    rows.map((r) => r.map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',')),
-  );
+export function buildExportCSV(trades: EnrichedTrade[], options: Partial<ExportOptions> = {}): string {
+  const keys = customKeys(options.lists ?? {}, trades);
+  const names = new Map(options.accounts?.map(a => [a.id, a.name]));
+  const quote = (v: string | number) => '"' + String(v).replace(/"/g, '""') + '"';
+  const headers = [...EXPORT_HEADERS, ...Object.keys(additional), 'Account Name', 'Direction Label',
+    'Scale Legs', ...keys.map(k => quote('Custom: ' + k.slice(7)))];
+  const lines = [headers.join(','), ...trades.map(t => buildRow(t, keys, names).map(quote).join(','))];
   return '\ufeff' + lines.join('\n');
 }
 
@@ -70,7 +71,7 @@ export function exportTradesAsCSV(trades: EnrichedTrade[], options: ExportOption
     ? trades
     : trades.filter((t) => t.accountId === options.accountId);
 
-  const csv = buildExportCSV(filtered);
+  const csv = buildExportCSV(filtered, options);
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');

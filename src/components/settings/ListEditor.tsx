@@ -20,12 +20,14 @@ import { COLORS as C } from '@constants/lists.js';
 import { Modal } from '@components/ui/Modal.js';
 import { FormField } from '@components/ui/FormField.js';
 import { Input } from '@components/ui/Input.js';
+import { assignSide, directionSide } from '@calculations/tradeLists.js';
 import type { ListsState } from '@hooks/useLists.js';
 
 // ─── Types ───────────────────────────────────────────────────
 
 export interface ListEditorProps {
   lists:      ListsState;
+  onSaveLists: (lists: ListsState) => void;
   onChange:   (key: string, items: string[]) => void; // = useLists().updateList
   onReset:    (key: string) => void;                   // = useLists().resetList
   onClose:    () => void;
@@ -33,16 +35,23 @@ export interface ListEditorProps {
 
 // ─── Component ───────────────────────────────────────────────
 
-export function ListEditor({ lists, onChange, onReset, onClose }: ListEditorProps) {
-  const listKeys = Object.keys(lists);
+export function ListEditor({ lists, onSaveLists, onChange, onReset, onClose }: ListEditorProps) {
+  const listKeys = Object.keys(lists).filter(k => !k.startsWith('_') && !k.startsWith('custom:'));
   const [selKey, setSelKey] = useState(listKeys[0] ?? '');
   const [newItem, setNewItem] = useState('');
 
+  const [side, setSide] = useState('');
+  const known = directionSide(lists, newItem.trim());
   const curList = lists[selKey] ?? [];
 
   function addItem() {
     if (!newItem.trim()) return;
-    onChange(selKey, [...curList, newItem.trim()]);
+    const name = newItem.trim();
+    if (selKey === 'Direction') {
+      if ((!known && !side) || curList.includes(name)) return;
+      onSaveLists(assignSide({ ...lists, Direction: [...curList, name] }, name, side));
+      setSide('');
+    } else onChange(selKey, [...curList, name]);
     setNewItem('');
   }
   function removeItem(idx: number) {
@@ -89,6 +98,11 @@ export function ListEditor({ lists, onChange, onReset, onClose }: ListEditorProp
                   onChange={(e) => editItem(idx, e.target.value)}
                   style={{ flex: 1, background: 'none', border: 'none', color: C.text, fontSize: 11, outline: 'none' }}
                 />
+                {selKey === 'Direction' && item.trim() && (directionSide(lists, item) ||
+                  <select aria-label={'Side for ' + item} value=""
+                    onChange={e => onSaveLists(assignSide(lists, item, e.target.value))}>
+                    <option value="">Choose side</option><option>Long</option><option>Short</option>
+                  </select>)}
                 <button onClick={() => moveUp(idx)} style={{ background: 'none', border: 'none', color: C.dim, fontSize: 12, cursor: 'pointer', padding: '0 3px' }}>▲</button>
                 <button onClick={() => moveDown(idx)} style={{ background: 'none', border: 'none', color: C.dim, fontSize: 12, cursor: 'pointer', padding: '0 3px' }}>▼</button>
                 <button onClick={() => removeItem(idx)} style={{ background: 'none', border: 'none', color: C.red, fontSize: 13, cursor: 'pointer', padding: '0 4px' }}>×</button>
@@ -98,7 +112,13 @@ export function ListEditor({ lists, onChange, onReset, onClose }: ListEditorProp
 
           <div style={{ display: 'flex', gap: 8 }}>
             <Input value={newItem} onChange={setNewItem} placeholder="Add new item..." style={{ flex: 1 }} />
-            <button onClick={addItem} style={{ background: C.teal, color: '#fff', border: 'none', borderRadius: 7, padding: '5px 14px', fontSize: 11, fontWeight: 700, cursor: 'pointer' }}>+Add</button>
+            {selKey === 'Direction' && (
+              <select aria-label="Calculation side" disabled={!!known} value={known || side}
+                onChange={e => setSide(e.target.value)}>
+                <option value="">Choose side</option><option>Long</option><option>Short</option>
+              </select>
+            )}
+            <button disabled={selKey === 'Direction' && ((!known && !side) || curList.includes(newItem.trim()))} onClick={addItem} style={{ background: C.teal, color: '#fff', border: 'none', borderRadius: 7, padding: '5px 14px', fontSize: 11, fontWeight: 700, cursor: 'pointer' }}>+Add</button>
           </div>
 
           <div style={{ display: 'flex', gap: 8, marginTop: 14, paddingTop: 14, borderTop: `1px solid ${C.border}` }}>

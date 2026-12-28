@@ -82,7 +82,7 @@ export default function App() {
     addTrade, updateTrade, deleteTrade, deleteAllTrades, importTrades,
     hydrated: tradesHydrated,
   } = useTrades(accounts);
-  const { lists, updateList, resetList, hydrated: listsHydrated } = useLists();
+  const { lists, saveLists, updateList, resetList, hydrated: listsHydrated } = useLists();
   const { settings, updateSettings, resetSettings, hydrated: settingsHydrated } = useSettings();
   const {
     accFilter, mktFilter, setAccFilter, setMktFilter, applyFilters,
@@ -290,6 +290,7 @@ export default function App() {
         <>
           {showImportWizard && (
             <ImportWizard
+              lists={lists}
               trades={trades}
               rawTrades={rawTrades}
               accounts={accounts}
@@ -341,6 +342,7 @@ export default function App() {
 
           {showListEditor && (
             <ListEditor
+              onSaveLists={saveLists}
               lists={lists}
               onChange={updateList}
               onReset={resetList}
@@ -354,6 +356,7 @@ export default function App() {
 
       {tab === 'raw' && (
         <RawPage
+          onSaveLists={saveLists}
           trades={trades}
           accounts={accounts}
           lists={lists}
@@ -371,7 +374,7 @@ export default function App() {
 
       {tab === 'calendar' && <CalendarPage trades={trades} />}
 
-      {tab === 'strategy' && <StrategyPage trades={trades} lists={lists} />}
+      {tab === 'strategy' && <StrategyPage accounts={accounts} trades={trades} lists={lists} />}
 
       {tab === 'insights' && <InsightsPage trades={trades} />}
 

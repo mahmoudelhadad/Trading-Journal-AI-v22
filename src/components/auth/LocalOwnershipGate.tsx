@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { openJournal, journalKey, type PendingJournal } from '@services/journalStorage.js';
 import { useAuth } from '@hooks/useAuth.js';
 import { COLORS as C } from '@constants/lists.js';
 import { Button } from '@components/ui/Button.js';
@@ -16,6 +17,8 @@ import { isStorageCutoverEnabled, isSyncEngineEnabled } from '@services/syncEngi
 
 type GateState =
   | { kind: 'loading' }
+  | { kind: 'journal'; scope: UserStorageScope }
+  | { kind: 'journal_block'; message: string }
   | { kind: 'safety_block'; message: string }
   | { kind: 'ownership'; inspection: OwnershipInspection };
 
@@ -29,9 +32,19 @@ function GatePanel({ children }: { children: React.ReactNode }) {
   );
 }
 
+function downloadRecovery(copy: unknown) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(copy)], { type: 'application/json' }));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = 'journal-recovery.json';
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
 function LocalOwnershipSession({ userId, children }: { userId: string; children: React.ReactNode }) {
   const [scope] = useState<UserStorageScope>(() => createUserStorageScope(userId, localStorage));
   const [state, setState] = useState<GateState>({ kind: 'loading' });
+  const [pending, setPending] = useState<PendingJournal>({});
   const [busy, setBusy] = useState(false);
 
   const inspect = useCallback(async () => {
@@ -49,7 +62,20 @@ function LocalOwnershipSession({ userId, children }: { userId: string; children:
       });
       return;
     }
-    setState({ kind: 'ownership', inspection: await inspectLegacyOwnership(userId, scope) });
+    const inspection = await inspectLegacyOwnership(userId, scope);
+    if (inspection.kind !== 'ready') {
+      setState({ kind: 'ownership', inspection });
+      return;
+    }
+    try {
+      if (!navigator.locks) throw new Error('Web Locks are required to protect journal writes.');
+      setState({ kind: 'journal', scope: await openJournal(scope, localStorage, undefined, setPending) });
+    } catch (error) {
+      const message = error instanceof Error && error.name === 'QuotaExceededError'
+        ? 'Not enough browser storage to create a verified journal copy. Free space without clearing site data.'
+        : error instanceof Error && error.name === 'Error' ? error.message : 'Could not verify the journal. Keep your site data intact.';
+      setState({ kind: 'journal_block', message });
+    }
   }, [scope, userId]);
 
   useEffect(() => {
@@ -65,10 +91,38 @@ function LocalOwnershipSession({ userId, children }: { userId: string; children:
     return <GatePanel><h2 style={{ marginTop: 0 }}>Local data safety block</h2><p>{state.message}</p></GatePanel>;
   }
 
-  const inspection = state.inspection;
-  if (inspection.kind === 'ready') {
-    return <UserStorageProvider scope={scope}>{children}</UserStorageProvider>;
+  if (state.kind === 'journal') return (
+    <UserStorageProvider scope={state.scope}>
+      {children}
+      {Object.keys(pending).length > 0 && (
+        <aside role="alert" style={{ position: 'fixed', bottom: 12, left: 12, zIndex: 500, maxWidth: 380,
+          background: C.card, border: '1px solid ' + C.red, color: C.text, padding: 12, borderRadius: 8 }}>
+          <p style={{ margin: '0 0 8px' }}>Unsaved journal changes. Download a recovery copy before reloading or closing this tab.</p>
+          <Button variant="secondary" size="sm" onClick={() => downloadRecovery({ pending })}>Download unsaved changes</Button>
+        </aside>
+      )}
+    </UserStorageProvider>
+  );
+  if (state.kind === 'journal_block') {
+    const download = () => {
+      const current = localStorage.getItem(journalKey(scope));
+      let journal = null;
+      try {
+        if (current && JSON.parse(current)?.owner === scope.userId) journal = current;
+      } catch {
+        // Never include unverified ownership in an account recovery download.
+      }
+      downloadRecovery({ previousTrades: scope.getRaw('fxj_v4_trades'),
+        previousLists: scope.getRaw('fxj_v4_lists'), journal });
+    };
+    return <GatePanel>
+      <h2>Journal protection</h2><p>{state.message}</p>
+      <p>The recovery file includes available records for this account. It is not a standard backup.</p>
+      <Button variant="secondary" size="sm" onClick={download}>Download recovery copy</Button>
+      <Button variant="primary" size="sm" onClick={() => window.location.reload()}>Retry</Button>
+    </GatePanel>;
   }
+  const inspection = state.inspection;
 
   const runClaim = async () => {
     setBusy(true);

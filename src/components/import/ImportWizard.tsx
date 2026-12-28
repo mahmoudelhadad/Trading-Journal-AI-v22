@@ -63,6 +63,7 @@ export interface ImportWizardProps {
   trades:      EnrichedTrade[]; // for export + existing-trade duplicate comparison
   rawTrades:   RawTrade[];      // existing trades, used for duplicate detection
   accounts:    Account[];
+  lists?: Record<string, string[]>;
   // RawTradeContent — freshly-converted CSV/Excel rows have no sync
   // identity yet (see convertRow(), services/importService.ts); it's
   // assigned by useTrades().importTrades() (Phase 5a decision 4).
@@ -75,7 +76,7 @@ type ImportSource = 'generic' | 'ninjatrader';
 
 // ─── Component ───────────────────────────────────────────────
 
-export function ImportWizard({ trades, rawTrades, accounts, onImport, onClose }: ImportWizardProps) {
+export function ImportWizard({ lists, trades, rawTrades, accounts, onImport, onClose }: ImportWizardProps) {
   const [importSource, setImportSource] = useState<ImportSource>('generic');
   const [status, setStatus] = useState<Status>('idle');
   const [feedback, setFeedback] = useState('');
@@ -273,7 +274,7 @@ export function ImportWizard({ trades, rawTrades, accounts, onImport, onClose }:
   }
 
   function handleExport(accountId: string) {
-    exportTradesAsCSV(trades, { accountId });
+    exportTradesAsCSV(trades, { accountId, accounts, lists });
   }
 
   const accOpts = [{ id: 'all', name: 'All Accounts' }, ...accounts];

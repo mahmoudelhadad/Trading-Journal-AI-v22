@@ -100,6 +100,7 @@ export interface RawTradeContent {
   tm6:            string;
   error:          string;
   notes:          string;
+  listValues?: Record<string, string>;
   legs?:             TradeLeg[];
   sourceInstrument?: string;
   sourcePlatform?:   string;

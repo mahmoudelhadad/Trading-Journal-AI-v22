@@ -1,32 +1,7 @@
-/**
- * components/trade/TradeForm.tsx
- *
- * Add / Edit trade modal.
- *
- * Migrated VERBATIM from the original TradeForm(props) function.
- * Every field, every section, every grid layout, and the save/cancel
- * workflow is preserved except for the Phase 32C validation boundary. The underlying primitives were
- * swapped for the Phase 3 UI atoms (Select, Input, FormField,
- * SectionHeader, Modal) — visual output is identical.
- *
- * Original workflow (preserved exactly):
- *   1. Modal opens with either an empty trade (createEmptyTrade) or
- *      the trade being edited (props.trade).
- *   2. Market toggle (Forex/Futures) resets the symbol field when
- *      switched — matches original sm() function exactly.
- *   3. All fields update local state via a generic setter — matches
- *      original s(k) curried setter exactly.
- *   4. "💾 Save Trade" validates current-domain invariants before onSave(t).
- *   5. "Cancel" or clicking the backdrop calls onClose().
- *
- * Backward compatibility: FULLY PRESERVED
- * - Same 39 fields, same order, same grid groupings
- * - Same section colors (blue/green/purple/teal/gold/blue)
- * - Same market-switch behavior (resets symbol)
- * - Same Account dropdown (native <select>, not the Select atom,
- *   because it lists account IDs with account.name as label —
- *   matches original inline <select> exactly)
- */
+import { TradeListEditor } from './TradeListEditor.js';
+import { assignSide, customKeys, directionSide, tradeLists } from '@calculations/tradeLists.js';
+// List edits and trade edits have separate save actions. A removed value remains
+// selectable on the trade that originally used it.
 
 import React, { useState, useCallback } from 'react';
 import { COLORS as C } from '@constants/lists.js';
@@ -66,6 +41,7 @@ export interface TradeFormProps {
   trade?:        RawTradeContent | null;
   accounts:      Account[];
   lists:         ListsState;
+  onSaveLists?: (lists: ListsState) => void;
   /** Default account ID to pre-select for new trades */
   defaultAccId:  string;
   onSave:        (trade: RawTradeContent) => void;
@@ -83,6 +59,7 @@ export function TradeForm({
   trade,
   accounts,
   lists,
+  onSaveLists,
   defaultAccId,
   onSave,
   onClose,
@@ -116,6 +93,10 @@ export function TradeForm({
     //   7. onSave(candidate)
     // Trades with no legs, and imported trades, keep the v1.2 path
     // unchanged: buildScaledTradeCandidate returns them untouched.
+    if (t.listValues?.direction && !t.direction) {
+      setSaveError('Choose Long or Short for this direction before saving.');
+      return;
+    }
     if (hasManualLegs(t)) {
       const legMessage = toManualSaveMessage(validateManualScaleLegs(t));
       if (legMessage) {
@@ -146,6 +127,45 @@ export function TradeForm({
   const setMarket = useCallback((market: string) => {
     setT((prev) => ({ ...prev, market, symbol: '' }));
   }, []);
+
+  const [editing, setEditing] = useState(false);
+  function dropdown(id: string) {
+    const config = tradeLists.find(([list]) => list === id);
+    const field = config?.[1];
+    const label = config?.[2] ?? id.slice(7);
+    const value = field === 'direction' ? t.listValues?.direction || t.direction
+      : field ? t[field] : t.listValues?.[id] ?? '';
+    if (lists._hidden?.includes(id) && !value && id !== 'Direction') return null;
+    const choices = (lists[id] ?? []).filter(Boolean);
+    const options = [...new Set([...choices, ...(value ? [value] : [])])];
+    if (id === 'Direction' && (lists._hidden?.includes(id) || !options.length)) {
+      if (!value && !t.entryPrice && !t.exitPrice && !t.stopLoss && !t.target && !t.positionSize && !scaled) return null;
+      options.push(...['Long', 'Short'].filter(v => !options.includes(v)));
+    }
+    function change(next: string) {
+      if (field && field !== 'direction') return setField(field)(next);
+      const listValues = { ...t.listValues };
+      const name = field ?? id;
+      if (next && !(field === 'direction' && (next === 'Long' || next === 'Short'))) listValues[name] = next;
+      else delete listValues[name];
+      const updated = { ...t, listValues };
+      if (field === 'direction') updated.direction = directionSide(lists, next);
+      setT(updated);
+    }
+    return (
+      <FormField key={id} label={label}>
+        <Select value={value} options={options} onChange={change} />
+        {id === 'Direction' && value && !t.direction && (
+          <Select value="" options={['Long', 'Short']} placeholder="Choose calculation side"
+            onChange={side => {
+              if (!side) return;
+              onSaveLists?.(assignSide(lists, value, side));
+              setField('direction')(side);
+            }} />
+        )}
+      </FormField>
+    );
+  }
 
   const symList = t.market === 'futures' ? FUT_SYMBOLS : FX_SYMBOLS;
   const mColor  = t.market === 'futures' ? C.orange : C.blue;
@@ -205,6 +225,12 @@ export function TradeForm({
             </div>
           </div>
 
+          {onSaveLists && !editing && (
+            <button onClick={() => setEditing(true)} style={{ marginLeft: 'auto', marginRight: 14, color: C.blue,
+              background: C.bg, border: '1px solid ' + C.blue, padding: '5px 12px', borderRadius: 6, cursor: 'pointer' }}>
+              Edit lists
+            </button>
+          )}
           <button
             onClick={onClose}
             style={{
@@ -221,7 +247,9 @@ export function TradeForm({
         </div>
 
         {/* ── Body: scrollable form ─────────────────────────── */}
-        <div style={{ padding: 14, maxHeight: '80vh', overflowY: 'auto' }}>
+        {editing && onSaveLists && <TradeListEditor lists={lists} cancel={() => setEditing(false)}
+          save={next => { onSaveLists(next); setEditing(false); }} />}
+        <div hidden={editing} style={{ padding: 14, maxHeight: '80vh', overflowY: 'auto' }}>
           <SectionHeader color={mColor} label="Trade Info" />
           <div style={g4}>
             <FormField label="Symbol">
@@ -247,50 +275,31 @@ export function TradeForm({
                 ))}
               </select>
             </FormField>
-            <FormField label="Account Type">
-              <Select value={t.account} onChange={setField('account')} options={lists.Account || []} />
-            </FormField>
+            {dropdown('Account')}
           </div>
 
           <div style={g4}>
-            <FormField label="Broker">
-              <Select value={t.broker} onChange={setField('broker')} options={lists.Broker || []} />
-            </FormField>
-            <FormField label="Session">
-              <Select value={t.session} onChange={setField('session')} options={lists.Session || []} />
-            </FormField>
-            <FormField label="Day/Swing">
-              <Select value={t.daySwing} onChange={setField('daySwing')} options={lists.DaySwing || []} />
-            </FormField>
-            <FormField label="Daily Setup">
-              <Select value={t.dailySetup} onChange={setField('dailySetup')} options={lists.DailySetup || []} />
-            </FormField>
+            {dropdown('Broker')}
+            {dropdown('Session')}
+            {dropdown('DaySwing')}
+            {dropdown('DailySetup')}
           </div>
 
           <div style={g4}>
-            <FormField label="Liquidity">
-              <Select value={t.liquidity} onChange={setField('liquidity')} options={lists.Liquidity || []} />
-            </FormField>
-            <FormField label="Entry Setup">
-              <Select value={t.entrySetup} onChange={setField('entrySetup')} options={lists.EntrySetup || []} />
-            </FormField>
-            <FormField label="IntraDay Setup">
-              <Select value={t.intraDaySetup} onChange={setField('intraDaySetup')} options={lists.IntraDaySetup || []} />
-            </FormField>
-            <FormField label="IntraDay TF">
-              <Select value={t.intraDayTF} onChange={setField('intraDayTF')} options={lists.IntraDayTF || []} />
-            </FormField>
+            {dropdown('Liquidity')}
+            {dropdown('EntrySetup')}
+            {dropdown('IntraDaySetup')}
+            {dropdown('IntraDayTF')}
           </div>
 
+          <div style={g4}>{customKeys(lists, [t]).map(dropdown)}</div>
           <FormField label="Link to Chart">
             <Input value={t.linkToChart} onChange={setField('linkToChart')} placeholder="https://..." />
           </FormField>
 
           <SectionHeader color={C.green} label="Position & Entry" />
           <div style={g4}>
-            <FormField label="Direction">
-              <Select value={t.direction} onChange={setField('direction')} options={lists.Direction || []} />
-            </FormField>
+            {dropdown('Direction')}
             <FormField label={t.market === 'futures' ? 'Contracts' : 'Lots'}>
               <Input
                 value={preview ? preview.positionSize : t.positionSize}
@@ -359,21 +368,13 @@ export function TradeForm({
             <FormField label="Commission ($)">
               <Input value={t.commission} onChange={setField('commission')} type="number" placeholder="0.00" />
             </FormField>
-            <FormField label="Setup Type">
-              <Select value={t.setupType} onChange={setField('setupType')} options={lists.SetupType || []} />
-            </FormField>
-            <FormField label="Rating">
-              <Select value={t.personalRating} onChange={setField('personalRating')} options={lists.Rating || []} />
-            </FormField>
-            <FormField label="Plan Followed">
-              <Select value={t.planFollowed} onChange={setField('planFollowed')} options={lists.PlanFollowed || []} />
-            </FormField>
+            {dropdown('SetupType')}
+            {dropdown('Rating')}
+            {dropdown('PlanFollowed')}
           </div>
 
           <div style={g2}>
-            <FormField label="Emotions">
-              <Select value={t.emotions} onChange={setField('emotions')} options={lists.Emotions || []} />
-            </FormField>
+            {dropdown('Emotions')}
             <FormField label="Notes">
               <Input value={t.notes} onChange={setField('notes')} placeholder="Notes..." />
             </FormField>

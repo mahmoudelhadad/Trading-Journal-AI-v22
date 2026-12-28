@@ -1,12 +1,10 @@
+import { customKeys, tradeLists } from '@calculations/tradeLists.js';
 /**
  * pages/Strategy.tsx
  *
  * Phase 11 — Strategy page.
  *
- * Migrated from the original single-file app's StrategyTab(props)
- * function, including its local PerfTable helper and its module-level
- * aggG()/byField() functions. Every layout value, threshold, color, and
- * formula is preserved exactly.
+ * Built-in and custom dropdowns share comparison groups and filter options.
  *
  * CENTRALIZATION (per your Phase 11 rules — avoid duplicate calculation
  * logic, keep business logic centralized):
@@ -36,8 +34,8 @@
  *     also page-local — it is a display concern (HH:MM formatting of
  *     an average minute-of-day), not a trading-performance metric, and
  *     has no reuse elsewhere in the app today.
- *   - SL Study (avg/max/min of sl1/sl2/sl3/beSL/afSL/_r) and Trade
- *     Management R comparison (avg/max of tm1-6) remain page-local:
+ *   - SL Study (total/avg/max/min of sl1/sl2/sl3/beSL/afSL/_r) and Trade
+ *     Management R comparison (total/avg/max of tm1-6) remain page-local:
  *     these are simple avg/max/min-over-a-named-field computations,
  *     genuinely specific to this page, not duplicated anywhere else in
  *     the codebase.
@@ -73,6 +71,7 @@ import type { ListsState } from '@hooks/useLists.js';
 export interface StrategyPageProps {
   trades: EnrichedTrade[];
   lists:  ListsState;
+  accounts?: { id: string; name: string }[];
 }
 
 interface KeyedSummary extends TradeSummary {
@@ -91,18 +90,6 @@ function entryMinutes(value: string | undefined): number | null {
 }
 
 const round2 = (value: number): number | null => finiteOrNull(Math.round(value * 100) / 100);
-
-// ─── byField helper — matches original byField() exactly ──────
-
-function byField(trades: EnrichedTrade[], field: keyof EnrichedTrade, list: string[]): KeyedSummary[] {
-  return list
-    .map((k) => {
-      const ts = trades.filter((t) => t[field] === k);
-      if (!ts.length) return null;
-      return { ...summarizeTrades(ts), key: k };
-    })
-    .filter((v): v is KeyedSummary => v !== null);
-}
 
 // ─── PerfTable — migrated verbatim from the original local component ──
 
@@ -144,41 +131,51 @@ function PerfTable({ title, color, rows }: PerfTableProps) {
 
 // ─── Multi-filter comparison field config — matches original exactly ──
 
-const FILTERABLE_FIELDS: Array<{ key: keyof EnrichedTrade; label: string; list: keyof ListsState }> = [
-  { key: 'entrySetup',    label: 'Entry Setup',    list: 'EntrySetup' },
-  { key: 'dailySetup',    label: 'Daily Setup',    list: 'DailySetup' },
-  { key: 'session',       label: 'Session',        list: 'Session' },
-  { key: 'direction',     label: 'Direction',      list: 'Direction' },
-  { key: 'setupType',     label: 'Setup Type',     list: 'SetupType' },
-  { key: 'daySwing',      label: 'Day/Swing',      list: 'DaySwing' },
-  { key: 'intraDaySetup', label: 'IntraDay Setup', list: 'IntraDaySetup' },
-  { key: 'broker',        label: 'Broker',         list: 'Broker' },
-  { key: 'account',       label: 'Account Type',   list: 'Account' },
-  { key: 'liquidity',     label: 'Liquidity',      list: 'Liquidity' },
-];
+function comparisonFields(trades: EnrichedTrade[], lists: ListsState, accounts: StrategyPageProps['accounts']) {
+  const names = new Map(accounts?.map(a => [a.id,
+    accounts.some(b => b.id !== a.id && b.name === a.name) ? a.name + ' (' + a.id + ')' : a.name]));
+  function group(key: string, label: string, values: string[], get: (t: EnrichedTrade) => string | undefined) {
+    const groups = new Map<string, EnrichedTrade[]>();
+    for (const trade of trades) {
+      const value = get(trade);
+      if (!value) continue;
+      if (!groups.has(value)) groups.set(value, []);
+      groups.get(value)?.push(trade);
+    }
+    const options = [...new Set([...values, ...groups.keys()])].filter(Boolean);
+    const rows = options.flatMap(value => {
+      const matches = groups.get(value);
+      return matches ? [{ ...summarizeTrades(matches), key: value }] : [];
+    });
+    return { key, label, options, rows, groups };
+  }
+  return [
+    ...tradeLists.map(([id, field, label]) => group(field, label, lists[id] ?? [],
+      t => field === 'direction' ? t.listValues?.direction || t.direction : t[field])),
+    group('symbol', 'Symbol', [], t => t.symbol),
+    group('market', 'Market', ['forex', 'futures'], t => t.market),
+    group('accountId', 'Account', [], t => t.accountId && (names.get(t.accountId) ?? t.accountId)),
+    ...customKeys(lists, trades).map(id => group(id, id.slice(7), lists[id] ?? [], t => t.listValues?.[id])),
+  ];
+}
 
 // ─── Component ───────────────────────────────────────────────
 
-export function StrategyPage({ trades, lists }: StrategyPageProps) {
+export function StrategyPage({ trades, lists, accounts }: StrategyPageProps) {
   const { core } = useAdvancedAnalytics(trades, 0); // startingCapital=0: drawdown/recoveryFactor unused on this page
 
-  const [field1, setField1] = useState<keyof EnrichedTrade>('entrySetup');
+  const [field1, setField1] = useState('entrySetup');
   const [val1, setVal1] = useState('');
-  const [field2, setField2] = useState<keyof EnrichedTrade>('dailySetup');
+  const [field2, setField2] = useState('dailySetup');
   const [val2, setVal2] = useState('');
 
-  const getFieldList = (fieldKey: keyof EnrichedTrade): string[] => {
-    const cfg = FILTERABLE_FIELDS.find((f) => f.key === fieldKey);
-    return cfg ? (lists[cfg.list] ?? []) : [];
-  };
-
-  const f1Trades = useMemo(() => (val1 ? trades.filter((t) => t[field1] === val1) : []), [trades, field1, val1]);
-  const f2Trades = useMemo(() => (val2 ? trades.filter((t) => t[field2] === val2) : []), [trades, field2, val2]);
-  const combinedTrades = useMemo(() => {
-    if (!val1 && !val2) return [];
-    if (val1 && val2) return trades.filter((t) => t[field1] === val1 && t[field2] === val2);
-    return val1 ? f1Trades : f2Trades;
-  }, [trades, field1, val1, field2, val2, f1Trades, f2Trades]);
+  const fields = useMemo(() => comparisonFields(trades, lists, accounts), [trades, lists, accounts]);
+  const first = fields.find(f => f.key === field1);
+  const second = fields.find(f => f.key === field2);
+  const f1Trades = first?.groups.get(val1) ?? [];
+  const f2Trades = second?.groups.get(val2) ?? [];
+  const intersection = new Set(f2Trades);
+  const combinedTrades = f1Trades.filter(t => intersection.has(t));
 
   const durMins = trades.map((t) => t._durMins).filter(isFiniteNumber);
   const totalMins = sumFinite(durMins);
@@ -209,10 +206,7 @@ export function StrategyPage({ trades, lists }: StrategyPageProps) {
     { name: 'After 9:30',  trades: a9a.n, wr: a9a.wr !== null ? round2(a9a.wr * 100) : null, totalR: a9a.totalR === null ? null : round2(a9a.totalR), avgR: a9a.avgR === null ? null : round2(a9a.avgR), green: a9a.green, red: a9a.red },
   ];
 
-  const byEntry  = useMemo(() => byField(trades, 'entrySetup',  lists.EntrySetup  ?? []), [trades, lists]);
-  const byDaily  = useMemo(() => byField(trades, 'dailySetup',  lists.DailySetup  ?? []), [trades, lists]);
-  const byST     = useMemo(() => byField(trades, 'setupType',   lists.SetupType   ?? []), [trades, lists]);
-  const bySess   = useMemo(() => byField(trades, 'session',     lists.Session     ?? []), [trades, lists]);
+  const byEntry = fields.find(f => f.key === 'entrySetup')?.rows ?? [];
 
   const byDay = useMemo(() => {
     return DAY_NAMES.map((d) => {
@@ -235,8 +229,8 @@ export function StrategyPage({ trades, lists }: StrategyPageProps) {
       if (!vals.length) return null;
       const total = sumFinite(vals);
       const avg = total === null ? null : finiteOrNull(total / vals.length);
-      return { l, n: vals.length, avg: avg === null ? null : round2(avg), max: round2(Math.max(...vals)), min: round2(Math.min(...vals)) };
-    }).filter((v): v is { l: string; n: number; avg: number | null; max: number | null; min: number | null } => v !== null);
+      return { l, n: vals.length, total: total === null ? null : round2(total), avg: avg === null ? null : round2(avg), max: round2(Math.max(...vals)), min: round2(Math.min(...vals)) };
+    }).filter((v): v is { l: string; n: number; total: number | null; avg: number | null; max: number | null; min: number | null } => v !== null);
   }, [trades]);
 
   const tmStudy = useMemo(() => {
@@ -246,8 +240,8 @@ export function StrategyPage({ trades, lists }: StrategyPageProps) {
       if (!vals.length) return null;
       const total = sumFinite(vals);
       const avg = total === null ? null : finiteOrNull(total / vals.length);
-      return { l: `TM ${i + 1}`, n: vals.length, avg: avg === null ? null : round2(avg), max: round2(Math.max(...vals)) };
-    }).filter((v): v is { l: string; n: number; avg: number | null; max: number | null } => v !== null);
+      return { l: `TM ${i + 1}`, n: vals.length, total: total === null ? null : round2(total), avg: avg === null ? null : round2(avg), max: round2(Math.max(...vals)) };
+    }).filter((v): v is { l: string; n: number; total: number | null; avg: number | null; max: number | null } => v !== null);
   }, [trades]);
 
   const noData = <EmptyState message="Not enough data" padding={16} fontSize={11} />;
@@ -264,13 +258,11 @@ export function StrategyPage({ trades, lists }: StrategyPageProps) {
         <StatBox label="Avg Entry Time" value={avgEntryStr} color={C.gold} />
       </div>
 
-      <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', marginBottom: 14 }}>
-        <PerfTable title="By Entry Setup" color={C.green} rows={byEntry} />
-        <PerfTable title="By Daily Setup" color={C.blue} rows={byDaily} />
-      </div>
-      <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', marginBottom: 14 }}>
-        <PerfTable title="By Session" color={C.teal} rows={bySess} />
-        <PerfTable title="By Setup Type" color={C.gold} rows={byST} />
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 380px), 1fr))', gap: 12, marginBottom: 14 }}>
+        {fields.map((f, i) => (
+          <PerfTable key={f.key} title={'By ' + f.label}
+            color={[C.green, C.blue, C.teal, C.gold][i % 4]} rows={f.rows} />
+        ))}
       </div>
 
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 14, marginBottom: 14 }}>
@@ -311,16 +303,17 @@ export function StrategyPage({ trades, lists }: StrategyPageProps) {
 
       <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', marginBottom: 14 }}>
         <div style={{ background: C.card, borderRadius: 10, border: `1px solid ${C.border}`, padding: 14, flex: 1, minWidth: 260 }}>
-          <div style={{ ...sectionTitle, color: C.gold }}>SL Study — Avg R Comparison</div>
+          <div style={{ ...sectionTitle, color: C.gold }}>SL Study — R Comparison</div>
           <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-            <thead><tr><TableHeader>SL</TableHeader><TableHeader>n</TableHeader><TableHeader>Avg R</TableHeader><TableHeader>Max</TableHeader><TableHeader>Min</TableHeader></tr></thead>
+            <thead><tr><TableHeader>SL</TableHeader><TableHeader>n</TableHeader><TableHeader>Total R</TableHeader><TableHeader>Avg R</TableHeader><TableHeader>Max</TableHeader><TableHeader>Min</TableHeader></tr></thead>
             <tbody>
               {slStudy.length === 0 ? (
-                <tr><td colSpan={5} style={{ textAlign: 'center', padding: 12, color: C.dim, fontSize: 11 }}>No data yet</td></tr>
+                <tr><td colSpan={6} style={{ textAlign: 'center', padding: 12, color: C.dim, fontSize: 11 }}>No data yet</td></tr>
               ) : slStudy.map((r, i) => (
                 <tr key={i} style={{ background: i % 2 === 0 ? C.row : C.rowAlt }}>
                   <TableCell style={{ fontWeight: 700 }}>{r.l}</TableCell>
                   <TableCell>{r.n}</TableCell>
+                  <TableCell style={{ color: r.total === null ? C.dim : r.total >= 0 ? C.green : C.red }}>{r.total ?? '\u2014'}</TableCell>
                   <TableCell style={{ color: r.avg === null ? C.dim : r.avg >= 0 ? C.green : C.red, fontWeight: 700 }}>{r.avg ?? '—'}</TableCell>
                   <TableCell style={{ color: r.max === null ? C.dim : C.green }}>{r.max ?? '—'}</TableCell>
                   <TableCell style={{ color: r.min === null ? C.dim : C.red }}>{r.min ?? '—'}</TableCell>
@@ -333,14 +326,15 @@ export function StrategyPage({ trades, lists }: StrategyPageProps) {
         <div style={{ background: C.card, borderRadius: 10, border: `1px solid ${C.border}`, padding: 14, flex: 1, minWidth: 260 }}>
           <div style={{ ...sectionTitle, color: C.blue }}>Trade Management R Comparison</div>
           <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-            <thead><tr><TableHeader>TM</TableHeader><TableHeader>n</TableHeader><TableHeader>Avg R</TableHeader><TableHeader>Max R</TableHeader></tr></thead>
+            <thead><tr><TableHeader>TM</TableHeader><TableHeader>n</TableHeader><TableHeader>Total R</TableHeader><TableHeader>Avg R</TableHeader><TableHeader>Max R</TableHeader></tr></thead>
             <tbody>
               {tmStudy.length === 0 ? (
-                <tr><td colSpan={4} style={{ textAlign: 'center', padding: 12, color: C.dim, fontSize: 11 }}>No data yet</td></tr>
+                <tr><td colSpan={5} style={{ textAlign: 'center', padding: 12, color: C.dim, fontSize: 11 }}>No data yet</td></tr>
               ) : tmStudy.map((r, i) => (
                 <tr key={i} style={{ background: i % 2 === 0 ? C.row : C.rowAlt }}>
                   <TableCell style={{ fontWeight: 700 }}>{r.l}</TableCell>
                   <TableCell>{r.n}</TableCell>
+                  <TableCell style={{ color: r.total === null ? C.dim : r.total >= 0 ? C.green : C.red }}>{r.total ?? '\u2014'}</TableCell>
                   <TableCell style={{ color: r.avg === null ? C.dim : r.avg >= 0 ? C.green : C.red, fontWeight: 700 }}>{r.avg ?? '—'}</TableCell>
                   <TableCell style={{ color: r.max === null ? C.dim : C.green }}>{r.max ?? '—'}</TableCell>
                 </tr>
@@ -355,28 +349,28 @@ export function StrategyPage({ trades, lists }: StrategyPageProps) {
         <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 1fr', gap: 8, marginBottom: 12 }}>
           <div>
             <div style={{ color: C.dim, fontSize: 9, marginBottom: 2, textTransform: 'uppercase' }}>Filter 1 — Field</div>
-            <select value={field1 as string} onChange={(e) => { setField1(e.target.value as keyof EnrichedTrade); setVal1(''); }} style={{ width: '100%', background: C.bg, color: C.text, border: `1px solid ${C.border}`, borderRadius: 6, padding: '5px 8px', fontSize: 11 }}>
-              {FILTERABLE_FIELDS.map((f) => <option key={f.key as string} value={f.key as string}>{f.label}</option>)}
+            <select value={field1 as string} onChange={(e) => { setField1(e.target.value); setVal1(''); }} style={{ width: '100%', background: C.bg, color: C.text, border: `1px solid ${C.border}`, borderRadius: 6, padding: '5px 8px', fontSize: 11 }}>
+              {fields.map((f) => <option key={f.key as string} value={f.key as string}>{f.label}</option>)}
             </select>
           </div>
           <div>
             <div style={{ color: C.dim, fontSize: 9, marginBottom: 2, textTransform: 'uppercase' }}>Filter 1 — Value</div>
             <select value={val1} onChange={(e) => setVal1(e.target.value)} style={{ width: '100%', background: C.bg, color: C.text, border: `1px solid ${C.border}`, borderRadius: 6, padding: '5px 8px', fontSize: 11 }}>
               <option value="">Any</option>
-              {getFieldList(field1).map((v) => <option key={v} value={v}>{v}</option>)}
+              {(first?.options ?? []).map((v) => <option key={v} value={v}>{v}</option>)}
             </select>
           </div>
           <div>
             <div style={{ color: C.dim, fontSize: 9, marginBottom: 2, textTransform: 'uppercase' }}>Filter 2 — Field</div>
-            <select value={field2 as string} onChange={(e) => { setField2(e.target.value as keyof EnrichedTrade); setVal2(''); }} style={{ width: '100%', background: C.bg, color: C.text, border: `1px solid ${C.border}`, borderRadius: 6, padding: '5px 8px', fontSize: 11 }}>
-              {FILTERABLE_FIELDS.map((f) => <option key={f.key as string} value={f.key as string}>{f.label}</option>)}
+            <select value={field2 as string} onChange={(e) => { setField2(e.target.value); setVal2(''); }} style={{ width: '100%', background: C.bg, color: C.text, border: `1px solid ${C.border}`, borderRadius: 6, padding: '5px 8px', fontSize: 11 }}>
+              {fields.map((f) => <option key={f.key as string} value={f.key as string}>{f.label}</option>)}
             </select>
           </div>
           <div>
             <div style={{ color: C.dim, fontSize: 9, marginBottom: 2, textTransform: 'uppercase' }}>Filter 2 — Value</div>
             <select value={val2} onChange={(e) => setVal2(e.target.value)} style={{ width: '100%', background: C.bg, color: C.text, border: `1px solid ${C.border}`, borderRadius: 6, padding: '5px 8px', fontSize: 11 }}>
               <option value="">Any</option>
-              {getFieldList(field2).map((v) => <option key={v} value={v}>{v}</option>)}
+              {(second?.options ?? []).map((v) => <option key={v} value={v}>{v}</option>)}
             </select>
           </div>
         </div>
@@ -384,8 +378,8 @@ export function StrategyPage({ trades, lists }: StrategyPageProps) {
         {(val1 || val2) ? (
           <div>
             <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 8 }}>
-              {val1 && <StatBox label={`${String(field1)} = ${val1}`} value={`${f1Trades.length} trades`} color={C.blue} />}
-              {val2 && <StatBox label={`${String(field2)} = ${val2}`} value={`${f2Trades.length} trades`} color={C.orange} />}
+              {val1 && <StatBox label={`${first?.label} = ${val1}`} value={`${f1Trades.length} trades`} color={C.blue} />}
+              {val2 && <StatBox label={`${second?.label} = ${val2}`} value={`${f2Trades.length} trades`} color={C.orange} />}
               {val1 && val2 && <StatBox label="Both combined" value={`${combinedTrades.length} trades`} color={C.purple} />}
             </div>
             <div style={{ overflowX: 'auto' }}>
@@ -395,8 +389,8 @@ export function StrategyPage({ trades, lists }: StrategyPageProps) {
                 </thead>
                 <tbody>
                   {[
-                    val1 ? { label: `${String(field1)}=${val1}`, data: summarizeTrades(f1Trades) } : null,
-                    val2 ? { label: `${String(field2)}=${val2}`, data: summarizeTrades(f2Trades) } : null,
+                    val1 ? { label: `${first?.label}=${val1}`, data: summarizeTrades(f1Trades) } : null,
+                    val2 ? { label: `${second?.label}=${val2}`, data: summarizeTrades(f2Trades) } : null,
                     val1 && val2 ? { label: 'Both ∩', data: summarizeTrades(combinedTrades) } : null,
                     { label: 'All Trades', data: summarizeTrades(trades) },
                   ].filter((v): v is { label: string; data: TradeSummary } => v !== null).map((item, i) => {

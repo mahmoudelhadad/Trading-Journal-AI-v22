@@ -125,6 +125,7 @@ const TRADE_FIELD_MAP = {
   notes:          'notes',
   beSL: EXTRA, afSL: EXTRA, sl1: EXTRA, sl2: EXTRA, sl3: EXTRA,
   tm1: EXTRA, tm2: EXTRA, tm3: EXTRA, tm4: EXTRA, tm5: EXTRA, tm6: EXTRA,
+  listValues: EXTRA_JSON,
   legs: EXTRA_JSON,
   sourceInstrument: EXTRA,
   sourcePlatform: EXTRA,
@@ -203,7 +204,9 @@ export function tradeRowToContent(row: Record<string, unknown>): Record<string, 
     if (column === EXTRA_JSON) {
       if (Object.prototype.hasOwnProperty.call(extra, field) && typeof extra[field] === 'string') {
         try {
-          content[field] = JSON.parse(extra[field]);
+          const parsed = JSON.parse(extra[field]);
+          if (field !== 'listValues' || (parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+            && Object.values(parsed).every((v) => typeof v === 'string'))) content[field] = parsed;
         } catch {
           // Malformed JSON is omitted so it cannot corrupt the local content shape.
         }

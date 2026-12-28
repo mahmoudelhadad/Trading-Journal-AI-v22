@@ -56,6 +56,7 @@ export interface RawPageProps {
   trades:        EnrichedTrade[];
   accounts:      Account[];
   lists:         ListsState;
+  onSaveLists?: (lists: ListsState) => void;
   /** Default account ID for new trades — matches original defaultAccId logic */
   defaultAccId:  string;
 
@@ -113,6 +114,7 @@ export function RawPage({
   trades,
   accounts,
   lists,
+  onSaveLists,
   defaultAccId,
   addTrade,
   updateTrade,
@@ -246,6 +248,7 @@ export function RawPage({
 
       {showForm && (
         <TradeForm
+          onSaveLists={onSaveLists}
           trade={editingTrade as RawTradeContent | null}
           accounts={accounts}
           lists={lists}

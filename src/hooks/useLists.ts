@@ -69,6 +69,7 @@ export interface UseListsReturn {
    * @param key  - List name, e.g. 'Session', 'EntrySetup'
    * @param items - New ordered array of string values
    */
+  saveLists: (lists: ListsState) => void;
   updateList: (key: string, items: string[]) => void;
   /**
    * Reset one list back to its DEFAULT_LISTS value.
@@ -108,6 +109,10 @@ const mergeLists = (saved: Partial<ListsState> | null): ListsState => {
     const key = k as keyof typeof DEFAULT_LISTS;
     merged[k] = (saved && saved[k]) || DEFAULT_LISTS[key];
   });
+  for (const [key, values] of Object.entries(saved ?? {})) {
+    if ((key.startsWith('custom:') || ['_hidden', '_long', '_short'].includes(key))
+      && Array.isArray(values) && values.every(v => typeof v === 'string')) merged[key] = values;
+  }
   return merged;
 };
 
@@ -169,6 +174,10 @@ export function useLists(): UseListsReturn {
   }, [database, record, hydrated, loadFailed]);
 
   const lists = record.data;
+  const saveLists = useCallback((data: ListsState) => {
+    setRecord(r => ({ ...refreshForLocalWrite(r), data }));
+    notifyLocalMutation('lists');
+  }, []);
 
   /**
    * Replace items for one list key.
@@ -214,5 +223,5 @@ export function useLists(): UseListsReturn {
     notifyLocalMutation('lists');
   }, []);
 
-  return { lists, updateList, resetList, resetAllLists, hydrated };
+  return { lists, saveLists, updateList, resetList, resetAllLists, hydrated };
 }

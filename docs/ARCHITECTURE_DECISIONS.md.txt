@@ -3950,3 +3950,35 @@ and Git/release closure.
   ownership changes through a separate high-risk architecture decision.
 - Artifact reproducibility is independently designed and proven at the
   artifact-byte level.
+
+---
+
+# AD-029
+
+## Isolated local trade and dropdown storage
+
+After authenticated ownership checks, open the user journal under an exclusive
+Web Lock named for its v2 LocalStorage key. Keep the existing scoped trade
+and list keys intact. Verify the old bytes across migration, stamp missing
+metadata on the copy, and read back the complete v2 record before activation.
+An activation marker prevents silent fallback when the journal alone is missing.
+Accounts, Replay, settings, and recovery points retain their existing keys.
+
+The scoped resolver reads and writes the active journal. Each write compares
+the captured record with durable bytes under the lock, updates one section in
+a single replacement, and verifies readback. The previous generation's digest
+detects writes from older builds across launches. Reject divergent generations,
+unknown versions and mismatched owners. Do not merge them automatically.
+Preserve failed changes in memory for recovery download while the tab is open.
+The recovery file is intended for manual reconciliation, outside normal restore.
+
+## Limits and rollback
+
+The copy requires additional browser quota. A cleared browser profile can
+lose both generations. Web Locks coordinate cooperating same-origin clients
+only. No cross-device synchronization or atomic multi-section restore is
+implied. An older build sees its old data only. Before rollback, close old
+tabs, retain an external full JSON backup of the latest journal and reconcile
+post-migration edits separately. Never remove the new journal or marker as a
+downgrade procedure. Keep automatic cloud synchronization disabled until a
+separate compatible server write boundary exists.

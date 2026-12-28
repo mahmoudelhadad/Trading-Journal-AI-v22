@@ -1,3 +1,14 @@
+# Unreleased journal changes
+
+- An isolated per-user journal protects saved trades and dropdown lists from older tabs.
+- Settings and New Trade share explicit calculation sides for direction labels.
+
+- New Trade supports saved dropdown lists, custom options and direction labels.
+- Strategy compares built-in and custom selections, including retired values.
+  SL Study and Trade Management show Total R between N and Avg R.
+- CSV retains the original 23 columns first and includes 27 additional fields
+  plus a column per custom list. Scale legs use JSON in one cell.
+
 # v1.11.0 — Replay Conditional Orders, Protective Automation & Advanced Chart Controls
 
 Package semantic version: **1.11.0**.

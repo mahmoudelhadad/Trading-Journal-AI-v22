@@ -104,7 +104,39 @@ export function buildSyncEngineDependencies(database: ScopedLocalDatabase, userI
       },
     };
     reconciliationStores[table] = localStores[table].reconciliationStore;
-    tier2AdmissionStores[table] = localStores[table].tier2AdmissionStore;
+    tier2AdmissionStores[table] = {
+      ...localStores[table].tier2AdmissionStore,
+      async checkFirstUpload() {
+        // Scan before the first upsert so another device's records are never
+        // overwritten just because this browser has no cursor yet.
+        const pending = await localStores[table].pushStore.getPendingRecords();
+        const keyOf = (content: Record<string, unknown>) =>
+          table === 'accounts' ? String(content.id) : table === 'trades' ? String(content._tid) : table;
+        const keys = new Set(pending.map(row => keyOf(row.content)));
+        const ids = new Set(pending.map(row => row.syncId));
+        let cursor: { id: string | null; updatedAt: string | null } = { id: null, updatedAt: null };
+        const key = table + ' download';
+        for (;;) {
+          const result = await transports[table].pullTransport.fetchPage(cursor, 300);
+          if (result.kind === 'failure') {
+            errors.set(key, result.error);
+            return 'retry';
+          }
+          const { rows, isLastPage } = result.page;
+          if (rows.some(row => ids.has(row.id) || keys.has(keyOf(row.content)))) return 'conflict';
+          if (isLastPage) {
+            errors.delete(key);
+            return 'safe';
+          }
+          const last = rows[rows.length - 1];
+          if (!last || (last.id === cursor.id && last.updatedAt === cursor.updatedAt)) {
+            errors.set(key, 'Cloud pagination stalled');
+            return 'retry';
+          }
+          cursor = { id: last.id, updatedAt: last.updatedAt };
+        }
+      },
+    };
   }
 
   return { tables, reconciliationStores, tier2AdmissionStores };

@@ -360,7 +360,7 @@ export function startSyncEngine(deps: SyncEngineDependencies): void {
   // §6.3 "Periodic timer" trigger — see design decisions 1 and 3.
   periodicTimerId = setInterval(() => {
     if (isLikelyOnline()) scheduler?.requestCycle();
-  }, config.periodicSyncIntervalMs);
+  }, deps.tier2AdmissionStores.trades.checkFirstUpload ? 30_000 : config.periodicSyncIntervalMs);
 
   // §6.3 "Tab regains visibility" trigger.
   if (typeof document !== 'undefined') {
@@ -374,7 +374,7 @@ export function startSyncEngine(deps: SyncEngineDependencies): void {
   // §6.3 "dirty data available ping from a follower" half of the
   // immediate-push trigger — see notifyLocalMutation for the other half.
   unsubscribeDirtyPing = onDirtyPing((table) => {
-    if (table) scheduler?.requestImmediatePush(table as SyncTableName);
+    if (table) scheduler?.requestCycle();
   });
 }
 
@@ -390,7 +390,7 @@ export function startSyncEngine(deps: SyncEngineDependencies): void {
 export function notifyLocalMutation(table: SyncTableName): void {
   if (!scheduler) return;
   if (isLeader()) {
-    scheduler.requestImmediatePush(table);
+    scheduler.requestCycle();
   } else {
     broadcastDirtyPing(table);
   }

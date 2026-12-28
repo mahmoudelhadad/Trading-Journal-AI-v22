@@ -94,6 +94,7 @@ import {
 import { getSyncConfig } from '@sync/config.js';
 
 export interface SyncEngineDependencies {
+  listenForChanges?: (wake: () => void) => () => void;
   tables: TableSyncDependencyMap;
   reconciliationStores: Record<SyncTableName, ReconciliationStore>;
   tier2AdmissionStores: Record<SyncTableName, Tier2AdmissionStore>;
@@ -102,6 +103,7 @@ export interface SyncEngineDependencies {
   broadcastChannelProvider?: BroadcastChannelProvider;
 }
 
+let unsubscribeRealtime: (() => void) | undefined;
 let started = false;
 let scheduler: SchedulerCore | null = null;
 let engineDeps: SyncEngineDependencies | null = null;
@@ -348,7 +350,11 @@ export function startSyncEngine(deps: SyncEngineDependencies): void {
     // decision 1), so becoming leader and requesting a cycle here
     // satisfies both halves of this trigger together.
     onBecameLeader: () => {
+      if (engineDeps !== deps || !isLeader()) return;
       scheduler?.requestCycle();
+      unsubscribeRealtime ??= deps.listenForChanges?.(() => {
+        if (engineDeps === deps && isLeader() && isLikelyOnline()) scheduler?.requestCycle();
+      });
     },
   });
 
@@ -413,6 +419,8 @@ export function getScheduler(): SchedulerCore | null {
 export function stopSyncEngine(): void {
   if (!started) return;
 
+  unsubscribeRealtime?.();
+  unsubscribeRealtime = undefined;
   stopOnlineMonitor();
   // Phase 6g: tears down the shared coordination layer (which owns the
   // `coordinatorStop()` call and the registered leader callbacks) rather

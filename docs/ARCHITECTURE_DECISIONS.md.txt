@@ -3997,3 +3997,16 @@ Custom text in Rating or Plan Followed is stored in extra when the typed
 column cannot represent it. Existing numeric and Yes/No values retain
 their normal representation. Cloud sync covers trades, accounts, lists
 and settings. Retain external JSON backups for additional journal sections.
+
+# AD-030
+
+Local trial only. Realtime wakes the existing journal scheduler. Frozen files
+are this record, src/services/syncEngineSetup.ts, src/sync/syncEngine.ts and
+src/services/journalSync.test.ts. Only the elected tab subscribes. Scope each
+INSERT and UPDATE to the signed-in owner and four existing sync tables. Soft
+deletes are updates. Ignore event content, coalesce bursts, pull on rejoin,
+cancel on teardown. Keep periodic and online reconciliation for missed events.
+No changes to persistence, identity, conflicts, auth, permissions, publication,
+dependencies or Replay. Rollback removes the listener and retains polling.
+No exactly-once or offline latency guarantee. Production activation requires
+separate authorization, RLS review and cross-device acceptance.

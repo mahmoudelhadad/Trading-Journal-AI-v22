@@ -15,6 +15,7 @@
  * pieces together.
  */
 
+import { supabase } from './supabaseClient.js';
 import { createAllLocalStores } from './syncStores.js';
 import type { ScopedLocalDatabase } from './localDatabase.js';
 import { createAllTransports } from './syncTransport.js';
@@ -139,7 +140,44 @@ export function buildSyncEngineDependencies(database: ScopedLocalDatabase, userI
     };
   }
 
-  return { tables, reconciliationStores, tier2AdmissionStores };
+  function listenForChanges(wake: () => void) {
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let channel: ReturnType<typeof supabase.channel> | undefined;
+    // Notifications never apply row data. Limit bursts without postponing
+    // the first pull indefinitely on busy accounts.
+    const hint = () => {
+      if (!active || timer !== undefined) return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (active) wake();
+      }, 100);
+    };
+    const close = () => {
+      if (!active) return;
+      active = false;
+      clearTimeout(timer);
+      if (channel) void supabase.removeChannel(channel).catch(() => {});
+    };
+    try {
+      channel = supabase.channel('journal-' + crypto.randomUUID());
+      for (const table of SYNC_TABLE_ORDER) {
+        const scope = { schema: 'public', table, filter: 'user_id=eq.' + userId };
+        channel.on('postgres_changes', { ...scope, event: 'INSERT' }, hint);
+        // Includes soft deletion. No unfiltered DELETE subscription.
+        channel.on('postgres_changes', { ...scope, event: 'UPDATE' }, hint);
+      }
+      channel.subscribe(status => {
+        if (status === 'SUBSCRIBED') hint();
+      });
+    } catch {
+      // Polling and online recovery remain independent of WebSockets.
+      close();
+    }
+    return close;
+  }
+
+  return { tables, reconciliationStores, tier2AdmissionStores, listenForChanges };
 }
 
 /**

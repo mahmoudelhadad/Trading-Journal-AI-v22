@@ -9,9 +9,11 @@ import { createEmptyTrade } from '@apptypes/trade.js';
 import { buildSyncEngineDependencies } from './syncEngineSetup.js';
 
 const owner = 'a1234567-89ab-4cde-8fab-0123456789ab';
+const rt = vi.hoisted(() => ({ channel: vi.fn(), removeChannel: vi.fn() }));
 const rows = new Map<string, Record<string, unknown>[]>();
 vi.mock('./supabaseClient.js', () => ({
   supabase: {
+    ...rt,
     auth: { getUser: async () => ({ data: { user: { id: owner } }, error: null }) },
     from(table: string) {
       const store = rows.get(table) ?? [];
@@ -144,4 +146,51 @@ it('does not resend a successful upload when another tab appends during acknowle
   await leader.requestCycle();
   expect(rows.get('trades')?.map(row => row.tid)).toEqual([10,11]);
   expect((await writer.db.loadTrades()).map(t => t.syncStatus)).toEqual(['synced','synced']);
+});
+
+it('uses scoped realtime hints, coalesces bursts and catches up after reconnect without trusting payloads', async () => {
+  const { db } = await device();
+  const deps = buildSyncEngineDependencies(db, owner);
+  const wake = vi.fn();
+  const handlers: Array<{ table: string; event: string; filter: string; fire: () => void }> = [];
+  let status!: (state: string) => void;
+  const channel = {
+    on(_: string, options: Omit<typeof handlers[number], 'fire'>, fire: () => void) {
+      handlers.push({ ...options, fire });
+      return this;
+    },
+    subscribe(fn: typeof status) { status = fn; return this; },
+  };
+  rt.channel.mockReturnValue(channel);
+  rt.removeChannel.mockResolvedValue('ok');
+  vi.useFakeTimers();
+  try {
+    const close = deps.listenForChanges!(wake);
+    expect(handlers.map(h => h.table + h.event).sort()).toEqual(
+      ['accounts', 'lists', 'settings', 'trades'].flatMap(t => [t + 'INSERT', t + 'UPDATE']));
+    expect(handlers.every(h => h.filter === 'user_id=eq.' + owner)).toBe(true);
+    handlers.forEach(h => h.fire());
+    status('SUBSCRIBED');
+    await vi.advanceTimersByTimeAsync(150);
+    expect(wake).toHaveBeenCalledTimes(1);
+    expect(await db.loadTrades()).toEqual([]);
+    status('CHANNEL_ERROR');
+    status('SUBSCRIBED');
+    await vi.advanceTimersByTimeAsync(150);
+    expect(wake).toHaveBeenCalledTimes(2);
+    handlers[0].fire();
+    close();
+    status('SUBSCRIBED');
+    await vi.advanceTimersByTimeAsync(300);
+    expect(wake).toHaveBeenCalledTimes(2);
+    expect(rt.removeChannel).toHaveBeenCalledWith(channel);
+  } finally { vi.useRealTimers(); }
+});
+
+it('keeps ordinary sync usable when realtime creation fails', async () => {
+  const { db, scheduler } = await device();
+  rt.channel.mockImplementationOnce(() => { throw new Error('unavailable'); });
+  const close = buildSyncEngineDependencies(db, owner).listenForChanges!(vi.fn());
+  expect(await scheduler.requestCycle()).toBeTruthy();
+  close();
 });

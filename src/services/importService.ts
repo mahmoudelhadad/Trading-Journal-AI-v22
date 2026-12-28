@@ -1,35 +1,4 @@
-/**
- * services/importService.ts
- *
- * Phase 13 — Import Wizard: parsing, column auto-mapping, row conversion.
- *
- * Migrated VERBATIM from the original single-file app's smart-import
- * logic: COL_ALIASES, smartAutoMap(), cleanVal(), cleanNum(), parseDate(),
- * parseTime(), parseFileContent() (RFC 4180 CSV parser), convertRow().
- * Every formula, every alias list, every heuristic is preserved exactly.
- *
- * CENTRALIZATION (per your Phase 13 rules — reuse existing calculation
- * functions, keep shared business logic centralized):
- *   - convertRow() now calls createEmptyTrade() from types/trade.js
- *     (Phase 1) instead of a page-local copy of emptyT().
- *   - convertRow() now calls isFutures() from constants/pipValues.js
- *     (Phase 1) instead of a page-local copy of isFut(). Both were
- *     ALREADY centralized in Phase 1, before this component existed in
- *     the migrated codebase — this is simply the first time a Phase 13
- *     module actually consumes them, not a new refactor.
- *
- * PRESERVED QUIRK (documented, not "fixed" — see MIGRATION_NOTES.md
- * KI-005): cleanNum()'s ternary `isNaN(+s)||s===""?s:s` returns the
- * SAME value `s` on both branches — the condition is dead code. The
- * function still behaves correctly (it strips commas via cleanVal()
- * before the ternary runs), so there is no functional bug, just a
- * vestigial no-op conditional. Reproduced exactly, not simplified.
- *
- * NEW in Phase 13 (pre-approved scope — see file header rationale in
- * components/import/ImportWizard.tsx): detectDuplicates(). Everything
- * else in this file is a faithful migration of existing logic.
- */
-
+/** Generic journal CSV and workbook conversion. NinjaTrader shares only the comma parser. */
 import { createEmptyTrade } from '@apptypes/trade.js';
 import { isFutures } from '@constants/pipValues.js';
 import type { RawTrade, RawTradeContent } from '@apptypes/trade.js';
@@ -41,18 +10,20 @@ import { activeAccounts } from './tradeValidation.js';
 export type ColumnMap = Partial<Record<string, string>>;
 export type ParsedRow = Record<string, string>;
 
-// ─── Column alias table — copied verbatim ──────────────────────
+// ─── Column alias table — ──────────────────────
 
 export const COL_ALIASES: Record<string, string[]> = {
   symbol: ['symbol', 'sym', 'instrument', 'pair', 'ticker', 'asset', 'product', 'contract'],
   date: ['date', 'trade date', 'open date', 'close date', 'open_date', 'tradedate', 'entry date'],
   // account = account TYPE (EVAL/Funded/Demo), broker = the firm name (FTMO/TTP)
   account: ['account type', 'account_type', 'acc type', 'acct type', 'type of account', 'acc_type'],
-  broker: ['broker', 'platform', 'source', 'account', 'firm', 'company'],
+  broker: ['broker', 'platform', 'source', 'firm', 'company'],
+  sourceId: ['account id'], sourceName: ['account name', 'account'],
+  directionLabel: ['direction label'], legs: ['scale legs'], liquidity: ['liquidity'], error: ['error'],
   session: ['session'],
   daySwing: ['day/ swing', 'day/swing', 'day swing', 'swing'],
   dailySetup: ['daily setup', 'daily_setup', 'daily bias', 'bias'],
-  entrySetup: ['entry setup', 'entry_setup', 'entry pattern'],
+  entrySetup: ['setup', 'entry setup', 'entry_setup', 'entry pattern'],
   intraDaySetup: ['intraday setup', 'intraday_setup', 'mss msb ifvg', 'id setup', 'intra day setup'],
   intraDayTF: ['intraday tf', 'intraday_tf', 'timeframe', 'time frame'],
   direction: ['direction', 'long/ short', 'long/short', 'side', 'buy/sell', 'trade direction', 'long_short'],
@@ -77,14 +48,13 @@ export const COL_ALIASES: Record<string, string[]> = {
   linkToChart: ['link to chart', 'chart link', 'chart url', 'screenshot'],
 };
 
-// ─── Smart column auto-mapping — copied verbatim ────────────────
+// ─── Smart column auto-mapping — ────────────────
 
 /**
  * Auto-map source CSV/Excel headers to internal trade field names.
  * FORMULA: Two passes — (1) exact match against any alias (whitespace-
  *          normalised), (2) partial match (header CONTAINS a >=5-char
  *          alias), only for fields not already mapped by pass 1.
- * SOURCE:  Migrated verbatim from the original app's smartAutoMap().
  * ASSUMPTIONS: First-match-wins per field; once a field is mapped in
  *          pass 1, pass 2 never overwrites it. Headers are matched
  *          case-insensitively with whitespace collapsed.
@@ -93,7 +63,14 @@ export const COL_ALIASES: Record<string, string[]> = {
 export function smartAutoMap(headers: string[]): ColumnMap {
   const mapped: ColumnMap = {};
 
+  const has = (name: string) => headers.some(h => h.trim().toLowerCase() === name);
+  const hasAccountName = has('account name');
+  const journal = has('setup') && (has('points/pips') || (has('type') && has('broker') && !has('account type')));
   headers.forEach((csvH) => {
+    const custom = /^custom:\s*(.+)$/i.exec(csvH.trim());
+    if (custom) { mapped['custom:' + custom[1]] = csvH; return; }
+    if ((journal || hasAccountName) && /^account$/i.test(csvH)) { mapped.account = csvH; return; }
+    if (journal && /^type$/i.test(csvH)) { mapped.setupType = csvH; return; }
     const low = csvH.toLowerCase().trim().replace(/\s+/g, ' ');
     Object.keys(COL_ALIASES).forEach((field) => {
       if (mapped[field]) return;
@@ -109,13 +86,14 @@ export function smartAutoMap(headers: string[]): ColumnMap {
   });
 
   headers.forEach((csvH) => {
+    if (Object.values(mapped).includes(csvH) || /^(custom:|account\b|direction label|scale legs)/i.test(csvH)) return;
     const low = csvH.toLowerCase().trim().replace(/\s+/g, ' ');
     Object.keys(COL_ALIASES).forEach((field) => {
       if (mapped[field]) return;
       const aliases = COL_ALIASES[field];
       for (const a0 of aliases) {
         const a = a0.toLowerCase().trim();
-        if (a.length >= 5 && low.indexOf(a) >= 0) {
+        if (!['setup', 'account', 'source', 'entry', 'error'].includes(a) && a.length >= 5 && low.indexOf(a) >= 0) {
           mapped[field] = csvH;
           return;
         }
@@ -126,7 +104,7 @@ export function smartAutoMap(headers: string[]): ColumnMap {
   return mapped;
 }
 
-// ─── Value cleaning helpers — copied verbatim ───────────────────
+// ─── Value cleaning helpers — ───────────────────
 
 export function cleanVal(v: unknown): string {
   if (v === null || v === undefined) return '';
@@ -135,16 +113,12 @@ export function cleanVal(v: unknown): string {
   return s;
 }
 
-/**
- * Strip thousands-separator commas from a numeric-looking string.
- * PRESERVED QUIRK: the original app's ternary `isNaN(+s)||s===""?s:s`
- * returns `s` on both branches — a no-op condition. The function's
- * real work (comma stripping) still happens correctly beforehand; this
- * is reproduced exactly, not simplified. See MIGRATION_NOTES.md KI-005.
- */
+/** Preserve decimal commas without mistaking grouped prices for fractions. */
 export function cleanNum(v: unknown): string {
-  const s = cleanVal(v).replace(/,/g, '');
-  return isNaN(+s) || s === '' ? s : s; // eslint-disable-line no-unneeded-ternary
+  const value = cleanVal(v);
+  if (/^[+-]?\d{1,3}(,\d{3})+(\.\d+)?$/.test(value)) return value.replace(/,/g, '');
+  if (/^[+-]?(\d+|\d{1,3}(\.\d{3})+),\d+$/.test(value)) return value.replace(/\./g, '').replace(',', '.');
+  return value;
 }
 
 /**
@@ -180,7 +154,7 @@ export function parseDate(v: unknown): string {
 export function parseTime(v: unknown): string {
   const s = cleanVal(v);
   if (!s) return '';
-  const m = s.match(/^(\d{1,2}):(\d{2})(?::\d{2})?(?:\s*(AM|PM)\b)?/i);
+  const m = s.match(/^(\d{1,2}):(\d{2})(?::[0-5]\d)?(?:\s*(AM|PM))?$/i);
   if (m) {
     let h = +m[1];
     const mi = +m[2];
@@ -195,7 +169,7 @@ export function parseTime(v: unknown): string {
   return s;
 }
 
-// ─── RFC 4180 CSV parser — copied verbatim ──────────────────────
+// ─── RFC 4180 CSV parser — ──────────────────────
 
 /**
  * Parse raw CSV text into rows of string cells, per RFC 4180 —
@@ -223,18 +197,27 @@ export function parseTime(v: unknown): string {
  * DYNAMICALLY here, keeping it out of the initial bundle and fetching it
  * only when a user actually imports a workbook.
  *
- * The read/sheet_to_json call shape is retained exactly as it was.
+ * Numeric cells are read at stored precision and date cells use the workbook epoch.
  */
 export async function parseWorkbookRows(data: ArrayBuffer): Promise<string[][]> {
   const XLSX = await import('xlsx');
-  const wb = XLSX.read(data, { type: 'array', cellDates: false, raw: false });
+  const wb = XLSX.read(data, { type: 'array', cellDates: false, cellNF: true, raw: false });
   const sheetName = wb.SheetNames[0];
   if (!sheetName) throw new Error('The workbook contains no sheets.');
   const ws = wb.Sheets[sheetName];
+  // Decode real date cells from numeric serials, never guess ambiguous text dates.
+  for (const key of Object.keys(ws)) {
+    if (key.startsWith('!')) continue;
+    const cell = ws[key];
+    if (cell.t !== 'n') continue;
+    if (!cell.z || !XLSX.SSF.is_date(cell.z)) { cell.w = String(cell.v); continue; }
+    const date1904 = !!wb.Workbook?.WBProps?.date1904;
+    cell.w = XLSX.SSF.format(/[yd]/i.test(cell.z) ? 'yyyy-mm-dd' : 'hh:mm', cell.v, { date1904 });
+  }
   return XLSX.utils.sheet_to_json(ws, { header: 1, defval: '', raw: false }) as string[][];
 }
 
-export function parseFileContent(text: string): string[][] {
+export function parseFileContent(text: string, delimiter = ',', strict = false): string[][] {
   const result: string[][] = [];
   let row: string[] = [];
   let field = '';
@@ -251,12 +234,13 @@ export function parseFileContent(text: string): string[][] {
       } else { field += c; i++; }
     } else {
       if (c === '"') { inQ = true; i++; }
-      else if (c === ',') { row.push(field.trim()); field = ''; i++; }
+      else if (c === delimiter) { row.push(field.trim()); field = ''; i++; }
       else if (c === '\r' && text[i + 1] === '\n') { row.push(field.trim()); result.push(row); row = []; field = ''; i += 2; }
       else if (c === '\n' || c === '\r') { row.push(field.trim()); result.push(row); row = []; field = ''; i++; }
       else { field += c; i++; }
     }
   }
+  if (strict && inQ) throw new Error('Unclosed CSV quote. Check the file before importing.');
   if (field || row.length > 0) {
     row.push(field.trim());
     if (row.some((v) => v)) result.push(row);
@@ -264,23 +248,8 @@ export function parseFileContent(text: string): string[][] {
   return result;
 }
 
-// ─── Row -> Trade conversion — copied verbatim (with centralized deps) ──
+// ─── Row -> Trade conversion — (with centralized deps) ──
 
-/**
- * Convert one parsed row into a RawTrade using the given column mapping.
- * FORMULA:  For each mapped field, clean the raw value and apply
- *           field-specific parsing (date/time/numeric). Account is
- *           resolved by matching the row's broker (preferred) or
- *           account field against active account names exactly, or by
- *           sole-account inference. Market is auto-detected via
- *           isFutures(symbol).
- * SOURCE:   Migrated verbatim from the original app's convertRow(),
- *           except emptyT()->createEmptyTrade() and isFut()->
- *           isFutures() now come from their Phase 1 centralized
- *           locations instead of page-local copies.
- * EDGE CASES: A row with no value for a mapped field is left as the
- *           empty-trade default for that field (not overwritten).
- */
 export interface AccountResolution {
   accountId: string | null;
   error?: string;
@@ -301,6 +270,32 @@ export function resolveImportAccount(matchValue: string, accounts: Account[]): A
   return { accountId: null, error: 'Account does not exactly match an active account.' };
 }
 
+export function parseGenericCsv(text: string): string[][] {
+  const source = text.replace(/^\uFEFF/, '');
+  const directive = /^sep=([,;\t])\r?\n/i.exec(source);
+  if (directive) return parseFileContent(source.slice(directive[0].length), directive[1], true);
+  const lines = source.split(/\r\n|\r|\n/, 10);
+  const score = (delimiter: string) => Math.max(...lines.map(line => {
+    const cells = parseFileContent(line, delimiter)[0] ?? [];
+    return cells.length < 2 ? 0 : Object.keys(smartAutoMap(cells)).length;
+  }));
+  const delimiter = [',', ';', '\t'].sort((a, b) => score(b) - score(a))[0];
+  return parseFileContent(source, delimiter, true);
+}
+
+export function importSourceFor(row: ParsedRow, map: ColumnMap, accounts: Account[]) {
+  const get = (k: string) => map[k] ? cleanVal(row[map[k]]) : '';
+  const id = get('sourceId');
+  const name = get('sourceName');
+  const broker = get('broker');
+  const type = get('account');
+  const key = JSON.stringify([id, name, id || name ? '' : broker, id || name ? '' : type]);
+  const label = (id || name ? [name, id] : [broker, type]).filter(Boolean).join(' / ') || 'Unspecified';
+  const match = id ? activeAccounts(accounts).find(a => a.id === id)?.id
+    : resolveImportAccount(name || broker, accounts).accountId;
+  return { key, label, accountId: match ?? '' };
+}
+
 export function convertRow(row: ParsedRow, colMap: ColumnMap, accounts: Account[]): RawTradeContent {
   const t = createEmptyTrade('') as RawTradeContent;
   t.date = '';
@@ -309,23 +304,46 @@ export function convertRow(row: ParsedRow, colMap: ColumnMap, accounts: Account[
   Object.keys(colMap).forEach((field) => {
     const csvCol = colMap[field];
     if (!csvCol) return;
-    let val = cleanVal(row[csvCol]);
+    if (field === 'sourceId' || field === 'sourceName') return;
+    let val = ['notes', 'error'].includes(field) ? row[csvCol] : cleanVal(row[csvCol]);
+    if (field === 'legs' && val) {
+      try {
+        const legs: unknown = JSON.parse(val);
+        if (!Array.isArray(legs)) throw new Error();
+        t.legs = legs;
+      } catch { throw new Error('Scale Legs must contain a valid JSON array.'); }
+      return;
+    }
+    if (field === 'directionLabel' || field.startsWith('custom:')) {
+      if (val && (field !== 'directionLabel' || val !== cleanVal(row[colMap.direction ?? '']))) {
+        (t.listValues ??= {})[field === 'directionLabel' ? 'direction' : field] = val;
+      }
+      return;
+    }
+    if (field === 'direction') {
+      if (/^(buy|long)$/i.test(val)) val = 'Long';
+      if (/^(sell|short)$/i.test(val)) val = 'Short';
+    }
     if (!val) return;
+    if (field === 'symbol') val = val.toUpperCase();
     if (field === 'date') val = parseDate(val);
     else if (field === 'entryTime' || field === 'exitTime') val = parseTime(val);
+    else if (['beSL', 'afSL', 'sl1', 'sl2', 'sl3', 'tm1', 'tm2', 'tm3', 'tm4', 'tm5', 'tm6'].includes(field)) {
+      val = cleanNum(val);
+      if (!Number.isFinite(Number(val))) throw new Error(csvCol + ' must be numeric.');
+    }
     else if (['entryPrice', 'exitPrice', 'stopLoss', 'target', 'positionSize', 'commission'].indexOf(field) >= 0) val = cleanNum(val);
     (t as unknown as Record<string, string>)[field] = val;
   });
 
-  const resolution = resolveImportAccount(t.broker || t.account || '', accounts);
-  if (resolution.accountId) t.accountId = resolution.accountId;
+  t.accountId = importSourceFor(row, colMap, accounts).accountId;
 
   t.market = isFutures(t.symbol) ? 'futures' : 'forex';
 
   return t;
 }
 
-// ─── Header detection — copied verbatim from processRows() ──────
+// ─── Header detection — from processRows() ──────
 
 export interface ProcessedFile {
   headers:  string[];
@@ -338,7 +356,7 @@ export interface ProcessFileError {
 }
 
 /**
- * Detect the header row (first row with >3 non-empty cells, scanning
+ * Prefer a header with a date and symbol, falling back to four populated cells (scanning
  * up to the first 10 rows), convert remaining rows to objects, and
  * auto-map columns.
  * SOURCE: Migrated verbatim from the original app's processRows().
@@ -349,14 +367,19 @@ export interface ProcessFileError {
 export function processRows(rows: string[][]): ProcessedFile | ProcessFileError {
   let hdrIdx = -1;
   for (let i = 0; i < Math.min(10, rows.length); i++) {
-    if (rows[i].filter((v) => cleanVal(v)).length > 3) { hdrIdx = i; break; }
+    const map = smartAutoMap(rows[i].map(cleanVal));
+    if (map.date && map.symbol) { hdrIdx = i; break; }
+    if (hdrIdx < 0 && rows[i].filter((v) => cleanVal(v)).length > 3) hdrIdx = i;
   }
   if (hdrIdx < 0) return { error: 'Could not detect headers.' };
 
   const headers = rows[hdrIdx].map((h) => cleanVal(h).replace(/[\r\n]/g, ' ').trim());
+  const names = headers.filter(Boolean).map(h => h.toLowerCase());
+  if (new Set(names).size !== names.length) return { error: 'Duplicate column names. Rename them before importing.' };
   const dataRows = rows.slice(hdrIdx + 1).filter((r) => r.some((v) => cleanVal(v)));
   if (!dataRows.length) return { error: 'No data rows found.' };
 
+  if (dataRows.some(row => row.slice(headers.length).some(v => cleanVal(v)))) return { error: 'Extra columns detected. Check separators and quoted values.' };
   const objs: ParsedRow[] = dataRows.map((row) => {
     const obj: ParsedRow = {};
     headers.forEach((h, i) => { obj[h] = row[i] || ''; });
@@ -382,37 +405,22 @@ export interface DuplicateCheckResult {
   matchedTrade?: RawTrade;
 }
 
-/**
- * Check whether an about-to-be-imported trade appears to already exist.
- * FORMULA:  A row is flagged as a likely duplicate if an EXISTING trade
- *           has the SAME date AND symbol AND entryPrice AND direction.
- * SOURCE:   New — no equivalent in the original app (which had no
- *           duplicate-detection at all). This specific 4-field match
- *           rule (date+symbol+entryPrice+direction) was chosen as a
- *           reasonable, conservative heuristic: it is specific enough
- *           to avoid false positives on genuinely different trades of
- *           the same symbol on the same day, while still catching the
- *           most common real-world duplicate scenario (re-importing
- *           the same broker statement twice).
- * ASSUMPTIONS: This is a HEURISTIC, not a guarantee — two genuinely
- *           different trades that happen to share all 4 fields (e.g.
- *           two identical scalps at the same price) would be flagged
- *           as a false positive. The UI always lets the user import
- *           flagged rows anyway (see ImportWizard.tsx) rather than
- *           silently dropping them.
- * EDGE CASES: A row missing date, symbol, entryPrice, or direction
- *           never matches (treated as insufficient data to compare).
- */
-export function detectDuplicate(candidate: RawTradeContent, existingTrades: RawTrade[]): DuplicateCheckResult {
-  if (!candidate.date || !candidate.symbol || !candidate.entryPrice || !candidate.direction) {
-    return { isDuplicate: false };
+/** Likely duplicates are scoped to the chosen destination. */
+export function duplicateKey(t: RawTradeContent) {
+  if (!t.date || !t.symbol) return '';
+  if (!t.entryPrice || !t.direction) {
+    // Incomplete journal entries need a full content match, including study values.
+    const content = Object.keys(createEmptyTrade('')) as (keyof RawTradeContent)[];
+    return JSON.stringify(['partial', ...content.map(k => t[k] ?? ''),
+      Object.entries(t.listValues ?? {}).sort(), t.legs ?? []]);
   }
-  const match = existingTrades.find((t) =>
-    t.date === candidate.date &&
-    t.symbol === candidate.symbol &&
-    t.entryPrice === candidate.entryPrice &&
-    t.direction === candidate.direction,
-  );
+  if (!Number.isFinite(Number(t.entryPrice))) return '';
+  return JSON.stringify([t.accountId, t.date, t.symbol, Number(t.entryPrice), t.direction]);
+}
+
+export function detectDuplicate(candidate: RawTradeContent, existingTrades: RawTrade[]): DuplicateCheckResult {
+  const key = duplicateKey(candidate);
+  const match = key && existingTrades.find(t => duplicateKey(t) === key);
   return match ? { isDuplicate: true, matchedTrade: match } : { isDuplicate: false };
 }
 

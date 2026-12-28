@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Account } from '@apptypes/account.js';
 import {
-  convertRow, parseDate, parseTime, resolveImportAccount, parseWorkbookRows, processRows, isProcessError,
+  cleanNum, duplicateKey, parseGenericCsv, smartAutoMap, convertRow, parseDate, parseTime, resolveImportAccount, parseWorkbookRows, processRows, isProcessError,
 } from './importService.js';
 
 const account = (id: string, name: string, deletedAt: string | null = null) => ({
@@ -158,5 +158,80 @@ describe('excel workbook import', () => {
     const processed = processRows(rows);
     expect(isProcessError(processed)).toBe(true);
     if (isProcessError(processed)) expect(processed.error).toBe('Could not detect headers.');
+  });
+});
+
+describe('generic journal imports', () => {
+  const accounts = [account('a', 'Main'), account('b', 'Second')];
+  const row = { Date: '2026-07-24', Symbol: 'MNQ', Direction: 'Long', Entry: '123.45',
+    Setup: 'IFVG', Type: 'A', Broker: 'E2T', Account: 'Funded' };
+  const convert = (data: Record<string, string>) => convertRow(data, smartAutoMap(Object.keys(data)), accounts);
+
+  it('keeps legacy labels separate from the destination', () => {
+    expect(convert(row)).toMatchObject({ accountId: '', broker: 'E2T', account: 'Funded', entrySetup: 'IFVG', setupType: 'A' });
+  });
+
+  it('maps current journal names, IDs and custom values without confusing entry and exit columns', () => {
+    expect(convert({ ...row, 'Account ID': 'b', 'Account Name': 'Second', 'Direction Label': 'Bull',
+      'Custom: Entry': 'Gap', Liquidity: 'High', Error: 'Early', TM6: '0', SL3: '-1' }))
+      .toMatchObject({ accountId: 'b', liquidity: 'High', error: 'Early', tm6: '0', sl3: '-1',
+        listValues: { direction: 'Bull', 'custom:Entry': 'Gap' } });
+    expect(convert({ ...row, 'Account ID': 'missing', 'Account Name': 'Main' }).accountId).toBe('');
+    expect(convert({ ...row, 'Account Name': 'second' }).accountId).toBe('b');
+    expect(convert({ 'Account': 'Main', Broker: 'Other', 'Account Type': 'Demo', 'Entry Time': '12:15' }))
+      .toMatchObject({ accountId: 'a', broker: 'Other', account: 'Demo', entryPrice: '' });
+  });
+});
+
+describe('generated import files', () => {
+  const accounts = [account('a', 'Main'), account('b', 'Second')];
+  it.each([17, 91, 885])('round trips seeded CSV and Excel values (seed %i)', async seed => {
+    const XLSX = await import('xlsx');
+    let state = seed;
+    const random = () => (state = (state * 16807) % 2147483647);
+    const headers = ['Date', 'Symbol', 'Direction', 'Entry', 'Account ID', 'SL1', 'TM6', 'Notes'];
+    const values = Array.from({ length: 32 }, (_, i) => [
+      '2026-02-03', random() % 2 ? 'MNQ' : 'US100', random() % 2 ? 'Buy' : 'Sell',
+      String(100 + random() % 7000), random() % 2 ? 'a' : 'b', String(random() % 21 - 10),
+      String(i - 16), 'note, "quoted"; ' + i,
+    ]);
+    const csv = [headers, ...values].map(row => row.map(v => '"' + v.replace(/"/g, '""') + '"').join(';')).join('\r\n');
+    const sheet = XLSX.utils.aoa_to_sheet([headers, ...values]);
+    sheet.A2 = { t: 'n', v: 46056, z: 'm/d/yy' };
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, sheet, 'Trades');
+    const binary = XLSX.write(wb, { type: 'array', bookType: 'xlsx' });
+    for (const rows of [parseGenericCsv(csv), await parseWorkbookRows(binary)]) {
+      const file = processRows(rows);
+      if (isProcessError(file)) throw new Error(file.error);
+      expect(file.rows).toHaveLength(32);
+      file.rows.forEach((r, i) => {
+        const [date, symbol, side, entryPrice, accountId, sl1, tm6, notes] = values[i];
+        const trade = convertRow(r, file.colMap, accounts);
+        expect(trade).toMatchObject({ date, symbol, direction: side === 'Buy' ? 'Long' : 'Short', entryPrice, accountId, sl1, tm6, notes });
+      });
+    }
+  });
+});
+
+describe('file safeguards', () => {
+  it('preserves decimal prices, signed studies and rejects broken quoting or columns', () => {
+    expect(cleanNum('28,550.75')).toBe('28550.75');
+    expect(cleanNum('28.550,75')).toBe('28550.75');
+    expect(cleanNum('-0,25')).toBe('-0.25');
+    expect(() => parseGenericCsv('Date,Symbol\n"unfinished')).toThrow('Unclosed');
+    expect(processRows([['Date','Symbol','SL','SL'], ['2026-03-04','MNQ','5','6']])).toHaveProperty('error');
+    expect(parseTime('12:30:99')).toBe('12:30:99');
+    expect(parseTime('12:30 invalid')).toBe('12:30 invalid');
+  });
+  it('checks partial exports and scale details', () => {
+    const row = { Date: '2026-01-24', Symbol: 'MNQ', SL1: '5', 'Scale Legs': '[]' };
+    const map = smartAutoMap(Object.keys(row));
+    const convert = (patch = {}) => convertRow({ ...row, ...patch }, map, [account('a','Main')]);
+    expect(duplicateKey(convert())).toBeTruthy();
+    expect(duplicateKey(convert())).toEqual(duplicateKey(convert()));
+    expect(duplicateKey(convert({ SL1: '7' }))).not.toEqual(duplicateKey(convert()));
+    expect(() => convert({ 'Scale Legs': 'bad json' })).toThrow('Scale Legs');
+    expect(() => convert({ SL1: 'wrong' })).toThrow('SL1');
   });
 });

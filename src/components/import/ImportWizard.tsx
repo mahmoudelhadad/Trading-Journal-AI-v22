@@ -1,50 +1,10 @@
-/**
- * components/import/ImportWizard.tsx
- *
- * Phase 13 — Import Wizard (modal component, not a page — matches the
- * original app's structure where Import/Export was always a header-
- * triggered modal, never a tab).
- *
- * Migrated from the original single-file app's ImportExport(props)
- * component. Every workflow step, status message, and the export
- * button row are preserved exactly. Parsing/mapping/conversion logic
- * itself lives in services/importService.ts and services/
- * exportService.ts (Phase 13) — this component only handles file
- * input, state transitions, and rendering, reusing those services.
- *
- * PRE-APPROVED SCOPE ADDITIONS (not new-scope creep — quoting the
- * original migration plan, approved before any migration work began):
- *
- *   "IMPORT / EXPORT — Improve existing import system. Support: CSV,
- *   Excel, Better Validation, Duplicate Detection, Column Mapping
- *   Improvements, Import Preview, Error Report."
- *
- * "Import Preview" and "Column Mapping" (display) already existed in
- * the original app and are migrated as-is. "Duplicate Detection" did
- * NOT exist in the original app and is added here, exactly as scoped:
- *   - Each previewed row is checked against existing trades via
- *     detectDuplicate() (services/importService.ts) — a simple,
- *     documented 4-field heuristic (date+symbol+entryPrice+direction).
- *   - Duplicate rows are visually flagged in the preview table.
- *   - A "Skip likely duplicates" checkbox (default ON) lets the user
- *     exclude flagged rows from the import; turning it off imports
- *     everything, including flagged rows — the tool never silently
- *     drops data without the user's control.
- *   - "Error Report" scope item: the post-import success message now
- *     also reports how many rows were skipped as duplicates, if any.
- *
- * No other feature beyond these two explicitly pre-scoped items was
- * added. No new file formats, no new column-mapping UI beyond the
- * existing read-only display, no redesign of the modal's layout.
- */
-
 import React, { useRef, useState } from 'react';
 import { COLORS as C } from '@constants/lists.js';
 import { Modal } from '@components/ui/Modal.js';
 import { SectionHeader } from '@components/ui/SectionHeader.js';
 import { Divider } from '@components/ui/Divider.js';
 import {
-  parseFileContent, parseWorkbookRows, processRows, isProcessError, convertRow, detectDuplicate, resolveImportAccount,
+  parseGenericCsv, parseWorkbookRows, processRows, isProcessError, convertRow, duplicateKey, importSourceFor,
   type ColumnMap, type ParsedRow,
 } from '@services/importService.js';
 import { activeAccounts, validateTradeContent } from '@services/tradeValidation.js';
@@ -83,6 +43,7 @@ export function ImportWizard({ lists, trades, rawTrades, accounts, onImport, onC
   const [preview, setPreview] = useState<ParsedRow[] | null>(null);
   const [colMap, setColMap] = useState<ColumnMap>({});
   const [rows, setRows] = useState<ParsedRow[]>([]);
+  const [targets, setTargets] = useState<Record<string, string>>({});
   const [skipDuplicates, setSkipDuplicates] = useState(true);
   const [executionsCsv, setExecutionsCsv] = useState('');
   const [tradesCsv, setTradesCsv] = useState('');
@@ -110,17 +71,22 @@ export function ImportWizard({ lists, trades, rawTrades, accounts, onImport, onC
   function handleFile(ev: React.ChangeEvent<HTMLInputElement>) {
     const file = ev.target.files?.[0];
     if (!file) return;
+    ev.target.value = '';
+    setTargets({});
+    setSkipDuplicates(true);
     setStatus('loading');
     setFeedback('Reading file...');
     setPreview(null);
     setRows([]);
     const name = file.name.toLowerCase();
 
+    const failed = () => { setFeedback('Cannot read file. Please try again.'); setStatus('error'); };
     if (name.endsWith('.csv')) {
       const r = new FileReader();
+      r.onerror = failed;
       r.onload = (e) => {
         try {
-          const parsed = parseFileContent(e.target?.result as string);
+          const parsed = parseGenericCsv(e.target?.result as string);
           handleProcessed(parsed);
         } catch (err) {
           setFeedback(`CSV error: ${(err as Error).message}`);
@@ -134,6 +100,7 @@ export function ImportWizard({ lists, trades, rawTrades, accounts, onImport, onC
       // other workbook failure, so it surfaces through this same channel
       // instead of the old always-true "library not loaded" dead end.
       const r2 = new FileReader();
+      r2.onerror = failed;
       r2.onload = (e) => {
         parseWorkbookRows(e.target?.result as ArrayBuffer)
           .then(handleProcessed)
@@ -234,37 +201,39 @@ export function ImportWizard({ lists, trades, rawTrades, accounts, onImport, onC
     setStatus('done');
   }
 
-  // Pre-compute duplicate flags for the current row set (used by both
-  // the preview badges and the actual import filter)
+  const destinations = new Map<string, ReturnType<typeof importSourceFor>>();
+  const seen = new Set(rows.length ? rawTrades.map(duplicateKey).filter(Boolean) : []);
   const rowsWithDupFlag = importSource === 'generic' ? rows.map((row) => {
-    const candidate = convertRow(row, colMap, accounts);
-    const accountResolution = resolveImportAccount(candidate.broker || candidate.account || '', accounts);
-    const errors = validateTradeContent(candidate, accounts).map((error) => {
-      if (error === 'select an active account.') return accountResolution.error ?? 'Account does not exactly match an active account.';
-      if (error === 'enter a valid YYYY-MM-DD date.') return 'Date is missing or ambiguous; use YYYY-MM-DD.';
-      if (error === 'select a supported symbol.') return 'Symbol is missing or unsupported.';
-      if (error === 'direction must be Long or Short when trade prices are entered.') return 'Direction must be Long or Short when trade prices are present.';
-      return error;
-    });
-    return { row, candidate, errors, isDuplicate: detectDuplicate(candidate, rawTrades).isDuplicate };
+    const source = importSourceFor(row, colMap, accounts);
+    destinations.set(source.key, source);
+    let candidate: RawTradeContent;
+    try {
+      candidate = convertRow(row, colMap, accounts);
+    } catch (error) {
+      return { errors: [(error as Error).message], isDuplicate: false };
+    }
+    candidate.accountId = targets[source.key] ?? source.accountId;
+    const errors = validateTradeContent(candidate, accounts).map(error =>
+      error === 'select an active account.' ? 'Choose an active destination for ' + source.label + '.' : error);
+    const key = duplicateKey(candidate);
+    const isDuplicate = !errors.length && !!key && seen.has(key);
+    if (!errors.length && key) seen.add(key);
+    return { candidate, errors, isDuplicate };
   }) : [];
-  const duplicateCount = rowsWithDupFlag.filter((r) => r.isDuplicate).length;
-  const rejectedCount = rowsWithDupFlag.filter((r) => r.errors.length > 0).length;
-  const acceptedRows = rowsWithDupFlag.filter((r) => r.errors.length === 0);
+  const duplicateCount = rowsWithDupFlag.filter(r => r.isDuplicate).length;
+  const rejectedCount = rowsWithDupFlag.filter(r => r.errors.length).length;
+  const toImport = rowsWithDupFlag.flatMap(r =>
+    r.candidate && !r.errors.length && !(skipDuplicates && r.isDuplicate) ? [r.candidate] : []);
 
   function doImport() {
-    if (!rows.length) return;
-    const toImport = acceptedRows
-      .filter((r) => !(skipDuplicates && r.isDuplicate))
-      .map((r) => r.candidate);
-
-    if (!acceptedRows.length) {
-      setFeedback('No valid trades to import. Review the rejected rows.');
-      setStatus('error');
-      return;
-    }
-
-    onImport(toImport);
+    if (!toImport.length) return;
+    // Allocate distinct integer identities even in one millisecond and after cloud round trips.
+    const used = new Set(rawTrades.map(t => Math.trunc(t._tid)));
+    let id = Date.now();
+    onImport(toImport.map(t => {
+      while (used.has(id)) id++;
+      return { ...t, _tid: id++ };
+    }));
     setStatus('done');
     const skippedMsg = skipDuplicates && duplicateCount > 0 ? ` (${duplicateCount} likely duplicate${duplicateCount !== 1 ? 's' : ''} skipped)` : '';
     setFeedback(`Imported ${toImport.length} trades. Rejected ${rejectedCount} invalid rows.${skippedMsg}`);
@@ -293,7 +262,7 @@ export function ImportWizard({ lists, trades, rawTrades, accounts, onImport, onC
         <div style={{ padding: 16 }}>
           <div style={{ marginBottom: 10 }}>
             <label style={{ color: C.dim, fontSize: 10, display: 'block', marginBottom: 4 }}>Import source</label>
-            <select value={importSource} onChange={(event) => {
+            <select disabled={status === 'loading' && importSource === 'generic'} value={importSource} onChange={(event) => {
               setImportSource(event.target.value as ImportSource);
               setStatus('idle');
               setFeedback('');
@@ -308,9 +277,9 @@ export function ImportWizard({ lists, trades, rawTrades, accounts, onImport, onC
           <SectionHeader color={C.blue} label="Import Trades — CSV or Excel (any format)" />
           <div style={{ background: C.bg, borderRadius: 8, border: `1px solid ${C.border}`, padding: 12, marginBottom: 10 }}>
             <div style={{ color: C.dim, fontSize: 10, marginBottom: 8 }}>
-              Upload any CSV/Excel file. The system auto-detects columns and maps them — no manual setup needed.
+              Upload any CSV/Excel file. The system auto-detects columns and maps them — review the destination account before importing.
             </div>
-            <input type="file" accept=".csv,.xlsx,.xls" onChange={handleFile} style={{ color: C.text, fontSize: 11, width: '100%' }} />
+            <input type="file" accept=".csv,.xlsx,.xls" disabled={status === 'loading'} onChange={handleFile} style={{ color: C.text, fontSize: 11, width: '100%' }} />
           </div>
             </>
           )}
@@ -354,11 +323,29 @@ export function ImportWizard({ lists, trades, rawTrades, accounts, onImport, onC
                 ))}
               </div>
 
-              {/* Duplicate Detection — pre-approved scope addition, see file header */}
+              <div style={{ background: C.bg, padding: 10, borderRadius: 7, marginBottom: 10 }}>
+                <strong style={{ color: C.text, fontSize: 12 }}>Destination accounts</strong>
+                <p style={{ color: C.dim, fontSize: 11 }}>Match each source to an active account. Broker and account type stay unchanged.</p>
+                {Array.from(destinations.values()).map(source => (
+                  <label key={source.key} style={{ display: 'flex', alignItems: 'center', gap: 12, marginTop: 6, color: C.text, fontSize: 12 }}>
+                    <span style={{ flex: 1, overflowWrap: 'anywhere' }}>{source.label}</span>
+                    <select aria-label={'Destination for ' + source.label} value={targets[source.key] ?? source.accountId}
+                      onChange={event => setTargets({ ...targets, [source.key]: event.target.value })}
+                      style={{ width: '55%', color: C.text, background: C.card, border: '1px solid ' + C.border, borderRadius: 5, padding: 7 }}>
+                      <option value="">Choose an account</option>
+                      {currentAccounts.map(a => <option key={a.id} value={a.id}>{a.name}{currentAccounts.some(b => b.id !== a.id && b.name.toLowerCase() === a.name.toLowerCase()) ? ' (' + a.id + ')' : ''}</option>)}
+                    </select>
+                  </label>
+                ))}
+                {!currentAccounts.length && <p style={{ color: C.red }}>Create an active account before importing.</p>}
+              </div>
+              {rejectedCount > 0 && <div role="alert" style={{ color: C.red, fontSize: 11, maxHeight: 110, overflowY: 'auto', marginBottom: 8 }}>
+                {rowsWithDupFlag.map((r, i) => r.errors.length > 0 && <div key={i}>Data row {i + 1} - {r.errors.join(' ')}</div>)}
+              </div>}
               {duplicateCount > 0 && (
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, background: `${C.gold}15`, border: `1px solid ${C.gold}44`, borderRadius: 7, padding: '8px 12px', marginBottom: 10 }}>
                   <span style={{ color: C.gold, fontSize: 11 }}>
-                    {`⚠️ ${duplicateCount} row${duplicateCount !== 1 ? 's' : ''} look${duplicateCount === 1 ? 's' : ''} like duplicate${duplicateCount !== 1 ? 's' : ''} of existing trades (same date, symbol, entry price & direction).`}
+                    {`⚠️ ${duplicateCount} row${duplicateCount !== 1 ? 's' : ''} look${duplicateCount === 1 ? 's' : ''} like duplicate${duplicateCount !== 1 ? 's' : ''} in this account or file (same date, symbol, entry price and direction, or identical incomplete entry).`}
                   </span>
                   <label style={{ display: 'flex', alignItems: 'center', gap: 4, marginLeft: 'auto', fontSize: 10, color: C.text, whiteSpace: 'nowrap', cursor: 'pointer' }}>
                     <input type="checkbox" checked={skipDuplicates} onChange={(e) => setSkipDuplicates(e.target.checked)} />
@@ -368,7 +355,7 @@ export function ImportWizard({ lists, trades, rawTrades, accounts, onImport, onC
               )}
 
               <div style={{ color: rejectedCount > 0 ? C.red : C.green, fontSize: 10, marginBottom: 8 }}>
-                {`${acceptedRows.length} rows ready to import. ${rejectedCount} rows rejected.`}
+                {`${toImport.length} rows ready to import. ${rejectedCount} rows rejected.`}
               </div>
 
               {preview && preview.length > 0 && (
@@ -378,17 +365,17 @@ export function ImportWizard({ lists, trades, rawTrades, accounts, onImport, onC
                     <table style={{ borderCollapse: 'collapse', width: '100%', fontSize: 10 }}>
                       <thead>
                         <tr>
-                          {['Symbol', 'Date', 'Direction', 'Entry', 'SL', 'Exit', 'Session', ''].map((hd) => (
+                          {['Symbol', 'Date', 'Direction', 'Entry', 'SL', 'Exit', 'Account', 'Session', ''].map((hd) => (
                             <th key={hd} style={{ background: C.bg, color: C.dim, padding: '4px 8px', borderBottom: `1px solid ${C.border}`, whiteSpace: 'nowrap' }}>{hd}</th>
                           ))}
                         </tr>
                       </thead>
                       <tbody>
-                        {preview.map((row, i) => {
-                          const t = convertRow(row, colMap, accounts);
+                        {preview.map((_, i) => {
+                          const t = rowsWithDupFlag[i].candidate;
                           const rowState = rowsWithDupFlag[i];
                           const isDup = rowState?.isDuplicate;
-                          const cells = [t.symbol || '—', t.date || '—', t.direction || '—', t.entryPrice || '—', t.stopLoss || '—', t.exitPrice || '—', t.session || '—'];
+                          const cells = [t?.symbol || '—', t?.date || '—', t?.direction || '—', t?.entryPrice || '—', t?.stopLoss || '—', t?.exitPrice || '—', currentAccounts.find(a => a.id === t?.accountId)?.name || '-', t?.session || '—'];
                           return (
                             <tr key={i} style={{ background: isDup ? `${C.gold}15` : (i % 2 === 0 ? C.row : C.rowAlt) }}>
                               {cells.map((v, j) => (
@@ -408,8 +395,8 @@ export function ImportWizard({ lists, trades, rawTrades, accounts, onImport, onC
                 </div>
               )}
 
-              <button onClick={doImport} style={{ background: C.green, color: '#fff', border: 'none', borderRadius: 8, padding: '9px', fontSize: 13, fontWeight: 700, cursor: 'pointer', width: '100%' }}>
-                {`✅ Import ${skipDuplicates ? acceptedRows.length - acceptedRows.filter((r) => r.isDuplicate).length : acceptedRows.length} Trades Now`}
+              <button disabled={!toImport.length} onClick={doImport} style={{ opacity: toImport.length ? 1 : 0.5, background: C.green, color: '#fff', border: 'none', borderRadius: 8, padding: '9px', fontSize: 13, fontWeight: 700, cursor: toImport.length ? 'pointer' : 'not-allowed', width: '100%' }}>
+                {toImport.length ? `Import ${toImport.length} Trades Now` : 'No trades ready to import'}
               </button>
             </div>
           )}

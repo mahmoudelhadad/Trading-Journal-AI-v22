@@ -13,7 +13,7 @@ import {
   type OwnershipInspection,
 } from '@services/legacyOwnership.js';
 import { preflightGlobalIndexedDb } from '@services/localDatabase.js';
-import { isStorageCutoverEnabled, isSyncEngineEnabled } from '@services/syncEngineSetup.js';
+import { isStorageCutoverEnabled } from '@services/syncEngineSetup.js';
 
 type GateState =
   | { kind: 'loading' }
@@ -48,8 +48,8 @@ function LocalOwnershipSession({ userId, children }: { userId: string; children:
   const [busy, setBusy] = useState(false);
 
   const inspect = useCallback(async () => {
-    if (isSyncEngineEnabled() || isStorageCutoverEnabled()) {
-      setState({ kind: 'safety_block', message: 'Local ownership safety requires Sync and Storage Cutover to remain disabled.' });
+    if (isStorageCutoverEnabled()) {
+      setState({ kind: 'safety_block', message: 'Global Storage Cutover must remain disabled until the separate storage migration is approved.' });
       return;
     }
     const idb = await preflightGlobalIndexedDb();

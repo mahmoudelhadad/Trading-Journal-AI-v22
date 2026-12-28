@@ -50,7 +50,8 @@
  * fresh one per adoption.
  */
 
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { journalChanges } from '@services/journalChanges.js';
+import { useRef, useState, useEffect, useCallback, useMemo } from 'react';
 import { flushSync } from 'react-dom';
 import { useUserStorage } from '@contexts/UserStorageContext.js';
 import { DEFAULT_ACCOUNTS } from '@constants/lists.js';
@@ -193,6 +194,11 @@ export function useAccounts(): UseAccountsReturn {
   const [storedAccounts, setStoredAccounts] = useState<Account[]>(
     () => (DEFAULT_ACCOUNTS as AccountContent[]).map((a) => ({ ...createSyncMetadata(), ...a })),
   );
+  const persisted = useRef(storedAccounts);
+  useEffect(() => journalChanges.accounts.subscribe(database, rows => {
+    persisted.current = rows;
+    setStoredAccounts(rows);
+  }), [database]);
   const [hydrated, setHydrated] = useState(false);
   /** Audit Issue #1 — see useSettings.ts for the full rationale. */
   const [loadFailed, setLoadFailed] = useState(false);
@@ -206,7 +212,10 @@ export function useAccounts(): UseAccountsReturn {
       .then((saved) => {
         if (cancelled) return;
         // Matches original: if (a && Array.isArray(a) && a.length) setAccounts(a)
-        if (saved) setStoredAccounts(saved as Account[]);
+        if (saved) {
+          persisted.current = saved;
+          setStoredAccounts(saved);
+        }
       })
       .catch((err) => {
         if (cancelled) return;
@@ -226,7 +235,9 @@ export function useAccounts(): UseAccountsReturn {
   useEffect(() => {
     if (!hydrated || loadFailed) return;
     // Phase 6g-1 (BD-1): see useTrades.ts for the full rationale.
-    database.saveAccounts(storedAccounts).catch((err) => reportLocalPersistenceFailure('accounts', err));
+    if (persisted.current === storedAccounts) return;
+    persisted.current = storedAccounts;
+    database.saveAccounts(storedAccounts).then(() => notifyLocalMutation('accounts')).catch((err) => reportLocalPersistenceFailure('accounts', err));
   }, [database, storedAccounts, hydrated, loadFailed]);
 
   // ── Read-path filtering (§3.2, §9.2) ──────────────────────
@@ -252,7 +263,6 @@ export function useAccounts(): UseAccountsReturn {
   const addAccount = useCallback((account: AccountContent) => {
     const stamped = { ...createSyncMetadata(), ...account };
     setStoredAccounts((prev) => [...prev, stamped]);
-    notifyLocalMutation('accounts');
   }, []);
 
   /**
@@ -275,7 +285,6 @@ export function useAccounts(): UseAccountsReturn {
         return { ...merged, ...refreshForLocalWrite(merged) };
       }),
     );
-    notifyLocalMutation('accounts');
   }, []);
 
   /**
@@ -308,7 +317,6 @@ export function useAccounts(): UseAccountsReturn {
       });
     });
 
-    if (result.ok) notifyLocalMutation('accounts');
     return result;
   }, []);
 

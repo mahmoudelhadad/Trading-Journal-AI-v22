@@ -52,9 +52,8 @@ const toNumberOrNull = (v: string): number | null => {
 };
 
 const toIntOrNull = (v: string): number | null => {
-  if (v === '') return null;
-  const n = parseInt(v, 10);
-  return Number.isFinite(n) ? n : null;
+  const n = Number(v);
+  return Number.isInteger(n) && n >= -32768 && n <= 32767 && String(n) === v ? n : null;
 };
 
 const yesNoToBoolOrNull = (v: string): boolean | null => {
@@ -184,8 +183,10 @@ export function tradeContentToRow(content: Record<string, unknown>): Record<stri
       row[column] = toNumberOrNull(value);
     } else if (field === 'personalRating') {
       row[column] = toIntOrNull(value);
+      if (value && row[column] === null) extra.personalRatingLabel = value;
     } else if (field === 'planFollowed') {
       row[column] = yesNoToBoolOrNull(value);
+      if (value && row[column] === null) extra.planFollowedLabel = value;
     } else {
       row[column] = value;
     }
@@ -202,11 +203,16 @@ export function tradeRowToContent(row: Record<string, unknown>): Record<string, 
 
   for (const [field, column] of Object.entries(TRADE_FIELD_MAP)) {
     if (column === EXTRA_JSON) {
+      if (field === 'listValues' && Object.prototype.hasOwnProperty.call(extra, field)) {
+        const values = typeof extra[field] === 'string' ? JSON.parse(extra[field]) : null;
+        if (!values || typeof values !== 'object' || Array.isArray(values)
+          || !Object.values(values).every(v => typeof v === 'string')) throw new Error('Invalid dropdown selections in cloud trade.');
+        content[field] = values;
+        continue;
+      }
       if (Object.prototype.hasOwnProperty.call(extra, field) && typeof extra[field] === 'string') {
         try {
-          const parsed = JSON.parse(extra[field]);
-          if (field !== 'listValues' || (parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-            && Object.values(parsed).every((v) => typeof v === 'string'))) content[field] = parsed;
+          content[field] = JSON.parse(extra[field]);
         } catch {
           // Malformed JSON is omitted so it cannot corrupt the local content shape.
         }
@@ -224,7 +230,10 @@ export function tradeRowToContent(row: Record<string, unknown>): Record<string, 
     }
     const value = row[column];
     if (field === 'planFollowed') {
-      content[field] = boolToYesNo(value);
+      content[field] = value == null && typeof extra.planFollowedLabel === 'string'
+        ? extra.planFollowedLabel : boolToYesNo(value);
+    } else if (field === 'personalRating' && value == null && typeof extra.personalRatingLabel === 'string') {
+      content[field] = extra.personalRatingLabel;
     } else if (field === 'entryTime' || field === 'exitTime') {
       content[field] = normalizeTimeString(value);
     } else {

@@ -85,6 +85,7 @@ export interface WirePushRow {
   content: Record<string, unknown>;
   deletedAt: string | null;
   cloudId: string | null;
+  baseUpdatedAt?: string | null;
 }
 
 export interface PushSuccessRow {
@@ -164,6 +165,7 @@ export function buildPushRow(record: PushableRecord): WirePushRow {
   return {
     content: record.content,
     deletedAt: record.deletedAt,
+    baseUpdatedAt: record.baseUpdatedAt,
     cloudId: record.baseUpdatedAt === null ? record.syncId : null,
   };
 }

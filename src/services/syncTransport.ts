@@ -47,10 +47,13 @@ import {
 
 // ─── Shared: current user, error classification ──────────────────────
 
-async function getCurrentUserId(): Promise<string> {
+async function getCurrentUserId(expectedUserId?: string): Promise<string> {
   const { data, error } = await supabase.auth.getUser();
   if (error || !data.user) {
     throw new Error(error?.message ?? 'Not authenticated — sync requires a signed-in user.');
+  }
+  if (expectedUserId !== undefined && data.user.id !== expectedUserId) {
+    throw new Error('Sync paused because the signed-in account changed.');
   }
   return data.user.id;
 }
@@ -83,6 +86,7 @@ function classifyError(error: { code?: string; message?: string } | null, status
 // ─── Push ──────────────────────────────────────────────────────────────
 
 interface PushTableConfig {
+  expectedUserId?: string;
   table: string;
   naturalKeyColumns: readonly string[];
   contentToRow: (content: Record<string, unknown>) => Record<string, unknown>;
@@ -96,7 +100,7 @@ function createPushTransport(config: PushTableConfig): PushTransport {
 
       let userId: string;
       try {
-        userId = await getCurrentUserId();
+        userId = await getCurrentUserId(config.expectedUserId);
       } catch (err) {
         return { kind: 'systemic_failure', error: err instanceof Error ? err.message : String(err) };
       }
@@ -104,6 +108,12 @@ function createPushTransport(config: PushTableConfig): PushTransport {
       const buildPayload = (group: WirePushRow[], includeId: boolean): Record<string, unknown>[] =>
         group.map((r) => {
           const dbRow = config.contentToRow(r.content);
+          // The server checks the exact, unrounded version before replacing protected values.
+          // Never add transport metadata to the in-memory lists singleton.
+          if (r.baseUpdatedAt && (config.table === 'trades' || config.table === 'lists')) {
+            const key = config.table === 'trades' ? 'extra' : 'data';
+            dbRow[key] = { ...(dbRow[key] as Record<string, unknown>), __journalBase: r.baseUpdatedAt };
+          }
           dbRow.user_id = userId;
           if (config.hasDeletedAtColumn) dbRow.deleted_at = r.deletedAt;
           if (includeId) dbRow.id = r.cloudId;
@@ -173,6 +183,7 @@ function createPushTransport(config: PushTableConfig): PushTransport {
 // ─── Pull ──────────────────────────────────────────────────────────────
 
 interface PullTableConfig {
+  expectedUserId?: string;
   table: string;
   hasDeletedAtColumn: boolean;
   rowToContent: (row: Record<string, unknown>) => Record<string, unknown>;
@@ -183,7 +194,7 @@ function createPullTransport(config: PullTableConfig): PullTransport {
     async fetchPage(cursor: PullCursor, pageSize: number): Promise<PullTransportResult> {
       let userId: string;
       try {
-        userId = await getCurrentUserId();
+        userId = await getCurrentUserId(config.expectedUserId);
       } catch (err) {
         return { kind: 'failure', error: err instanceof Error ? err.message : String(err) };
       }
@@ -235,8 +246,8 @@ function createPullTransport(config: PullTableConfig): PullTransport {
 
 // ─── Per-table concrete transports ────────────────────────────────────
 
-export function createTradesPushTransport(): PushTransport {
-  return createPushTransport({
+export function createTradesPushTransport(expectedUserId?: string): PushTransport {
+  return createPushTransport({ expectedUserId,
     table: 'trades',
     naturalKeyColumns: TRADE_NATURAL_KEY_COLUMNS,
     contentToRow: tradeContentToRow,
@@ -244,12 +255,12 @@ export function createTradesPushTransport(): PushTransport {
   });
 }
 
-export function createTradesPullTransport(): PullTransport {
-  return createPullTransport({ table: 'trades', hasDeletedAtColumn: true, rowToContent: tradeRowToContent });
+export function createTradesPullTransport(expectedUserId?: string): PullTransport {
+  return createPullTransport({ expectedUserId, table: 'trades', hasDeletedAtColumn: true, rowToContent: tradeRowToContent });
 }
 
-export function createAccountsPushTransport(): PushTransport {
-  return createPushTransport({
+export function createAccountsPushTransport(expectedUserId?: string): PushTransport {
+  return createPushTransport({ expectedUserId,
     table: 'accounts',
     naturalKeyColumns: ACCOUNT_NATURAL_KEY_COLUMNS,
     contentToRow: accountContentToRow,
@@ -257,12 +268,12 @@ export function createAccountsPushTransport(): PushTransport {
   });
 }
 
-export function createAccountsPullTransport(): PullTransport {
-  return createPullTransport({ table: 'accounts', hasDeletedAtColumn: true, rowToContent: accountRowToContent });
+export function createAccountsPullTransport(expectedUserId?: string): PullTransport {
+  return createPullTransport({ expectedUserId, table: 'accounts', hasDeletedAtColumn: true, rowToContent: accountRowToContent });
 }
 
-export function createListsPushTransport(): PushTransport {
-  return createPushTransport({
+export function createListsPushTransport(expectedUserId?: string): PushTransport {
+  return createPushTransport({ expectedUserId,
     table: 'lists',
     naturalKeyColumns: SINGLETON_NATURAL_KEY_COLUMNS,
     contentToRow: singletonContentToRow,
@@ -270,12 +281,12 @@ export function createListsPushTransport(): PushTransport {
   });
 }
 
-export function createListsPullTransport(): PullTransport {
-  return createPullTransport({ table: 'lists', hasDeletedAtColumn: false, rowToContent: singletonRowToContent });
+export function createListsPullTransport(expectedUserId?: string): PullTransport {
+  return createPullTransport({ expectedUserId, table: 'lists', hasDeletedAtColumn: false, rowToContent: singletonRowToContent });
 }
 
-export function createSettingsPushTransport(): PushTransport {
-  return createPushTransport({
+export function createSettingsPushTransport(expectedUserId?: string): PushTransport {
+  return createPushTransport({ expectedUserId,
     table: 'settings',
     naturalKeyColumns: SINGLETON_NATURAL_KEY_COLUMNS,
     contentToRow: singletonContentToRow,
@@ -283,16 +294,16 @@ export function createSettingsPushTransport(): PushTransport {
   });
 }
 
-export function createSettingsPullTransport(): PullTransport {
-  return createPullTransport({ table: 'settings', hasDeletedAtColumn: false, rowToContent: singletonRowToContent });
+export function createSettingsPullTransport(expectedUserId?: string): PullTransport {
+  return createPullTransport({ expectedUserId, table: 'settings', hasDeletedAtColumn: false, rowToContent: singletonRowToContent });
 }
 
 /** All four tables' transports, bundled for Phase 5d's `SyncEngineDependencies` assembly. */
-export function createAllTransports(): Record<SyncTableName, { pushTransport: PushTransport; pullTransport: PullTransport }> {
+export function createAllTransports(expectedUserId?: string): Record<SyncTableName, { pushTransport: PushTransport; pullTransport: PullTransport }> {
   return {
-    trades:   { pushTransport: createTradesPushTransport(),   pullTransport: createTradesPullTransport() },
-    accounts: { pushTransport: createAccountsPushTransport(), pullTransport: createAccountsPullTransport() },
-    lists:    { pushTransport: createListsPushTransport(),    pullTransport: createListsPullTransport() },
-    settings: { pushTransport: createSettingsPushTransport(), pullTransport: createSettingsPullTransport() },
+    trades:   { pushTransport: createTradesPushTransport(expectedUserId),   pullTransport: createTradesPullTransport(expectedUserId) },
+    accounts: { pushTransport: createAccountsPushTransport(expectedUserId), pullTransport: createAccountsPullTransport(expectedUserId) },
+    lists:    { pushTransport: createListsPushTransport(expectedUserId),    pullTransport: createListsPullTransport(expectedUserId) },
+    settings: { pushTransport: createSettingsPushTransport(expectedUserId), pullTransport: createSettingsPullTransport(expectedUserId) },
   };
 }

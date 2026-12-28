@@ -3980,5 +3980,20 @@ only. No cross-device synchronization or atomic multi-section restore is
 implied. An older build sees its old data only. Before rollback, close old
 tabs, retain an external full JSON backup of the latest journal and reconcile
 post-migration edits separately. Never remove the new journal or marker as a
-downgrade procedure. Keep automatic cloud synchronization disabled until a
-separate compatible server write boundary exists.
+downgrade procedure. Keep the cloud guard active during rollback.
+
+## Cloud compatibility
+
+The account-scoped sync engine uses the same journal resolver. Local list
+changes notify sync after persistence. The guard_journal_dropdowns migration
+requires the observed server timestamp for updates to rows already carrying
+custom selections, label overrides or list metadata. The update trigger
+removes the transient __journalBase field. Older writers cannot replace
+those rows. Submitting stale edits requires review and a fresh cloud version.
+This check is limited to the protected rows. It does not replace ownership
+checks or provide a transaction across devices.
+
+Custom text in Rating or Plan Followed is stored in extra when the typed
+column cannot represent it. Existing numeric and Yes/No values retain
+their normal representation. Cloud sync covers trades, accounts, lists
+and settings. Retain external JSON backups for additional journal sections.

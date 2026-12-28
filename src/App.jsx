@@ -59,6 +59,7 @@ import { useRestorePoints } from '@hooks/useRestorePoints.js';
 import { useReplayRuntime } from '@hooks/useReplayRuntime.js';
 import { useReplaySessions } from '@hooks/useReplaySessions.js';
 import { formatTradeRecoveryLabel } from '@calculations/recoveryBin.js';
+import { SyncConflictReview } from '@components/sync/SyncConflictReview.js';
 
 // ─── Tabs — matches the pages actually built ───────────────────
 const TABS = [
@@ -264,6 +265,7 @@ export default function App() {
   }
 
   return (
+    <>
     <AppShell
       headerProps={{
         title: 'Trading Journal',
@@ -385,5 +387,7 @@ export default function App() {
       {tab === 'replay' && <ReplayPage snapshot={replay.snapshot} actions={replay.actions} sessions={replaySessions}
         settings={settings} onUpdateSettings={updateSettings} />}
     </AppShell>
+    <SyncConflictReview />
+    </>
   );
 }

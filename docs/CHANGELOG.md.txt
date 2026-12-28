@@ -1,4 +1,7 @@
-# Unreleased journal changes
+# Journal dropdown and sync changes
+
+- Protected cloud rows reject older clients that could discard dropdown data.
+- Rating and Plan Followed keep custom text across devices.
 
 - An isolated per-user journal protects saved trades and dropdown lists from older tabs.
 - Settings and New Trade share explicit calculation sides for direction labels.

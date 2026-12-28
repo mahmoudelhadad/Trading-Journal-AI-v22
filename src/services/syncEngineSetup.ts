@@ -16,6 +16,7 @@
  */
 
 import { createAllLocalStores } from './syncStores.js';
+import type { ScopedLocalDatabase } from './localDatabase.js';
 import { createAllTransports } from './syncTransport.js';
 import { SYNC_TABLE_ORDER } from '@sync/scheduler.js';
 import type { SyncTableName, ReconciliationStore, Tier2AdmissionStore } from '@sync/scheduler.js';
@@ -27,23 +28,115 @@ import type { SyncEngineDependencies } from '@sync/syncEngine.js';
  * bundle (per table: push/pull transports) into the shape
  * `startSyncEngine()` requires.
  */
-export function buildSyncEngineDependencies(): SyncEngineDependencies {
-  const localStores = createAllLocalStores();
-  const transports = createAllTransports();
+const failures = new WeakMap<ScopedLocalDatabase, Map<string, string>>();
+
+export function getSyncFailure(database: ScopedLocalDatabase): string {
+  const first = failures.get(database)?.entries().next().value;
+  return first ? first.join(': ') : '';
+}
+
+export function buildSyncEngineDependencies(database: ScopedLocalDatabase, userId: string): SyncEngineDependencies {
+  const errors = new Map<string, string>();
+  failures.set(database, errors);
+  const localStores = createAllLocalStores(database);
+  const transports = createAllTransports(userId);
 
   const tables = {} as SyncEngineDependencies['tables'];
   const reconciliationStores = {} as Record<SyncTableName, ReconciliationStore>;
   const tier2AdmissionStores = {} as Record<SyncTableName, Tier2AdmissionStore>;
 
   for (const table of SYNC_TABLE_ORDER) {
+    // Older clients could save a stale view after advancing the cursor.
+    // On startup, recover only absent live rows. Never replace a local edit.
+    let checkMissing = table === 'accounts' || table === 'trades';
     tables[table] = {
       pushStore: localStores[table].pushStore,
-      pushTransport: transports[table].pushTransport,
+      pushTransport: {
+        async push(rows) {
+          const result = await transports[table].pushTransport.push(rows);
+          const key = table + ' upload';
+          if (result.kind === 'success') errors.delete(key);
+          else errors.set(key, result.error);
+          return result;
+        },
+      },
       pullStore: localStores[table].pullStore,
-      pullTransport: transports[table].pullTransport,
+      pullTransport: {
+        async fetchPage(cursor, size) {
+          const transport = transports[table].pullTransport;
+          if (checkMissing && cursor.updatedAt !== null) {
+            let scan: { updatedAt: string | null; id: string | null } = { updatedAt: null, id: null };
+            for (;;) {
+              const page = await transport.fetchPage(scan, size);
+              if (page.kind === 'failure') {
+                errors.set(table + ' download', page.error);
+                return page;
+              }
+              const { rows, isLastPage } = page.page;
+              const local = table === 'accounts'
+                ? (await database.loadAccounts()) ?? []
+                : await database.loadTrades();
+              const ids = new Set(local.map(row => row.syncId));
+              const keys = new Set(local.map(row => String('_tid' in row ? row._tid : row.id)));
+              for (const row of rows) {
+                const key = String(table === 'accounts' ? row.content.id : row.content._tid);
+                if (row.deletedAt || ids.has(row.id) || keys.has(key)) continue;
+                await localStores[table].pullStore.upsertRecord(row.id, row.content, {
+                  syncStatus: 'synced', baseUpdatedAt: row.updatedAt, deletedAt: null,
+                });
+                keys.add(key);
+              }
+              if (isLastPage || !rows.length) break;
+              const last = rows[rows.length - 1];
+              if (scan.id === last.id && scan.updatedAt === last.updatedAt) {
+                return { kind: 'failure', error: 'Cloud pagination stalled' };
+              }
+              scan = { id: last.id, updatedAt: last.updatedAt };
+            }
+          }
+          checkMissing = false;
+          const result = await transport.fetchPage(cursor, size);
+          const key = table + ' download';
+          if (result.kind === 'success') errors.delete(key);
+          else errors.set(key, result.error);
+          return result;
+        },
+      },
     };
     reconciliationStores[table] = localStores[table].reconciliationStore;
-    tier2AdmissionStores[table] = localStores[table].tier2AdmissionStore;
+    tier2AdmissionStores[table] = {
+      ...localStores[table].tier2AdmissionStore,
+      async checkFirstUpload() {
+        // Scan before the first upsert so another device's records are never
+        // overwritten just because this browser has no cursor yet.
+        const pending = await localStores[table].pushStore.getPendingRecords();
+        const keyOf = (content: Record<string, unknown>) =>
+          table === 'accounts' ? String(content.id) : table === 'trades' ? String(content._tid) : table;
+        const keys = new Set(pending.map(row => keyOf(row.content)));
+        const ids = new Set(pending.map(row => row.syncId));
+        let cursor: { id: string | null; updatedAt: string | null } = { id: null, updatedAt: null };
+        const key = table + ' download';
+        for (;;) {
+          const result = await transports[table].pullTransport.fetchPage(cursor, 300);
+          if (result.kind === 'failure') {
+            errors.set(key, result.error);
+            return 'retry';
+          }
+          const { rows, isLastPage } = result.page;
+          if (rows.some(row => ids.has(row.id) || keys.has(keyOf(row.content)))) return 'conflict';
+          if (isLastPage) {
+            errors.delete(key);
+            return 'safe';
+          }
+          const last = rows[rows.length - 1];
+          if (!last || (last.id === cursor.id && last.updatedAt === cursor.updatedAt)) {
+            errors.set(key, 'Cloud pagination stalled');
+            return 'retry';
+          }
+          cursor = { id: last.id, updatedAt: last.updatedAt };
+        }
+      },
+    };
   }
 
   return { tables, reconciliationStores, tier2AdmissionStores };

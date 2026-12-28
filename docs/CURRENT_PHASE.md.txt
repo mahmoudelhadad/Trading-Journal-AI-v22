@@ -4,11 +4,12 @@
 
 ## Trade lists, comparisons and exports
 
-HIGH risk. Baseline 10f70944c839135ddb2a3908bb90802e380e4580.
+HIGH risk. Integration baseline 90b267bde72ae32851dc25dbc0ff334e7ab85de7.
 The journal form, Strategy and CSV export share dropdown definitions. Required
 account and supported instrument validation, Long/Short calculations, Replay,
-broker import and the Supabase schema remain unchanged. Cloud sync and global
-storage cutover stay disabled. AD-029 covers the local journal migration.
+and broker import remain unchanged. Production uses account-scoped cloud
+sync. Global storage cutover stays disabled. AD-029 covers the local
+generation and the Supabase update guard.
 
 Custom lists use custom:<name> keys. Removed lists remain available to
 historical trades. Direction labels use explicit Long or Short mappings.
